@@ -574,4 +574,78 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   assert.ok(nestedTree);
   assert.equal(nestedTree.layers.length, 3);
   assert.equal(nestedTree.layers[2].nodes[0].agentId, "c2");
+
+  // Regression: cross-workspace stale agentId must NEVER hijack another workspace's graph,
+  // and concurrent running trees stay in stable createdAt order regardless of volatile updatedAt!
+  const { paseo: twoWsPaseo } = makeMockPaseo([
+    {
+      id: "chat-a",
+      workspaceId: "wks_a",
+      cwd: "/tmp/shared-repo",
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      title: "对话 A",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      createdAt: "2026-11-28T01:00:00.000Z",
+      updatedAt: "2026-11-28T01:05:00.000Z",
+    },
+    {
+      id: "dev-a",
+      workspaceId: "wks_a",
+      cwd: "/tmp/shared-repo",
+      status: "running",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      title: "Dev A",
+      labels: {
+        "paseo.parent-agent-id": "chat-a",
+        [TEAM_ROLE_LABEL_KEY]: "developer",
+      },
+      createdAt: "2026-11-28T01:01:00.000Z",
+      updatedAt: "2026-11-28T01:10:05.000Z",
+    },
+    {
+      id: "chat-b",
+      workspaceId: "wks_b",
+      cwd: "/tmp/shared-repo",
+      status: "idle",
+      provider: "claude",
+      model: "claude-opus-5-5",
+      title: "对话 B",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      createdAt: "2026-11-28T01:02:00.000Z",
+      updatedAt: "2026-11-28T01:06:00.000Z",
+    },
+    {
+      id: "dev-b",
+      workspaceId: "wks_b",
+      cwd: "/tmp/shared-repo",
+      status: "running",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      title: "Dev B",
+      labels: {
+        "paseo.parent-agent-id": "chat-b",
+        [TEAM_ROLE_LABEL_KEY]: "developer",
+      },
+      createdAt: "2026-11-28T01:03:00.000Z",
+      updatedAt: "2026-11-28T01:10:01.000Z",
+    },
+  ]);
+
+  const wsBWithStaleA = await buildConversationGraph(twoWsPaseo, {
+    workspaceId: "wks_b",
+    agentId: "chat-a",
+    language: "zh",
+  });
+  assert.equal(wsBWithStaleA.rootAgentId, "chat-b");
+  assert.equal(wsBWithStaleA.tree?.title, "对话 B");
+
+  // Even though dev-a has a newer updatedAt than dev-b, chat-b was created later so order stays stable!
+  const stableRunning = await listActiveTrees(twoWsPaseo, { language: "zh" });
+  assert.deepEqual(
+    stableRunning.map((tr) => tr.rootAgentId),
+    ["chat-b", "chat-a"],
+  );
 });

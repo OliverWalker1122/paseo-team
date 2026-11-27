@@ -867,19 +867,23 @@ export function WorkspaceConversationGraphPanel({
   const t = UI_TEXT[lang];
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const [viewMode, setViewMode] = useState<"graph" | "config">("graph");
-  const [focusedAgentId, setFocusedAgentId] = useState<string | undefined>(() =>
-    focusedAgentByWorkspace.get(workspaceId),
-  );
-  const [payload, setPayload] = useState<ConversationGraphPayloadDto | null>(
-    null,
-  );
+  const [, setFocusTick] = useState(0);
+  const [payloadState, setPayloadState] = useState<{
+    workspaceId: string;
+    data: ConversationGraphPayloadDto;
+  } | null>(null);
 
   useEffect(() => {
-    setFocusedAgentId(focusedAgentByWorkspace.get(workspaceId));
     return subscribeWorkspaceFocus(workspaceId, () => {
-      setFocusedAgentId(focusedAgentByWorkspace.get(workspaceId));
+      setFocusTick((n) => n + 1);
     });
   }, [workspaceId]);
+
+  const focusedAgentId = focusedAgentByWorkspace.get(workspaceId);
+  const payload =
+    payloadState && payloadState.workspaceId === workspaceId
+      ? payloadState.data
+      : null;
 
   const subInput = useMemo(
     () => ({
@@ -891,7 +895,7 @@ export function WorkspaceConversationGraphPanel({
   );
 
   useSubscription(watchConversationGraphSubscription, subInput, (ev) => {
-    setPayload(ev);
+    setPayloadState({ workspaceId, data: ev });
   });
 
   const openAgent: OpenAgentFn | undefined = navigation?.openAgent
@@ -999,6 +1003,7 @@ export function WorkspaceConversationGraphPanel({
       >
         {payload.tree ? (
           <AgentTreeCanvas
+            key={payload.tree.rootAgentId}
             tree={payload.tree}
             theme={theme}
             compact={layout.compact}
@@ -1089,6 +1094,19 @@ export function GlobalTeamGraphScreen({
       (trees ?? []).filter((tr) => tr.runningCount + tr.attentionCount === 0),
     [trees],
   );
+
+  useEffect(() => {
+    if (runningTrees.length === 0) {
+      if (selectedRunningId !== null) setSelectedRunningId(null);
+      return;
+    }
+    if (
+      !selectedRunningId ||
+      !runningTrees.some((tr) => tr.rootAgentId === selectedRunningId)
+    ) {
+      setSelectedRunningId(runningTrees[0].rootAgentId);
+    }
+  }, [runningTrees, selectedRunningId]);
 
   const selectedRunningTree = useMemo(
     () =>
@@ -1299,8 +1317,8 @@ export function GlobalTeamGraphScreen({
                   <View style={{ flexDirection: "row" }}>
                     <ToolbarButton
                       theme={theme}
-                      icon="ArrowLeft"
-                      label={t.backToMainChat}
+                      icon="ArrowUpRight"
+                      label={t.openMainChat}
                       onPress={() =>
                         openAgent({ agentId: selectedRunningTree.rootAgentId })
                       }
@@ -1308,6 +1326,7 @@ export function GlobalTeamGraphScreen({
                   </View>
                 ) : null}
                 <AgentTreeCanvas
+                  key={selectedRunningTree.rootAgentId}
                   tree={selectedRunningTree}
                   theme={theme}
                   compact={layout.compact}

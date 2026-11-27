@@ -37,6 +37,7 @@ export const UI_TEXT = {
     tabConfig: "Setup",
     backToGraph: "Back to team",
     backToMainChat: "Back to main chat",
+    openMainChat: "Open main chat",
     configureTeam: "Setup",
 
     // Setup page
@@ -164,6 +165,7 @@ export const UI_TEXT = {
     tabConfig: "配置",
     backToGraph: "返回团队",
     backToMainChat: "返回主对话",
+    openMainChat: "进入主对话",
     configureTeam: "配置",
 
     // Setup page

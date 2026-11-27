@@ -101,9 +101,11 @@ export function registerTeamComposerPills(
               behavior: {
                 kind: "action",
                 onPress() {
-                  focusWorkspaceGraphAgent(info.workspaceId, agentId);
+                  const targetWsId =
+                    agents.get(agentId)?.workspaceId ?? info.workspaceId;
+                  focusWorkspaceGraphAgent(targetWsId, agentId);
                   client.openPanel("team-graph", {
-                    workspaceId: info.workspaceId,
+                    workspaceId: targetWsId,
                   });
                 },
               },
