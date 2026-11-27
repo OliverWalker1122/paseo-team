@@ -1099,8 +1099,18 @@ export function buildConversationGraphFromMap(
 
   let rootId: string | null = null;
   if (input.agentId && liveMap.has(input.agentId)) {
-    rootId = resolveRootAgentId(input.agentId, liveMap);
-  } else if (input.workspaceId) {
+    const candidateRootId = resolveRootAgentId(input.agentId, liveMap);
+    const focusedAgent = liveMap.get(input.agentId);
+    const candidateRoot = liveMap.get(candidateRootId);
+    if (
+      !input.workspaceId ||
+      focusedAgent?.workspaceId === input.workspaceId ||
+      candidateRoot?.workspaceId === input.workspaceId
+    ) {
+      rootId = candidateRootId;
+    }
+  }
+  if (!rootId && input.workspaceId) {
     const candidates = [...liveMap.values()]
       .filter(
         (a) =>
@@ -1179,6 +1189,13 @@ export function listActiveTreesFromMap(
     const aLive = a.runningCount + a.attentionCount > 0 ? 1 : 0;
     const bLive = b.runningCount + b.attentionCount > 0 ? 1 : 0;
     if (aLive !== bLive) return bLive - aLive;
+    if (aLive === 1) {
+      // Keep running sessions in a stable order so frequent stream updates
+      // never shuffle top switcher cards or flip the active DAG.
+      const byCreated = b.createdAt.localeCompare(a.createdAt);
+      if (byCreated !== 0) return byCreated;
+      return a.rootAgentId.localeCompare(b.rootAgentId);
+    }
     return b.updatedAt.localeCompare(a.updatedAt);
   });
 
