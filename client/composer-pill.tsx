@@ -28,7 +28,10 @@ export function registerTeamComposerPills(
   const pills = new Map<string, PluginButtonRegistration>();
   const agents = new Map<string, TrackedAgent>();
   const currentLang = () => toUiLanguage(client.i18n.locale);
+  const useAgentPanel = typeof client.addAgentPanel === "function";
   const lifetime = new AbortController();
+  let unsubStream: (() => void) | null = null;
+  let releaseStream: (() => Promise<void>) | null = null;
 
   const findRootId = (agentId: string): string => {
     let cur = agentId;
@@ -103,10 +106,17 @@ export function registerTeamComposerPills(
                 onPress() {
                   const targetWsId =
                     agents.get(agentId)?.workspaceId ?? info.workspaceId;
-                  focusWorkspaceGraphAgent(targetWsId, agentId);
-                  client.openPanel("team-graph", {
-                    workspaceId: targetWsId,
-                  });
+                  if (useAgentPanel) {
+                    client.openPanel("team-agent-graph", {
+                      workspaceId: targetWsId,
+                      agentId,
+                    });
+                  } else {
+                    focusWorkspaceGraphAgent(targetWsId, agentId);
+                    client.openPanel("team-graph", {
+                      workspaceId: targetWsId,
+                    });
+                  }
                 },
               },
             },
@@ -159,39 +169,93 @@ export function registerTeamComposerPills(
     });
   };
 
+  const applySnapshotEntries = (
+    entries: ReadonlyArray<{ agent?: unknown }> | undefined,
+  ) => {
+    removeAll();
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
+        if (entry?.agent) {
+          recordAgent(
+            entry.agent as unknown as Parameters<typeof recordAgent>[0],
+          );
+        }
+      }
+    }
+    syncAllPills();
+  };
+
   void client.paseo.agents
-    .list({ subscribe: {}, signal: lifetime.signal })
-    .then(({ subscription }) => {
-      subscription.subscribe({
-        snapshot: ({ entries }) => {
-          removeAll();
-          for (const { agent } of entries) {
-            recordAgent(agent as unknown as Parameters<typeof recordAgent>[0]);
-          }
-          syncAllPills();
-        },
-        update: (message) => {
-          if (message.type !== "agent_update") return;
-          const update = message.payload;
-          if (update.kind === "upsert") {
-            recordAgent(
-              update.agent as unknown as Parameters<typeof recordAgent>[0],
-            );
-            syncAllPills();
-            return;
-          }
-          pills.get(update.agentId)?.remove();
-          pills.delete(update.agentId);
-          agents.delete(update.agentId);
-          syncAllPills();
-        },
-      });
+    .list({ page: { limit: 200 }, subscribe: {}, signal: lifetime.signal })
+    .then((result) => {
+      const res = result as unknown as {
+        entries?: Array<{ agent?: unknown }>;
+        subscription?: {
+          subscribe?: (obs: {
+            snapshot?: (data: { entries?: Array<{ agent?: unknown }> }) => void;
+            update?: (message: {
+              type?: string;
+              payload?:
+                | { kind: "upsert"; agent?: unknown }
+                | { kind: "remove"; agentId: string };
+            }) => void;
+          }) => (() => void) | void;
+          release?: () => Promise<void>;
+        };
+      };
+      if (lifetime.signal.aborted) {
+        void res.subscription?.release?.().catch(() => {});
+        return;
+      }
+      if (Array.isArray(res.entries) && res.entries.length > 0) {
+        applySnapshotEntries(res.entries);
+      }
+      if (
+        res.subscription &&
+        typeof res.subscription.subscribe === "function"
+      ) {
+        releaseStream = res.subscription.release
+          ? () => res.subscription!.release!()
+          : null;
+        const unsub = res.subscription.subscribe({
+          snapshot: ({ entries }) => {
+            if (lifetime.signal.aborted) return;
+            applySnapshotEntries(entries);
+          },
+          update: (message) => {
+            if (lifetime.signal.aborted || message.type !== "agent_update") {
+              return;
+            }
+            const update = message.payload;
+            if (!update) return;
+            if (update.kind === "upsert" && update.agent) {
+              recordAgent(
+                update.agent as unknown as Parameters<typeof recordAgent>[0],
+              );
+              syncAllPills();
+              return;
+            }
+            if (update.kind === "remove") {
+              pills.get(update.agentId)?.remove();
+              pills.delete(update.agentId);
+              agents.delete(update.agentId);
+              syncAllPills();
+            }
+          },
+        });
+        unsubStream = typeof unsub === "function" ? unsub : null;
+      }
       return undefined;
     })
     .catch(() => {});
 
   return () => {
     lifetime.abort();
+    unsubStream?.();
+    unsubStream = null;
+    const rel = releaseStream;
+    releaseStream = null;
+    if (rel) void rel().catch(() => {});
     removeAll();
   };
 }

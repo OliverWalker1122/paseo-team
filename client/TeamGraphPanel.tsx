@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
+  type PluginAgentPanelProps,
   type PluginScreenProps,
   type PluginWorkspacePanelProps,
   useSubscription,
@@ -857,57 +858,52 @@ function AgentTreeCanvas({
   );
 }
 
-export function WorkspaceConversationGraphPanel({
+function ConversationGraphPanelContent({
   theme,
   layout,
   workspaceId,
+  agentId,
   navigation,
-}: PluginWorkspacePanelProps) {
+}: {
+  theme: PluginTheme;
+  layout: PluginWorkspacePanelProps["layout"];
+  workspaceId: string;
+  agentId?: string;
+  navigation?: PluginWorkspacePanelProps["navigation"];
+}) {
   const lang = useUiLanguage();
   const t = UI_TEXT[lang];
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const [viewMode, setViewMode] = useState<"graph" | "config">("graph");
-  const [, setFocusTick] = useState(0);
-  const [payloadState, setPayloadState] = useState<{
-    workspaceId: string;
-    data: ConversationGraphPayloadDto;
-  } | null>(null);
-
-  useEffect(() => {
-    return subscribeWorkspaceFocus(workspaceId, () => {
-      setFocusTick((n) => n + 1);
-    });
-  }, [workspaceId]);
-
-  const focusedAgentId = focusedAgentByWorkspace.get(workspaceId);
-  const payload =
-    payloadState && payloadState.workspaceId === workspaceId
-      ? payloadState.data
-      : null;
+  const [payload, setPayload] = useState<ConversationGraphPayloadDto | null>(
+    null,
+  );
 
   const subInput = useMemo(
     () => ({
       workspaceId,
-      ...(focusedAgentId ? { agentId: focusedAgentId } : {}),
+      ...(agentId ? { agentId } : {}),
       language: lang,
     }),
-    [workspaceId, focusedAgentId, lang],
+    [workspaceId, agentId, lang],
   );
 
   useSubscription(watchConversationGraphSubscription, subInput, (ev) => {
-    setPayloadState({ workspaceId, data: ev });
+    if (ev.workspaceId && ev.workspaceId !== workspaceId) return;
+    setPayload(ev);
   });
 
   const openAgent: OpenAgentFn | undefined = navigation?.openAgent
-    ? ({ agentId, focusHost }) =>
+    ? ({ agentId: targetAgentId, focusHost }) =>
         navigation.openAgent({
-          agentId,
+          agentId: targetAgentId,
           ...(focusHost ? { focusHost } : {}),
         })
     : undefined;
 
   const mainChatId =
-    payload?.tree?.rootAgentId ?? payload?.rootAgentId ?? focusedAgentId;
+    payload?.tree?.rootAgentId ??
+    (agentId ? (payload?.rootAgentId ?? agentId) : null);
 
   const topBarPadding = layout.compact ? 14 : 22;
 
@@ -1048,6 +1044,235 @@ export function WorkspaceConversationGraphPanel({
   );
 }
 
+export function AgentConversationGraphPanel({
+  theme,
+  layout,
+  workspaceId,
+  params,
+  agentId,
+  navigation,
+}: PluginAgentPanelProps) {
+  const targetAgentId = params?.agentId ?? agentId;
+  return (
+    <ConversationGraphPanelContent
+      key={`${workspaceId}:${targetAgentId ?? ""}`}
+      theme={theme}
+      layout={layout}
+      workspaceId={workspaceId}
+      agentId={targetAgentId}
+      navigation={navigation}
+    />
+  );
+}
+
+export function WorkspaceConversationGraphPanel({
+  theme,
+  layout,
+  workspaceId,
+  navigation,
+}: PluginWorkspacePanelProps) {
+  const [, setFocusTick] = useState(0);
+
+  useEffect(() => {
+    return subscribeWorkspaceFocus(workspaceId, () => {
+      setFocusTick((n) => n + 1);
+    });
+  }, [workspaceId]);
+
+  const focusedAgentId = focusedAgentByWorkspace.get(workspaceId);
+
+  return (
+    <ConversationGraphPanelContent
+      key={`${workspaceId}:${focusedAgentId ?? ""}`}
+      theme={theme}
+      layout={layout}
+      workspaceId={workspaceId}
+      agentId={focusedAgentId}
+      navigation={navigation}
+    />
+  );
+}
+
+function CollapsibleTreeList({
+  trees,
+  expandedId,
+  onToggle,
+  theme,
+  compact,
+  lang,
+  padding,
+  openAgent,
+  showLiveStatus,
+}: {
+  trees: AgentTreeSnapshotDto[];
+  expandedId: string | null;
+  onToggle: (rootAgentId: string) => void;
+  theme: PluginTheme;
+  compact: boolean;
+  lang: UiLanguage;
+  padding: number;
+  openAgent?: OpenAgentFn;
+  showLiveStatus?: boolean;
+}) {
+  const t = UI_TEXT[lang];
+  return (
+    <ScrollView
+      style={{ flex: 1 }}
+      contentContainerStyle={{ padding, gap: 10 }}
+    >
+      <View
+        style={{
+          width: "100%",
+          maxWidth: 860,
+          alignSelf: "center",
+          gap: 10,
+        }}
+      >
+        {trees.map((tr) => {
+          const expanded = expandedId === tr.rootAgentId;
+          const statusDotColor =
+            tr.attentionCount > 0
+              ? theme.colors.statusWarning
+              : tr.runningCount > 0
+                ? theme.colors.accent
+                : null;
+          const metaLine = [
+            showLiveStatus && tr.attentionCount > 0
+              ? t.statusAttentionCount(tr.attentionCount)
+              : "",
+            showLiveStatus && tr.runningCount > 0
+              ? t.statusRunningCount(tr.runningCount)
+              : "",
+            folderBasename(tr.cwd),
+            t.agentCountLabel(tr.totalAgents),
+            formatShortTime(tr.updatedAt),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+
+          return (
+            <View
+              key={tr.rootAgentId}
+              style={{
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: expanded
+                  ? theme.colors.accent
+                  : theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                overflow: "hidden",
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  paddingRight: openAgent ? 14 : 0,
+                  gap: 10,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onToggle(tr.rootAgentId)}
+                  style={({ hovered }: HoverState) => ({
+                    flex: 1,
+                    minWidth: 0,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                    paddingHorizontal: 16,
+                    paddingVertical: 14,
+                    backgroundColor: hovered
+                      ? theme.colors.surface2
+                      : "transparent",
+                  })}
+                >
+                  <Icon
+                    name={expanded ? "ChevronDown" : "ChevronRight"}
+                    size={16}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 7,
+                      }}
+                    >
+                      {showLiveStatus && statusDotColor ? (
+                        <View
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 4,
+                            backgroundColor: statusDotColor,
+                          }}
+                        />
+                      ) : null}
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          color: theme.colors.foreground,
+                          fontSize: 14,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {tr.title}
+                      </Text>
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 12,
+                      }}
+                    >
+                      {metaLine}
+                    </Text>
+                  </View>
+                </Pressable>
+
+                {openAgent ? (
+                  <ToolbarButton
+                    theme={theme}
+                    icon="ArrowUpRight"
+                    label={t.openSubagentBtn}
+                    onPress={() => openAgent({ agentId: tr.rootAgentId })}
+                  />
+                ) : null}
+              </View>
+
+              {expanded ? (
+                <View
+                  style={{
+                    borderTopWidth: 1,
+                    borderTopColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                    padding: compact ? 12 : 18,
+                  }}
+                >
+                  <AgentTreeCanvas
+                    key={tr.rootAgentId}
+                    tree={tr}
+                    theme={theme}
+                    compact={compact}
+                    lang={lang}
+                    hideHeader
+                    onOpenAgent={openAgent}
+                  />
+                </View>
+              ) : null}
+            </View>
+          );
+        })}
+      </View>
+    </ScrollView>
+  );
+}
+
 export function GlobalTeamGraphScreen({
   theme,
   layout,
@@ -1064,7 +1289,7 @@ export function GlobalTeamGraphScreen({
         : "running",
   );
   const [trees, setTrees] = useState<AgentTreeSnapshotDto[] | null>(null);
-  const [selectedRunningId, setSelectedRunningId] = useState<string | null>(
+  const [expandedRunningId, setExpandedRunningId] = useState<string | null>(
     null,
   );
   const [expandedHistoryId, setExpandedHistoryId] = useState<string | null>(
@@ -1093,27 +1318,6 @@ export function GlobalTeamGraphScreen({
     () =>
       (trees ?? []).filter((tr) => tr.runningCount + tr.attentionCount === 0),
     [trees],
-  );
-
-  useEffect(() => {
-    if (runningTrees.length === 0) {
-      if (selectedRunningId !== null) setSelectedRunningId(null);
-      return;
-    }
-    if (
-      !selectedRunningId ||
-      !runningTrees.some((tr) => tr.rootAgentId === selectedRunningId)
-    ) {
-      setSelectedRunningId(runningTrees[0].rootAgentId);
-    }
-  }, [runningTrees, selectedRunningId]);
-
-  const selectedRunningTree = useMemo(
-    () =>
-      runningTrees.find((tr) => tr.rootAgentId === selectedRunningId) ??
-      runningTrees[0] ??
-      null,
-    [runningTrees, selectedRunningId],
   );
 
   const padding = layout.compact ? 14 : 24;
@@ -1229,113 +1433,19 @@ export function GlobalTeamGraphScreen({
             ) : null}
           </View>
         ) : (
-          <ScrollView
-            style={{ flex: 1 }}
-            contentContainerStyle={{ padding, gap: 18 }}
-          >
-            {runningTrees.length > 1 ? (
-              <View
-                style={{
-                  width: "100%",
-                  maxWidth: 820,
-                  alignSelf: "center",
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  gap: 10,
-                }}
-              >
-                {runningTrees.map((tr) => {
-                  const isSel =
-                    selectedRunningTree?.rootAgentId === tr.rootAgentId;
-                  return (
-                    <Pressable
-                      key={tr.rootAgentId}
-                      accessibilityRole="button"
-                      onPress={() => setSelectedRunningId(tr.rootAgentId)}
-                      style={({ hovered }: HoverState) => ({
-                        maxWidth: 300,
-                        paddingHorizontal: 14,
-                        paddingVertical: 10,
-                        borderRadius: 10,
-                        borderWidth: isSel ? 1.5 : 1,
-                        borderColor: isSel
-                          ? theme.colors.accent
-                          : hovered
-                            ? theme.colors.foregroundMuted
-                            : theme.colors.border,
-                        backgroundColor: isSel
-                          ? theme.colors.surface2
-                          : theme.colors.surface1,
-                        gap: 3,
-                      })}
-                    >
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: 13,
-                          fontWeight: isSel ? "700" : "500",
-                        }}
-                      >
-                        {tr.title}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: theme.colors.foregroundMuted,
-                          fontSize: 11.5,
-                        }}
-                      >
-                        {[
-                          tr.runningCount > 0
-                            ? t.statusRunningCount(tr.runningCount)
-                            : "",
-                          tr.attentionCount > 0
-                            ? t.statusAttentionCount(tr.attentionCount)
-                            : "",
-                          folderBasename(tr.cwd),
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : null}
-
-            {selectedRunningTree ? (
-              <View
-                style={{
-                  width: "100%",
-                  maxWidth: 820,
-                  alignSelf: "center",
-                  gap: 14,
-                }}
-              >
-                {openAgent ? (
-                  <View style={{ flexDirection: "row" }}>
-                    <ToolbarButton
-                      theme={theme}
-                      icon="ArrowUpRight"
-                      label={t.openMainChat}
-                      onPress={() =>
-                        openAgent({ agentId: selectedRunningTree.rootAgentId })
-                      }
-                    />
-                  </View>
-                ) : null}
-                <AgentTreeCanvas
-                  key={selectedRunningTree.rootAgentId}
-                  tree={selectedRunningTree}
-                  theme={theme}
-                  compact={layout.compact}
-                  lang={lang}
-                  onOpenAgent={openAgent}
-                />
-              </View>
-            ) : null}
-          </ScrollView>
+          <CollapsibleTreeList
+            trees={runningTrees}
+            expandedId={expandedRunningId}
+            onToggle={(id) =>
+              setExpandedRunningId((prev) => (prev === id ? null : id))
+            }
+            theme={theme}
+            compact={layout.compact}
+            lang={lang}
+            padding={padding}
+            openAgent={openAgent}
+            showLiveStatus
+          />
         )
       ) : historyTrees.length === 0 ? (
         <View
@@ -1361,130 +1471,18 @@ export function GlobalTeamGraphScreen({
           </Text>
         </View>
       ) : (
-        <ScrollView
-          style={{ flex: 1 }}
-          contentContainerStyle={{ padding, gap: 10 }}
-        >
-          <View
-            style={{
-              width: "100%",
-              maxWidth: 860,
-              alignSelf: "center",
-              gap: 10,
-            }}
-          >
-            {historyTrees.map((tr) => {
-              const expanded = expandedHistoryId === tr.rootAgentId;
-              return (
-                <View
-                  key={tr.rootAgentId}
-                  style={{
-                    borderRadius: 12,
-                    borderWidth: 1,
-                    borderColor: expanded
-                      ? theme.colors.accent
-                      : theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                    overflow: "hidden",
-                  }}
-                >
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingRight: openAgent ? 14 : 0,
-                      gap: 10,
-                    }}
-                  >
-                    <Pressable
-                      accessibilityRole="button"
-                      onPress={() =>
-                        setExpandedHistoryId((prev) =>
-                          prev === tr.rootAgentId ? null : tr.rootAgentId,
-                        )
-                      }
-                      style={({ hovered }: HoverState) => ({
-                        flex: 1,
-                        minWidth: 0,
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 12,
-                        paddingHorizontal: 16,
-                        paddingVertical: 14,
-                        backgroundColor: hovered
-                          ? theme.colors.surface2
-                          : "transparent",
-                      })}
-                    >
-                      <Icon
-                        name={expanded ? "ChevronDown" : "ChevronRight"}
-                        size={16}
-                        color={theme.colors.foregroundMuted}
-                      />
-                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: theme.colors.foreground,
-                            fontSize: 14,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {tr.title}
-                        </Text>
-                        <Text
-                          numberOfLines={1}
-                          style={{
-                            color: theme.colors.foregroundMuted,
-                            fontSize: 12,
-                          }}
-                        >
-                          {[
-                            folderBasename(tr.cwd),
-                            t.agentCountLabel(tr.totalAgents),
-                            formatShortTime(tr.updatedAt),
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        </Text>
-                      </View>
-                    </Pressable>
-
-                    {openAgent ? (
-                      <ToolbarButton
-                        theme={theme}
-                        icon="ArrowUpRight"
-                        label={t.openSubagentBtn}
-                        onPress={() => openAgent({ agentId: tr.rootAgentId })}
-                      />
-                    ) : null}
-                  </View>
-
-                  {expanded ? (
-                    <View
-                      style={{
-                        borderTopWidth: 1,
-                        borderTopColor: theme.colors.border,
-                        backgroundColor: theme.colors.surface0,
-                        padding: layout.compact ? 12 : 18,
-                      }}
-                    >
-                      <AgentTreeCanvas
-                        tree={tr}
-                        theme={theme}
-                        compact={layout.compact}
-                        lang={lang}
-                        hideHeader
-                        onOpenAgent={openAgent}
-                      />
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })}
-          </View>
-        </ScrollView>
+        <CollapsibleTreeList
+          trees={historyTrees}
+          expandedId={expandedHistoryId}
+          onToggle={(id) =>
+            setExpandedHistoryId((prev) => (prev === id ? null : id))
+          }
+          theme={theme}
+          compact={layout.compact}
+          lang={lang}
+          padding={padding}
+          openAgent={openAgent}
+        />
       )}
     </View>
   );

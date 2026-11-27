@@ -17,6 +17,7 @@ import {
 import { hostTitles as titles, useUiLanguage } from "./client/locale.ts";
 import { SettingsTeamConfigSurface } from "./client/TeamConfigScreen.tsx";
 import {
+  AgentConversationGraphPanel,
   focusWorkspaceGraphAgent,
   GlobalTeamGraphScreen,
   WorkspaceConversationGraphPanel,
@@ -105,6 +106,18 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
+  const supportsAgentPanel = typeof client.addAgentPanel === "function";
+  if (supportsAgentPanel) {
+    cleanups.push(
+      client.addAgentPanel({
+        id: "team-agent-graph",
+        title: titles.message("teamGraph"),
+        icon: "Users",
+        Component: AgentConversationGraphPanel,
+      }),
+    );
+  }
+
   cleanups.push(
     client.addWorkspacePanel({
       id: "team-graph",
@@ -176,8 +189,12 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["team", "graph", "pipeline", "agents", "subagents", "状态图"],
       context: "agent",
       onSelect({ workspace, agent, openPanel }) {
-        focusWorkspaceGraphAgent(workspace.id, agent.id);
-        openPanel("team-graph");
+        if (supportsAgentPanel) {
+          openPanel("team-agent-graph");
+        } else {
+          focusWorkspaceGraphAgent(workspace.id, agent.id);
+          openPanel("team-graph");
+        }
       },
     }),
   );
@@ -212,8 +229,12 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
         if (!trimmed || trimmed === "status" || trimmed === "graph") {
-          focusWorkspaceGraphAgent(workspace.id, agent.id);
-          openPanel("team-graph");
+          if (supportsAgentPanel) {
+            openPanel("team-agent-graph");
+          } else {
+            focusWorkspaceGraphAgent(workspace.id, agent.id);
+            openPanel("team-graph");
+          }
           return;
         }
         await rpc(startTeamTaskRpc, {
@@ -222,7 +243,9 @@ export default function contribute(client: PluginClientContext) {
           agentId: agent.id,
           rawArgs: trimmed,
         });
-        focusWorkspaceGraphAgent(workspace.id, agent.id);
+        if (!supportsAgentPanel) {
+          focusWorkspaceGraphAgent(workspace.id, agent.id);
+        }
       },
     }),
   );
