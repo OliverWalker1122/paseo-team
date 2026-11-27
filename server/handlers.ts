@@ -833,7 +833,6 @@ export async function fetchLiveAgentMap(
 ): Promise<Map<string, LiveAgentRecord>> {
   try {
     const listed = await paseo.agents.list({
-      filter: { includeArchived: true },
       page: { limit: 200 },
     });
     return parseAgentEntriesToMap(listed.entries);
@@ -1134,6 +1133,7 @@ export function buildConversationGraphFromMap(
 
   if (!rootId) {
     return {
+      workspaceId: input.workspaceId ?? null,
       viewerAgentId: input.agentId ?? null,
       rootAgentId: null,
       tree: null,
@@ -1143,6 +1143,7 @@ export function buildConversationGraphFromMap(
   const tree = buildAgentTree(rootId, liveMap, lang);
   if (!tree || (!tree.isTeamChat && tree.totalAgents <= 1)) {
     return {
+      workspaceId: tree?.workspaceId ?? input.workspaceId ?? null,
       viewerAgentId: input.agentId ?? null,
       rootAgentId: rootId,
       tree: null,
@@ -1150,6 +1151,7 @@ export function buildConversationGraphFromMap(
   }
 
   return {
+    workspaceId: tree.workspaceId ?? input.workspaceId ?? null,
     viewerAgentId: input.agentId ?? null,
     rootAgentId: rootId,
     tree,

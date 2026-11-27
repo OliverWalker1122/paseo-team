@@ -221,7 +221,6 @@ function createLiveAgentHubManager() {
       if (hub.disposed) return;
       void paseo.agents
         .list({
-          filter: { includeArchived: true },
           page: { limit: 200 },
           subscribe: {},
         })

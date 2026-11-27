@@ -497,7 +497,10 @@ function sampleTree(
   };
 }
 
-function createClientMock() {
+function createClientMock(options?: {
+  initialAgents?: Array<Record<string, unknown>>;
+}) {
+  const agentPanels: Array<Record<string, unknown>> = [];
   const workspacePanels: Array<Record<string, unknown>> = [];
   const screens: Array<Record<string, unknown>> = [];
   const sidebarItems: Array<Record<string, unknown>> = [];
@@ -508,11 +511,16 @@ function createClientMock() {
   const composerItems: Array<Record<string, unknown>> = [];
   const timelineTransformers: Array<Record<string, unknown>> = [];
   const timelineRenderers: Array<Record<string, unknown>> = [];
-  const openedPanels: Array<{ panelId: string; workspaceId: string }> = [];
+  const openedPanels: Array<{
+    panelId: string;
+    workspaceId: string;
+    agentId?: string;
+  }> = [];
   const pills = new Map<
     string,
     { workspaceId: string; agentId: string; label: string; onPress: () => void }
   >();
+  let released = false;
 
   let agentSubCallbacks: {
     snapshot: (data: {
@@ -532,9 +540,16 @@ function createClientMock() {
       agents: {
         async list() {
           return {
+            entries: (options?.initialAgents ?? []).map((agent) => ({ agent })),
             subscription: {
               subscribe(cbs: NonNullable<typeof agentSubCallbacks>) {
                 agentSubCallbacks = cbs;
+                return () => {
+                  agentSubCallbacks = null;
+                };
+              },
+              async release() {
+                released = true;
               },
             },
           };
@@ -552,6 +567,10 @@ function createClientMock() {
     addSettingsScreen: (c: Record<string, unknown>) => {
       settingsScreens.push(c);
       return () => settingsScreens.splice(settingsScreens.indexOf(c), 1);
+    },
+    addAgentPanel: (c: Record<string, unknown>) => {
+      agentPanels.push(c);
+      return () => agentPanels.splice(agentPanels.indexOf(c), 1);
     },
     addWorkspacePanel: (c: Record<string, unknown>) => {
       workspacePanels.push(c);
@@ -607,13 +626,21 @@ function createClientMock() {
       timelineRenderers.push(c);
       return () => timelineRenderers.splice(timelineRenderers.indexOf(c), 1);
     },
-    openPanel(panelId: string, opts: { workspaceId: string }) {
-      openedPanels.push({ panelId, workspaceId: opts.workspaceId });
+    openPanel(
+      panelId: string,
+      opts: { workspaceId: string; agentId?: string },
+    ) {
+      openedPanels.push({
+        panelId,
+        workspaceId: opts.workspaceId,
+        ...(opts.agentId ? { agentId: opts.agentId } : {}),
+      });
     },
   };
 
   return {
     client,
+    agentPanels,
     workspacePanels,
     screens,
     sidebarItems,
@@ -626,6 +653,7 @@ function createClientMock() {
     timelineRenderers,
     openedPanels,
     pills,
+    isStreamReleased: () => released,
     pushAgentSnapshot(agents: Array<Record<string, unknown>>) {
       agentSubCallbacks!.snapshot({
         entries: agents.map((agent) => ({ agent })),
@@ -650,13 +678,25 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   uiSandbox.reset();
   const clientEntry = await import("../index.client.tsx");
   const { TEAM_ENABLED_METADATA_KEY } = await import("../shared/contracts.ts");
-  const mock = createClientMock();
+  const mock = createClientMock({
+    initialAgents: [
+      {
+        id: "initial-team",
+        workspaceId: "wks_init",
+        status: "idle",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+  });
   const cleanup = clientEntry.default(mock.client as never);
   await new Promise((r) => setTimeout(r, 10));
 
+  assert.equal(mock.agentPanels[0].id, "team-agent-graph");
   assert.equal(mock.workspacePanels[0].id, "team-graph");
   assert.equal(mock.screens[0].id, "team-center");
   assert.equal(mock.composerItems[0].id, "team-mode");
+  // Initial list().entries seeds composer pills immediately without waiting for reconnect snapshot
+  assert.equal(mock.pills.get("initial-team")?.label, "团队");
 
   // Pills derive purely from live Paseo agent stream:
   // - standalone chats get NO pill
@@ -689,7 +729,9 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(mock.pills.get("team-dev")?.label, "团队 · 1 运行中");
 
   mock.pills.get("team-root")!.onPress();
-  assert.equal(mock.openedPanels[0].panelId, "team-graph");
+  assert.equal(mock.openedPanels[0].panelId, "team-agent-graph");
+  assert.equal(mock.openedPanels[0].workspaceId, "wks_todo");
+  assert.equal(mock.openedPanels[0].agentId, "team-root");
 
   mock.pushAgentRemove("team-dev");
   assert.equal(mock.pills.get("team-root")?.label, "团队");
@@ -712,6 +754,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   await slash.onSubmit({ ...baseCtx, args: "status" });
   await slash.onSubmit({ ...baseCtx, args: "新增暗色模式" });
   assert.equal(openedScreens.length, 1);
+  assert.equal(mock.openedPanels.at(-1)?.panelId, "team-agent-graph");
   assert.equal(rpcCalls.length, 1);
 
   // Workspace badge renders running & attention states cleanly
@@ -743,6 +786,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
 
   cleanup();
   assert.equal(mock.composerItems.length, 0);
+  assert.equal(mock.isStreamReleased(), true);
 });
 
 test("TeamComposerToggle persists selected state across new-workspace, draft, and agent, and hides on subagents", async () => {
@@ -867,8 +911,11 @@ test("TeamComposerToggle persists selected state across new-workspace, draft, an
 
 test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, and TeamKickoffBubble render & interact", async () => {
   uiSandbox.reset();
-  const { GlobalTeamGraphScreen, WorkspaceConversationGraphPanel } =
-    await import("../client/TeamGraphPanel.tsx");
+  const {
+    AgentConversationGraphPanel,
+    GlobalTeamGraphScreen,
+    WorkspaceConversationGraphPanel,
+  } = await import("../client/TeamGraphPanel.tsx");
   const { parseKickoffMessage, TeamKickoffBubble } =
     await import("../client/KickoffTimelineItem.tsx");
   const { buildKickoffPrompt } = await import("../server/prompts.ts");
@@ -1087,7 +1134,75 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     "full-access",
   );
 
-  // 2. Global Team Screen: defaults to Running tab with header switcher; History tab is vertical list with click-to-expand DAG
+  // 1b. AgentConversationGraphPanel isolates by (workspaceId, params.agentId), rejects mismatched workspace events,
+  //     and empty workspace panel hides Back-to-main-chat button cleanly
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: AgentConversationGraphPanel,
+    props: {
+      workspaceId: "wks_todo",
+      params: { agentId: "coord-1" },
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  // Event for a different workspace is ignored
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_other",
+    viewerAgentId: "other-1",
+    rootAgentId: "other-1",
+    tree: sampleTree({
+      rootAgentId: "other-1",
+      workspaceId: "wks_other",
+      title: "不该串入的其他工作区",
+    }),
+  });
+  uiSandbox.renderer.rerender();
+  assert.doesNotMatch(
+    collectText(uiSandbox.renderer.root),
+    /不该串入的其他工作区/,
+  );
+
+  // Matching event renders cleanly
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_todo",
+    viewerAgentId: "coord-1",
+    rootAgentId: "coord-1",
+    tree: sampleTree(),
+  });
+  uiSandbox.renderer.rerender();
+  assert.match(collectText(uiSandbox.renderer.root), /自定义组件透明度滑块/);
+
+  // Empty workspace panel (no agentId, tree=null) hides "返回主对话"
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: WorkspaceConversationGraphPanel,
+    props: {
+      workspaceId: "wks_empty",
+      theme: THEME,
+      layout: { compact: true, platform: "android" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_empty",
+    viewerAgentId: null,
+    rootAgentId: null,
+    tree: null,
+  });
+  uiSandbox.renderer.rerender();
+  const emptyWsText = collectText(uiSandbox.renderer.root);
+  assert.match(emptyWsText, /当前对话还没有团队会话或子会话/);
+  assert.doesNotMatch(emptyWsText, /返回主对话/);
+
+  // 2. Global Team Screen: BOTH Running and History tabs use the same vertical click-to-expand list UI
   uiSandbox.renderer.unmount();
   uiSandbox.renderer.render({
     __vnode: true,
@@ -1123,15 +1238,18 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   });
   uiSandbox.renderer.rerender();
 
-  // Running tab shows both running sessions in top switcher, NOT the history session's DAG
+  // Running tab starts collapsed just like History tab: shows both rows + live status counts, NOT expanded DAG cards yet
   const runningViewText = collectText(uiSandbox.renderer.root);
   assert.match(runningViewText, /运行中 \(2\)/);
   assert.match(runningViewText, /历史 \(1\)/);
   assert.match(runningViewText, /自定义组件透明度滑块/);
+  assert.match(runningViewText, /1 运行中/);
   assert.match(runningViewText, /第二个运行中任务/);
+  assert.match(runningViewText, /2 运行中/);
   assert.doesNotMatch(runningViewText, /已完成历史任务/);
+  assert.doesNotMatch(runningViewText, /点击上方任意角色卡片/);
 
-  // Click second running session in the top header switcher
+  // Click second running row to expand its inline DAG, then click again to collapse
   const run2Btn = findNodes(
     uiSandbox.renderer.root,
     (n) =>
@@ -1140,6 +1258,15 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.ok(run2Btn);
   (run2Btn.props.onPress as () => void)();
   uiSandbox.renderer.rerender();
+  assert.match(collectText(uiSandbox.renderer.root), /点击上方任意角色卡片/);
+  assert.match(collectText(uiSandbox.renderer.root), /开发者/);
+
+  (run2Btn.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+  assert.doesNotMatch(
+    collectText(uiSandbox.renderer.root),
+    /点击上方任意角色卡片/,
+  );
 
   // Switch to History tab: row is collapsed by default (no DAG nodes rendered yet)
   const historyTabBtn = findNodes(

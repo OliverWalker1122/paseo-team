@@ -136,6 +136,7 @@ export const AgentTreeSnapshotSchema = z.object({
 });
 
 export const ConversationGraphPayloadSchema = z.object({
+  workspaceId: z.string().nullable().optional(),
   viewerAgentId: z.string().nullable(),
   rootAgentId: z.string().nullable(),
   tree: AgentTreeSnapshotSchema.nullable(),
