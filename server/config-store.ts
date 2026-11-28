@@ -12,11 +12,25 @@ import os from "node:os";
 import path from "node:path";
 
 export type ComplexMode = "expert" | "simple";
+export type CoordinatorFailoverStrategy =
+  "off" | "handoff" | "wait_reset" | "handoff_then_wait";
 
-export interface RoleModelSpec {
+export interface BaseRoleModelSpec {
   model: string;
   thinking?: string;
   mode?: string;
+}
+
+export interface RoleModelSpec extends BaseRoleModelSpec {
+  fallbacks?: BaseRoleModelSpec[];
+}
+
+export interface CoordinatorFailoverConfig {
+  strategy: CoordinatorFailoverStrategy;
+  fallbacks: BaseRoleModelSpec[];
+  maxHandoffs?: number;
+  triggerOnOverload?: boolean;
+  continuePrompt?: string;
 }
 
 export interface TeamPreset {
@@ -34,6 +48,52 @@ export interface PaseoTeamConfig {
   teams: Record<string, TeamPreset>;
   default: string | null;
   projects: Record<string, string>;
+  coordinatorFailover?: CoordinatorFailoverConfig;
+}
+
+export const DEFAULT_MAX_HANDOFFS = 3;
+
+export function defaultCoordinatorFailover(): CoordinatorFailoverConfig {
+  return {
+    strategy: "off",
+    fallbacks: [],
+    maxHandoffs: DEFAULT_MAX_HANDOFFS,
+    triggerOnOverload: false,
+  };
+}
+
+export function normalizeCoordinatorFailover(
+  raw: unknown,
+): CoordinatorFailoverConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaultCoordinatorFailover();
+  }
+  const r = raw as Record<string, unknown>;
+  const strategy: CoordinatorFailoverStrategy =
+    r.strategy === "handoff" ||
+    r.strategy === "wait_reset" ||
+    r.strategy === "handoff_then_wait"
+      ? r.strategy
+      : "off";
+  const fallbacks = normalizeFallbackList(r.fallbacks);
+  const rawMax =
+    typeof r.maxHandoffs === "number" && Number.isFinite(r.maxHandoffs)
+      ? Math.round(r.maxHandoffs)
+      : DEFAULT_MAX_HANDOFFS;
+  const maxHandoffs = Math.min(10, Math.max(1, rawMax));
+  const triggerOnOverload = r.triggerOnOverload === true;
+  const continuePrompt =
+    typeof r.continuePrompt === "string" && r.continuePrompt.trim()
+      ? r.continuePrompt.trim().slice(0, 500)
+      : undefined;
+
+  return {
+    strategy,
+    fallbacks,
+    maxHandoffs,
+    triggerOnOverload,
+    ...(continuePrompt ? { continuePrompt } : {}),
+  };
 }
 
 /** Stored marker for a role with no model picked yet; tasks refuse to start until it is set. */
@@ -83,7 +143,7 @@ function normalizeMode(raw: unknown): ComplexMode {
   return "simple";
 }
 
-export function normalizeRoleSpec(raw: unknown): RoleModelSpec {
+function normalizeBaseRoleSpec(raw: unknown): BaseRoleModelSpec {
   // Schema v3/v4 stored Paseo agent-profile names as bare strings. Only
   // "provider/model" strings carry a model; anything else falls back to Auto.
   if (typeof raw === "string") {
@@ -117,6 +177,33 @@ export function normalizeRoleSpec(raw: unknown): RoleModelSpec {
   return { model: AUTO_MODEL };
 }
 
+function normalizeFallbackList(raw: unknown): BaseRoleModelSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BaseRoleModelSpec[] = [];
+  for (const item of raw) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === "string" && !item.trim()) continue;
+    const spec = normalizeBaseRoleSpec(item);
+    if (spec.model && spec.model !== AUTO_MODEL && spec.model.includes("/")) {
+      out.push(spec);
+    }
+  }
+  return out;
+}
+
+export function normalizeRoleSpec(raw: unknown): RoleModelSpec {
+  const base = normalizeBaseRoleSpec(raw);
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const fallbacks = normalizeFallbackList(
+      (raw as Record<string, unknown>).fallbacks,
+    );
+    if (fallbacks.length > 0) {
+      return { ...base, fallbacks };
+    }
+  }
+  return base;
+}
+
 function normalizeRoleSpecList(raw: unknown): RoleModelSpec[] {
   if (!Array.isArray(raw)) return [{ model: AUTO_MODEL }];
   const out: RoleModelSpec[] = [];
@@ -129,14 +216,24 @@ function normalizeRoleSpecList(raw: unknown): RoleModelSpec[] {
   return out.length > 0 ? out : [{ model: AUTO_MODEL }];
 }
 
+function baseSpecEqual(a: BaseRoleModelSpec, b?: BaseRoleModelSpec): boolean {
+  return (
+    a.model === b?.model &&
+    (a.thinking ?? "") === (b?.thinking ?? "") &&
+    (a.mode ?? "") === (b?.mode ?? "")
+  );
+}
+
 function specsEqual(a: RoleModelSpec[], b: RoleModelSpec[]): boolean {
   if (a.length !== b.length) return false;
-  return a.every(
-    (item, idx) =>
-      item.model === b[idx]?.model &&
-      (item.thinking ?? "") === (b[idx]?.thinking ?? "") &&
-      (item.mode ?? "") === (b[idx]?.mode ?? ""),
-  );
+  return a.every((item, idx) => {
+    const other = b[idx];
+    if (!baseSpecEqual(item, other)) return false;
+    const fa = item.fallbacks ?? [];
+    const fb = other?.fallbacks ?? [];
+    if (fa.length !== fb.length) return false;
+    return fa.every((f, fIdx) => baseSpecEqual(f, fb[fIdx]));
+  });
 }
 
 export function createEmptyConfig(): PaseoTeamConfig {
@@ -163,6 +260,7 @@ export function createEmptyConfig(): PaseoTeamConfig {
     },
     default: "Standard",
     projects: {},
+    coordinatorFailover: defaultCoordinatorFailover(),
   };
 }
 
@@ -254,6 +352,7 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
     teams,
     default: defaultTeam,
     projects,
+    coordinatorFailover: normalizeCoordinatorFailover(obj.coordinatorFailover),
   };
 }
 

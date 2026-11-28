@@ -41,7 +41,7 @@
     "lint": "node scripts/check.mjs --lint",
     "check:plugin": "node scripts/check.mjs",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run check:plugin",
-    "test:unit": "node --experimental-strip-types --test tests/check.test.ts tests/config-store.test.ts tests/prompts.test.ts tests/handlers.test.ts tests/client-ui.test.ts",
+    "test:unit": "node --experimental-strip-types --test tests/check.test.ts tests/config-store.test.ts tests/prompts.test.ts tests/failover.test.ts tests/handlers.test.ts tests/client-ui.test.ts",
     "test:integration": "node --experimental-strip-types --test tests/hooks.integration.test.ts",
     "test:coverage": "node scripts/coverage.mjs --min-lines=80",
     "coverage:badge": "node scripts/coverage.mjs --write-badge --min-lines=80",
@@ -60,7 +60,6 @@
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
-    "yaml": "2.9.1",
     "zod": "^4.4.3"
   },
   "overrides": {

@@ -177,10 +177,13 @@ class StatefulTreeRenderer {
       }
       const rawChildren = resolvedProps.children;
       const childList = Array.isArray(rawChildren)
-        ? rawChildren
+        ? [...rawChildren]
         : rawChildren !== undefined
           ? [rawChildren]
           : [];
+      if (resolvedProps.trailing !== undefined) {
+        childList.push(resolvedProps.trailing);
+      }
       const children = childList
         .map((c, idx) => this.evalNode(c, `${instanceKey}.${idx}`))
         .filter((x): x is RenderedNode | string => x !== null);
@@ -424,9 +427,9 @@ function sampleTree(
 ): AgentTreeSnapshotDto {
   return {
     rootAgentId: "coord-1",
-    workspaceId: "wks_todo",
-    title: "自定义组件透明度滑块",
-    cwd: "/path/to/test-workspace",
+    workspaceId: "wks_demo",
+    title: "实现用户偏好设置",
+    cwd: "/workspace/demo-app",
     isTeamChat: true,
     totalAgents: 3,
     runningCount: 1,
@@ -442,10 +445,10 @@ function sampleTree(
           {
             agentId: "coord-1",
             parentAgentId: null,
-            workspaceId: "wks_todo",
+            workspaceId: "wks_demo",
             role: "coordinator",
             label: "主控",
-            title: "自定义组件透明度滑块",
+            title: "实现用户偏好设置",
             modelBadge: "claude/claude-opus-5-5 · high",
             status: "idle",
             createdAt: "2026-11-28T00:00:00.000Z",
@@ -461,10 +464,10 @@ function sampleTree(
           {
             agentId: "dev-1",
             parentAgentId: "coord-1",
-            workspaceId: "wks_todo",
+            workspaceId: "wks_demo",
             role: "developer",
             label: "开发者",
-            title: "Developer: 透明度滑块实现",
+            title: "Developer: 偏好设置实现",
             modelBadge: "antigravity/gemini-4-neon · xhigh",
             status: "running",
             createdAt: "2026-11-28T00:01:00.000Z",
@@ -480,12 +483,11 @@ function sampleTree(
           {
             agentId: "rev-1",
             parentAgentId: "coord-1",
-            workspaceId: "wks_todo",
+            workspaceId: "wks_demo",
             role: "code-reviewer",
             label: "代码审查 #1",
             title: "Code Reviewer #1",
             modelBadge: "codex/gpt-6.2-astra · high",
-            perspectiveLabel: "需求规格与真实边界场景",
             status: "idle",
             createdAt: "2026-11-28T00:03:00.000Z",
             updatedAt: "2026-11-28T00:03:30.000Z",
@@ -515,6 +517,10 @@ function createClientMock(options?: {
     panelId: string;
     workspaceId: string;
     agentId?: string;
+  }> = [];
+  const openedScreens: Array<{
+    screenId: string;
+    params?: Record<string, string>;
   }> = [];
   const pills = new Map<
     string,
@@ -636,6 +642,9 @@ function createClientMock(options?: {
         ...(opts.agentId ? { agentId: opts.agentId } : {}),
       });
     },
+    openScreen(input: { screenId: string; params?: Record<string, string> }) {
+      openedScreens.push(input);
+    },
   };
 
   return {
@@ -652,6 +661,7 @@ function createClientMock(options?: {
     timelineTransformers,
     timelineRenderers,
     openedPanels,
+    openedScreens,
     pills,
     isStreamReleased: () => released,
     pushAgentSnapshot(agents: Array<Record<string, unknown>>) {
@@ -694,6 +704,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(mock.agentPanels[0].id, "team-agent-graph");
   assert.equal(mock.workspacePanels[0].id, "team-graph");
   assert.equal(mock.screens[0].id, "team-center");
+  assert.equal(mock.screens[1].id, "team-conversation");
   assert.equal(mock.composerItems[0].id, "team-mode");
   // Initial list().entries seeds composer pills immediately without waiting for reconnect snapshot
   assert.equal(mock.pills.get("initial-team")?.label, "团队");
@@ -711,7 +722,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     },
     {
       id: "team-root",
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       status: "running",
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
@@ -719,9 +730,20 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(mock.pills.has("standalone-1"), false);
   assert.equal(mock.pills.get("team-root")?.label, "团队");
 
+  // Non-team chat with an ordinary subagent must NOT receive a Team composer pill
+  mock.pushAgentUpsert({
+    id: "standalone-child",
+    workspaceId: "wks_test",
+    labels: { "paseo.parent-agent-id": "standalone-1" },
+    status: "running",
+  });
+  assert.equal(mock.pills.has("standalone-1"), false);
+  assert.equal(mock.pills.has("standalone-child"), false);
+  mock.pushAgentRemove("standalone-child");
+
   mock.pushAgentUpsert({
     id: "team-dev",
-    workspaceId: "wks_todo",
+    workspaceId: "wks_demo",
     labels: { "paseo.parent-agent-id": "team-root" },
     status: "running",
   });
@@ -729,12 +751,33 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(mock.pills.get("team-dev")?.label, "团队 · 1 运行中");
 
   mock.pills.get("team-root")!.onPress();
-  assert.equal(mock.openedPanels[0].panelId, "team-agent-graph");
-  assert.equal(mock.openedPanels[0].workspaceId, "wks_todo");
-  assert.equal(mock.openedPanels[0].agentId, "team-root");
+  assert.equal(mock.openedScreens[0].screenId, "team-conversation");
+  assert.deepEqual(mock.openedScreens[0].params, {
+    workspaceId: "wks_demo",
+    agentId: "team-root",
+  });
 
   mock.pushAgentRemove("team-dev");
   assert.equal(mock.pills.get("team-root")?.label, "团队");
+
+  // Superseded failed subagent (handed off to a live running backup) must NOT show stale attention badge
+  mock.pushAgentUpsert({
+    id: "dev-old",
+    workspaceId: "wks_demo",
+    labels: { "paseo.parent-agent-id": "team-root" },
+    status: "error",
+    metadata: { "paseo-team.handoffTo": "dev-new" },
+  });
+  mock.pushAgentUpsert({
+    id: "dev-new",
+    workspaceId: "wks_demo",
+    labels: { "paseo.parent-agent-id": "team-root" },
+    status: "running",
+    metadata: { "paseo-team.handoffFrom": "dev-old" },
+  });
+  assert.equal(mock.pills.get("team-root")?.label, "团队 · 1 运行中");
+  mock.pushAgentRemove("dev-old");
+  mock.pushAgentRemove("dev-new");
 
   // Slash command routes: setup, status, and task start
   const slash = mock.slashCommands[0] as {
@@ -743,19 +786,39 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   const openedScreens: unknown[] = [];
   const rpcCalls: unknown[] = [];
   const baseCtx = {
-    workspace: { id: "wks_todo", directory: "/tmp/todo" },
+    workspace: { id: "wks_demo", directory: "/workspace/demo-app" },
     agent: { id: "team-root" },
     openScreen: (x: unknown) => openedScreens.push(x),
     openPanel: (id: string) =>
-      mock.openedPanels.push({ panelId: id, workspaceId: "wks_todo" }),
-    rpc: async (_c: unknown, input: unknown) => rpcCalls.push(input),
+      mock.openedPanels.push({ panelId: id, workspaceId: "wks_demo" }),
+    rpc: async (_c: unknown, input: unknown) => {
+      rpcCalls.push(input);
+      return {
+        toAgentId: "backup-1",
+        toModel: "codex/gpt-6.2-astra",
+        preservedSubagentCount: 1,
+        message: "ok",
+      };
+    },
   };
   await slash.onSubmit({ ...baseCtx, args: "setup" });
   await slash.onSubmit({ ...baseCtx, args: "status" });
+  await slash.onSubmit({ ...baseCtx, args: "handoff codex/gpt-6.2-astra" });
   await slash.onSubmit({ ...baseCtx, args: "新增暗色模式" });
-  assert.equal(openedScreens.length, 1);
-  assert.equal(mock.openedPanels.at(-1)?.panelId, "team-agent-graph");
-  assert.equal(rpcCalls.length, 1);
+  assert.equal(openedScreens.length, 3);
+  assert.deepEqual(openedScreens[1], {
+    screenId: "team-conversation",
+    params: { workspaceId: "wks_demo", agentId: "team-root" },
+  });
+  assert.deepEqual(openedScreens[2], {
+    screenId: "team-conversation",
+    params: { workspaceId: "wks_demo", agentId: "backup-1" },
+  });
+  assert.equal(rpcCalls.length, 2);
+  assert.deepEqual(rpcCalls[0], {
+    agentId: "team-root",
+    targetModel: "codex/gpt-6.2-astra",
+  });
 
   // Workspace badge renders running & attention states cleanly
   const BadgeComp = mock.rowBadges[0].Component as (p: unknown) => unknown;
@@ -763,7 +826,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     __vnode: true,
     type: BadgeComp,
     props: {
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       theme: THEME,
       layout: { compact: false },
     },
@@ -848,7 +911,7 @@ test("TeamComposerToggle persists selected state across new-workspace, draft, an
   };
 
   // New workspace: toggles metadata cleanly without touching prompt
-  const nw = makeComposer({ context: "new-workspace", prompt: "透明度设置" });
+  const nw = makeComposer({ context: "new-workspace", prompt: "用户偏好设置" });
   uiSandbox.composer = nw.composer;
   uiSandbox.renderer.render({
     __vnode: true,
@@ -867,7 +930,7 @@ test("TeamComposerToggle persists selected state across new-workspace, draft, an
     value: true,
   });
   assert.equal(nw.state.metadata[TEAM_ENABLED_METADATA_KEY], true);
-  assert.equal(nw.state.prompt, "透明度设置");
+  assert.equal(nw.state.prompt, "用户偏好设置");
 
   // Transitioning to open agent keeps toggle SELECTED (`value=true`)
   nw.state.context = "agent";
@@ -913,6 +976,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.reset();
   const {
     AgentConversationGraphPanel,
+    ConversationTeamScreen,
     GlobalTeamGraphScreen,
     WorkspaceConversationGraphPanel,
   } = await import("../client/TeamGraphPanel.tsx");
@@ -994,10 +1058,10 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     savedConfigs.push(payload.config);
     return { ...bundle, config: payload.config };
   });
-  uiSandbox.workspaces.set("wks_todo", {
-    id: "wks_todo",
-    directory: "/path/to/test-workspace",
-    name: "todo",
+  uiSandbox.workspaces.set("wks_demo", {
+    id: "wks_demo",
+    directory: "/workspace/demo-app",
+    name: "demo-app",
   });
 
   // 1. Workspace graph panel: renders live tree, node inspector, Back to main chat, and Config toggle
@@ -1006,7 +1070,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     __vnode: true,
     type: WorkspaceConversationGraphPanel,
     props: {
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       theme: THEME,
       layout: { compact: false, platform: "web" },
       navigation: {
@@ -1134,14 +1198,36 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     "full-access",
   );
 
-  // 1b. AgentConversationGraphPanel isolates by (workspaceId, params.agentId), rejects mismatched workspace events,
-  //     and empty workspace panel hides Back-to-main-chat button cleanly
+  // 1b. ConversationTeamScreen (opened by composer pill via openScreen) + AgentConversationGraphPanel
+  //     isolate strictly by (workspaceId, agentId) and reject mismatched workspace events
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: ConversationTeamScreen,
+    props: {
+      params: { workspaceId: "wks_demo", agentId: "coord-1" },
+      theme: THEME,
+      layout: { compact: true, platform: "android" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_demo",
+    viewerAgentId: "coord-1",
+    rootAgentId: "coord-1",
+    tree: sampleTree(),
+  });
+  uiSandbox.renderer.rerender();
+  assert.match(collectText(uiSandbox.renderer.root), /实现用户偏好设置/);
+
   uiSandbox.renderer.unmount();
   uiSandbox.renderer.render({
     __vnode: true,
     type: AgentConversationGraphPanel,
     props: {
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       params: { agentId: "coord-1" },
       theme: THEME,
       layout: { compact: false, platform: "web" },
@@ -1169,13 +1255,13 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
 
   // Matching event renders cleanly
   uiSandbox.emitSubscription("paseo_team.conversation.watch", {
-    workspaceId: "wks_todo",
+    workspaceId: "wks_demo",
     viewerAgentId: "coord-1",
     rootAgentId: "coord-1",
     tree: sampleTree(),
   });
   uiSandbox.renderer.rerender();
-  assert.match(collectText(uiSandbox.renderer.root), /自定义组件透明度滑块/);
+  assert.match(collectText(uiSandbox.renderer.root), /实现用户偏好设置/);
 
   // Empty workspace panel (no agentId, tree=null) hides "返回主对话"
   uiSandbox.renderer.unmount();
@@ -1220,7 +1306,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     trees: [
       sampleTree({
         rootAgentId: "coord-1",
-        title: "自定义组件透明度滑块",
+        title: "实现用户偏好设置",
         runningCount: 1,
       }),
       sampleTree({
@@ -1242,7 +1328,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   const runningViewText = collectText(uiSandbox.renderer.root);
   assert.match(runningViewText, /运行中 \(2\)/);
   assert.match(runningViewText, /历史 \(1\)/);
-  assert.match(runningViewText, /自定义组件透明度滑块/);
+  assert.match(runningViewText, /实现用户偏好设置/);
   assert.match(runningViewText, /1 运行中/);
   assert.match(runningViewText, /第二个运行中任务/);
   assert.match(runningViewText, /2 运行中/);
@@ -1374,4 +1460,330 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     collectText(uiSandbox.renderer.root),
     /antigravity\/gemini-4-neon/,
   );
+
+  // 4. CoordinatorHandoffCard + CoordinatorRecoveryBanner + Failover setup controls
+  const { createCoordinatorHandoffCard } =
+    await import("../client/HandoffTimelineItem.tsx");
+  const openedFromCard: Array<{ ws: string; target: string }> = [];
+  const HandoffCard = createCoordinatorHandoffCard({
+    onOpenTeamGraph(ws, target) {
+      openedFromCard.push({ ws, target });
+    },
+  });
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: HandoffCard,
+    props: {
+      agentId: "coord-1",
+      theme: THEME,
+      item: {
+        type: "plugin",
+        kind: "team-coordinator-handoff",
+        version: 1,
+        data: {
+          direction: "from",
+          fromAgentId: "coord-1",
+          toAgentId: "coord-2",
+          fromModel: "claude/claude-opus-5-5",
+          toModel: "codex/gpt-6.2-astra",
+          reason: "quota",
+          preservedSubagents: [
+            {
+              agentId: "dev-1",
+              role: "developer",
+              status: "idle",
+              title: "Developer",
+            },
+          ],
+          handoffCount: 1,
+          workspaceId: "wks_demo",
+          at: "2026-11-28T04:00:00.000Z",
+        },
+      },
+    },
+  });
+  const cardText = collectText(uiSandbox.renderer.root);
+  assert.match(cardText, /主控已交接至备用模型标签页/);
+  assert.match(cardText, /claude\/claude-opus-5-5 -> codex\/gpt-6\.2-astra/);
+  assert.match(cardText, /已保留 1 个原 Developer/);
+  const openGraphBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("在团队图谱查看"),
+  )[0];
+  assert.ok(openGraphBtn);
+  (openGraphBtn.props.onPress as () => void)();
+  assert.deepEqual(openedFromCard, [{ ws: "wks_demo", target: "coord-2" }]);
+
+  // Recovery banner & manual handoff button in WorkspaceConversationGraphPanel
+  const recoveryCalls: unknown[] = [];
+  const handoffCalls: unknown[] = [];
+  uiSandbox.rpcHandlers.set(
+    "paseo_team.coordinator.recovery.control",
+    async (input) => {
+      recoveryCalls.push(input);
+      return { ok: true, message: "ok" };
+    },
+  );
+  uiSandbox.rpcHandlers.set("paseo_team.coordinator.handoff", async (input) => {
+    handoffCalls.push(input);
+    return {
+      fromAgentId: "coord-1",
+      toAgentId: "coord-backup",
+      toModel: "codex/gpt-6.2-astra",
+      preservedSubagentCount: 2,
+      message: "switched",
+    };
+  });
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: WorkspaceConversationGraphPanel,
+    props: {
+      workspaceId: "wks_demo",
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_demo",
+    viewerAgentId: "coord-1",
+    rootAgentId: "coord-1",
+    tree: sampleTree({
+      recovery: {
+        agentId: "coord-1",
+        phase: "waiting_reset",
+        strategy: "handoff_then_wait",
+        reason: "5h limit reached",
+        usedPct: 100,
+        resetsAt: "2026-11-28T09:00:00.000Z",
+        nextCheckAt: "2026-11-28T09:01:00.000Z",
+        updatedAt: "2026-11-28T04:00:00.000Z",
+      },
+    }),
+  });
+  uiSandbox.renderer.rerender();
+  const recoveryText = collectText(uiSandbox.renderer.root);
+  assert.match(recoveryText, /主控等待 5h 额度重置/);
+  assert.match(recoveryText, /5h 已用 100%/);
+  assert.match(recoveryText, /切换主控模型/);
+
+  const cancelWaitBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("取消等待"),
+  )[0];
+  assert.ok(cancelWaitBtn);
+  (cancelWaitBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(recoveryCalls[0], {
+    agentId: "coord-1",
+    action: "cancel",
+    language: "zh",
+  });
+
+  const switchCoordBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("切换主控模型"),
+  )[0];
+  assert.ok(switchCoordBtn);
+  (switchCoordBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(handoffCalls.length, 1);
+  assert.equal(openedAgents.at(-1)?.agentId, "coord-backup");
+
+  // 5. TeamConfigView: separate Coordinator section, dynamic reviewers, per-role backups, and pure Quota policy
+  const { TeamConfigView } = await import("../client/TeamConfigScreen.tsx");
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: TeamConfigView,
+    props: {
+      theme: THEME,
+      compact: false,
+      cwd: "/workspace/demo-app",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  const initialCfgText = collectText(uiSandbox.renderer.root);
+  assert.match(initialCfgText, /跟随当前对话/);
+  assert.match(initialCfgText, /限额兜底策略/);
+
+  // Expand standalone Coordinator Backup panel even while strategy is "off", add & remove a backup model
+  const coordBackupToggle = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      String(n.props.accessibilityLabel ?? "").startsWith("主控 · 备用"),
+  )[0];
+  assert.ok(coordBackupToggle);
+  (coordBackupToggle.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+  const addCoordBackupBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("添加备用模型"),
+  )[0];
+  assert.ok(addCoordBackupBtn);
+  (addCoordBackupBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(savedConfigs.at(-1)?.coordinatorFailover?.fallbacks.length, 1);
+
+  const removeCoordBackupBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      String(n.props.accessibilityLabel ?? "").startsWith("移除 · 备用 #1"),
+  )[0];
+  assert.ok(removeCoordBackupBtn);
+  (removeCoordBackupBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(savedConfigs.at(-1)?.coordinatorFailover?.fallbacks.length, 0);
+  // Collapse Coordinator backup panel
+  (coordBackupToggle.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+
+  // Add a 3rd code reviewer via "+ 添加审查员"
+  const addCodeRevBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("添加审查员"),
+  )[0];
+  assert.ok(addCodeRevBtn);
+  (addCodeRevBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(savedConfigs.at(-1)?.teams["标准"].codeReviewers.length, 3);
+  assert.match(collectText(uiSandbox.renderer.root), /代码审查 #3/);
+
+  // Remove the 3rd code reviewer via inline Trash2 button
+  const removeRev3Btn = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      String(n.props.accessibilityLabel ?? "").startsWith("移除 · 代码审查 #3"),
+  )[0];
+  assert.ok(removeRev3Btn);
+  (removeRev3Btn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(savedConfigs.at(-1)?.teams["标准"].codeReviewers.length, 2);
+
+  // Enable separatePlanReviewers and add a 3rd plan reviewer via inline footer button
+  const sepPlanSwitch = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "SettingsSwitch" &&
+      String(n.props.label).includes("单独设置方案审查"),
+  )[0];
+  assert.ok(sepPlanSwitch);
+  (sepPlanSwitch.props.onValueChange as (v: boolean) => void)(true);
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  const addPlanRevBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("添加方案审查"),
+  )[0];
+  assert.ok(addPlanRevBtn);
+  (addPlanRevBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(savedConfigs.at(-1)?.teams["标准"].planReviewers.length, 3);
+
+  // Pure Quota protection policy: switching to handoff_then_wait with zero backups shows helpful hint
+  const strategySelect = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "SettingsSelect" && n.props.label === "撞 5h 限额策略",
+  )[0];
+  assert.ok(strategySelect);
+  (strategySelect.props.onValueChange as (v: string) => void)(
+    "handoff_then_wait",
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(
+    savedConfigs.at(-1)?.coordinatorFailover?.strategy,
+    "handoff_then_wait",
+  );
+  assert.match(collectText(uiSandbox.renderer.root), /尚未配置任何备用模型/);
+
+  // Expand per-role Backup panel on Developer and add a cross-provider backup model (clears zero-backup hint!)
+  const devBackupToggle = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      String(n.props.accessibilityLabel ?? "").startsWith("开发者 · 备用"),
+  )[0];
+  assert.ok(devBackupToggle);
+  (devBackupToggle.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+  assert.match(collectText(uiSandbox.renderer.root), /暂无备用模型/);
+
+  const addDevFallbackBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("添加备用模型"),
+  )[0];
+  assert.ok(addDevFallbackBtn);
+  (addDevFallbackBtn.props.onPress as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(
+    savedConfigs.at(-1)?.teams["标准"].developer.fallbacks?.length,
+    1,
+  );
+  assert.equal(
+    savedConfigs.at(-1)?.teams["标准"].developer.fallbacks?.[0].model,
+    "claude/claude-opus-5-5",
+  );
+  assert.doesNotMatch(
+    collectText(uiSandbox.renderer.root),
+    /尚未配置任何备用模型/,
+  );
+
+  const overloadSwitch = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "SettingsSwitch" && String(n.props.label).includes("服务过载"),
+  )[0];
+  assert.ok(overloadSwitch);
+  (overloadSwitch.props.onValueChange as (v: boolean) => void)(true);
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.equal(
+    savedConfigs.at(-1)?.coordinatorFailover?.triggerOnOverload,
+    true,
+  );
+
+  // 6. Parallel Developer node card (scopeLabel) + Subagent Handoff Card rendering
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: HandoffCard,
+    props: {
+      agentId: "dev-1",
+      theme: THEME,
+      item: {
+        type: "plugin",
+        kind: "team-coordinator-handoff",
+        version: 1,
+        data: {
+          direction: "from",
+          role: "developer",
+          fromAgentId: "dev-1",
+          toAgentId: "dev-2",
+          fromModel: "claude/claude-opus-5-5",
+          toModel: "codex/gpt-6.2-astra",
+          reason: "quota",
+          preservedSubagents: [],
+          handoffCount: 1,
+          workspaceId: "wks_demo",
+          at: "2026-11-28T04:00:00.000Z",
+        },
+      },
+    },
+  });
+  const subCardText = collectText(uiSandbox.renderer.root);
+  assert.match(subCardText, /子会话已切换至备用模型/);
+  assert.doesNotMatch(subCardText, /尚未派发子会话/);
 });

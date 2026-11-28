@@ -2,7 +2,15 @@ import type {
   PluginButtonRegistration,
   PluginClientContext,
 } from "@getpaseo/plugin/client";
-import { TEAM_ENABLED_METADATA_KEY } from "../shared/contracts.ts";
+import {
+  hasTeamSlashPrefix,
+  TEAM_ENABLED_METADATA_KEY,
+  TEAM_HANDOFF_FROM_METADATA_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_ROLE_LABEL_KEY,
+  TEAM_SUBAGENT_METADATA_KEY,
+} from "../shared/contracts.ts";
 import { UI_TEXT } from "../shared/i18n.ts";
 import { toUiLanguage } from "./locale.ts";
 import { focusWorkspaceGraphAgent } from "./TeamGraphPanel.tsx";
@@ -11,9 +19,13 @@ interface TrackedAgent {
   id: string;
   workspaceId: string;
   parentAgentId: string | null;
+  handoffGroup: string | null;
+  handoffFrom: string | null;
+  handoffTo: string | null;
   status: string;
   requiresAttention: boolean;
   isTeamEnabled: boolean;
+  isTeamSubagent: boolean;
   background: boolean;
 }
 
@@ -42,7 +54,16 @@ export function registerTeamComposerPills(
       if (!a?.parentAgentId || !agents.has(a.parentAgentId)) break;
       cur = a.parentAgentId;
     }
-    return cur;
+    // Follow handoff chain to canonical active coordinator so old & new tabs share counts
+    let canonical = cur;
+    const seenHandoff = new Set<string>();
+    while (canonical && !seenHandoff.has(canonical)) {
+      seenHandoff.add(canonical);
+      const a = agents.get(canonical);
+      if (!a?.handoffTo || !agents.has(a.handoffTo)) break;
+      canonical = a.handoffTo;
+    }
+    return canonical;
   };
 
   const computeLabelForAgent = (agentId: string): string | null => {
@@ -53,9 +74,15 @@ export function registerTeamComposerPills(
     let childCount = 0;
     let runningChildren = 0;
     let attentionChildren = 0;
+    let hasTeamChild = false;
     for (const candidate of agents.values()) {
       if (candidate.id === rootId || candidate.background) continue;
       if (findRootId(candidate.id) === rootId) {
+        if (candidate.isTeamSubagent) hasTeamChild = true;
+        const isSuperseded = Boolean(
+          candidate.handoffTo && agents.has(candidate.handoffTo),
+        );
+        if (isSuperseded) continue;
         childCount += 1;
         if (
           candidate.status === "running" ||
@@ -69,11 +96,15 @@ export function registerTeamComposerPills(
       }
     }
 
+    const isTeamTree = Boolean(
+      root?.isTeamEnabled || root?.handoffGroup || hasTeamChild,
+    );
+    if (!isTeamTree) return null;
+
     if (attentionChildren > 0) return t.pillAttention(attentionChildren);
     if (runningChildren > 0) return t.pillRunning(runningChildren);
     if (childCount > 0) return t.pillSubagents(childCount);
-    if (root?.isTeamEnabled) return t.pillDefault;
-    return null;
+    return t.pillDefault;
   };
 
   const syncAllPills = () => {
@@ -106,6 +137,16 @@ export function registerTeamComposerPills(
                 onPress() {
                   const targetWsId =
                     agents.get(agentId)?.workspaceId ?? info.workspaceId;
+                  if (typeof client.openScreen === "function") {
+                    client.openScreen({
+                      screenId: "team-conversation",
+                      params: {
+                        workspaceId: targetWsId,
+                        agentId,
+                      },
+                    });
+                    return;
+                  }
                   if (useAgentPanel) {
                     client.openPanel("team-agent-graph", {
                       workspaceId: targetWsId,
@@ -136,6 +177,7 @@ export function registerTeamComposerPills(
     id: string;
     workspaceId?: string | null;
     parentAgentId?: string | null;
+    title?: string | null;
     labels?: Record<string, string> | null;
     metadata?: Record<string, unknown> | null;
     status?: string;
@@ -151,20 +193,47 @@ export function registerTeamComposerPills(
       (typeof raw.parentAgentId === "string" && raw.parentAgentId) ||
       (typeof labelParent === "string" && labelParent) ||
       null;
-    const isTeamEnabled = Boolean(
-      raw.metadata &&
-      typeof raw.metadata === "object" &&
-      raw.metadata[TEAM_ENABLED_METADATA_KEY] === true,
-    );
+    const meta =
+      raw.metadata && typeof raw.metadata === "object" ? raw.metadata : {};
+    const isTeamEnabled =
+      meta[TEAM_ENABLED_METADATA_KEY] === true ||
+      hasTeamSlashPrefix(typeof raw.title === "string" ? raw.title : "");
+    const isTeamSubagent =
+      meta[TEAM_SUBAGENT_METADATA_KEY] === true ||
+      Boolean(
+        raw.labels &&
+        typeof raw.labels === "object" &&
+        typeof raw.labels[TEAM_ROLE_LABEL_KEY] === "string" &&
+        raw.labels[TEAM_ROLE_LABEL_KEY].trim(),
+      );
+    const handoffGroup =
+      typeof meta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
+      meta[TEAM_HANDOFF_GROUP_METADATA_KEY]
+        ? (meta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string)
+        : null;
+    const handoffFrom =
+      typeof meta[TEAM_HANDOFF_FROM_METADATA_KEY] === "string" &&
+      meta[TEAM_HANDOFF_FROM_METADATA_KEY]
+        ? (meta[TEAM_HANDOFF_FROM_METADATA_KEY] as string)
+        : null;
+    const handoffTo =
+      typeof meta[TEAM_HANDOFF_TO_METADATA_KEY] === "string" &&
+      meta[TEAM_HANDOFF_TO_METADATA_KEY]
+        ? (meta[TEAM_HANDOFF_TO_METADATA_KEY] as string)
+        : null;
     agents.set(raw.id, {
       id: raw.id,
       workspaceId: raw.workspaceId,
       parentAgentId,
+      handoffGroup,
+      handoffFrom,
+      handoffTo,
       status: raw.status ?? "idle",
       requiresAttention:
         Array.isArray(raw.pendingPermissions) &&
         raw.pendingPermissions.length > 0,
       isTeamEnabled,
+      isTeamSubagent,
       background: Boolean(raw.background),
     });
   };

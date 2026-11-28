@@ -1,0 +1,1916 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { saveConfig } from "../server/config-store.ts";
+import { CoordinatorFailoverManager } from "../server/failover.ts";
+import {
+  assessProviderUsage,
+  classifyTurnInterruption,
+  computeResetDelayMs,
+  findNativeQuotaNotice,
+  isExcludedNonQuotaError,
+  isFallbackProviderEligible,
+  isOverloadFailureMessage,
+  isQuotaFailureMessage,
+  parseResetTimeFromText,
+  redactSensitiveText,
+} from "../server/quota.ts";
+import {
+  COORDINATOR_HANDOFF_TIMELINE_KIND,
+  TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_ENABLED_METADATA_KEY,
+  TEAM_HANDOFF_COUNT_METADATA_KEY,
+  TEAM_HANDOFF_FROM_METADATA_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_ROLE_LABEL_KEY,
+  TEAM_SCOPE_LABEL_KEY,
+  TEAM_SLOT_LABEL_KEY,
+  TEAM_WAVE_LABEL_KEY,
+} from "../shared/contracts.ts";
+
+process.env.SKIP_DOTENV = "true";
+process.env.DOTENV_CONFIG_PATH = "/dev/null";
+
+test("quota classification matches real 5h/rate limits while excluding context, billing, and prose", () => {
+  assert.equal(isQuotaFailureMessage("You've hit your 5-hour limit"), true);
+  assert.equal(isQuotaFailureMessage("HTTP 429 Too Many Requests"), true);
+  assert.equal(isQuotaFailureMessage("usage_limit_reached"), true);
+  assert.equal(isQuotaFailureMessage("Quota exceeded for model"), true);
+
+  // Exclusions (context, billing, and auth errors must never trigger quota failover)
+  assert.equal(isExcludedNonQuotaError("context_length_exceeded"), true);
+  assert.equal(isQuotaFailureMessage("maximum context length exceeded"), false);
+  assert.equal(isQuotaFailureMessage("credit balance is too low"), false);
+  assert.equal(isQuotaFailureMessage("invalid_api_key HTTP 401"), false);
+  assert.equal(isQuotaFailureMessage("Normal syntax error in TS"), false);
+
+  assert.equal(isOverloadFailureMessage("HTTP 529 overloaded_error"), true);
+  assert.equal(
+    isOverloadFailureMessage("Service is temporarily overloaded"),
+    true,
+  );
+  assert.equal(isOverloadFailureMessage("context window exceeded"), false);
+});
+
+test("parseResetTimeFromText handles ISO, relative durations, date+clock, and clock formats", () => {
+  const now = Date.parse("2026-11-28T10:00:00.000Z");
+  assert.equal(
+    parseResetTimeFromText("Limit resets at 2026-11-28T14:30:00Z", now),
+    "2026-11-28T14:30:00.000Z",
+  );
+  assert.equal(
+    parseResetTimeFromText("Please try again in 2 hours 15 minutes", now),
+    "2026-11-28T12:15:00.000Z",
+  );
+  assert.equal(
+    parseResetTimeFromText("Usage limit reached · resets in 45m", now),
+    "2026-11-28T10:45:00.000Z",
+  );
+  assert.equal(
+    parseResetTimeFromText(
+      "You've hit your limit · resets Nov 29, 3pm UTC",
+      now,
+    ),
+    "2026-11-29T15:00:00.000Z",
+  );
+  assert.equal(
+    parseResetTimeFromText("You've hit your limit · resets 5:30 PM UTC", now),
+    "2026-11-28T17:30:00.000Z",
+  );
+  assert.equal(parseResetTimeFromText("No time mentioned here", now), null);
+});
+
+test("findNativeQuotaNotice and classifyTurnInterruption prevent false positives on non-zero output or canceled turns", () => {
+  const now = Date.parse("2026-11-28T10:00:00.000Z");
+  const baseSnap = {
+    id: "coord-1",
+    provider: "claude",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T09:59:00.000Z",
+    lastUsage: { outputTokens: 0 },
+  };
+
+  // Claude zero-output boilerplate matches
+  const claudeNotice = findNativeQuotaNotice({
+    snapshot: baseSnap,
+    turnId: "t1",
+    nowMs: now,
+    page: {
+      entries: [
+        {
+          provider: "claude",
+          turnId: "t1",
+          timestamp: "2026-11-28T09:59:30.000Z",
+          item: {
+            type: "assistant_message",
+            messageId: "m-quota",
+            text: "You've hit your session limit · resets 3pm UTC",
+          },
+        },
+      ],
+    },
+  });
+  assert.ok(claudeNotice);
+  assert.equal(claudeNotice.id, "m-quota");
+  assert.equal(claudeNotice.parsedResetsAt, "2026-11-28T15:00:00.000Z");
+
+  // Non-zero output prose mentioning rate limit MUST NOT match
+  assert.equal(
+    findNativeQuotaNotice({
+      snapshot: { ...baseSnap, lastUsage: { outputTokens: 42 } },
+      page: {
+        entries: [
+          {
+            turnId: "t2",
+            timestamp: "2026-11-28T09:59:30.000Z",
+            item: {
+              type: "assistant_message",
+              messageId: "m-prose",
+              text: "You've hit your session limit · resets 3pm UTC",
+            },
+          },
+        ],
+      },
+    }),
+    null,
+  );
+
+  // Error timeline item matches even without assistant message
+  const errNotice = findNativeQuotaNotice({
+    snapshot: { ...baseSnap, provider: "codex" },
+    page: {
+      entries: [
+        {
+          turnId: "t3",
+          timestamp: "2026-11-28T09:59:40.000Z",
+          item: {
+            type: "error",
+            message: "Usage limit reached. Try again in 30 minutes.",
+          },
+        },
+      ],
+    },
+    nowMs: now,
+  });
+  assert.ok(errNotice);
+  assert.equal(errNotice.parsedResetsAt, "2026-11-28T10:30:00.000Z");
+
+  // Canceled turns never trigger
+  assert.equal(
+    classifyTurnInterruption({
+      outcome: { kind: "canceled", reason: "user" },
+      snapshot: baseSnap,
+      nowMs: now,
+    }),
+    null,
+  );
+
+  // Overload requires triggerOnOverload=true
+  assert.equal(
+    classifyTurnInterruption({
+      outcome: {
+        kind: "failed",
+        error: { code: "overloaded_error", message: "HTTP 529 overloaded" },
+      },
+      snapshot: baseSnap,
+      triggerOnOverload: false,
+      nowMs: now,
+    }),
+    null,
+  );
+  const overloadHit = classifyTurnInterruption({
+    outcome: {
+      kind: "failed",
+      error: { code: "overloaded_error", message: "HTTP 529 overloaded" },
+    },
+    snapshot: baseSnap,
+    triggerOnOverload: true,
+    nowMs: now,
+  });
+  assert.equal(overloadHit?.reason, "overload");
+});
+
+test("assessProviderUsage is fail-closed across multi-window reports and redacts secrets", () => {
+  const now = Date.parse("2026-11-28T10:00:00.000Z");
+  const blockedUsage = {
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:00.000Z",
+        windows: [
+          {
+            id: "five_hour",
+            label: "5-hour",
+            usedPct: 100,
+            resetsAt: "2026-11-28T13:00:00.000Z",
+          },
+          { id: "weekly", label: "Weekly", usedPct: 40 },
+        ],
+      },
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:00.000Z",
+        windows: [{ id: "5h", label: "5h", remainingPct: 75 }],
+      },
+    ],
+  };
+
+  const claudeBlocked = assessProviderUsage({
+    usageResponse: blockedUsage,
+    providerId: "claude",
+    nowMs: now,
+  });
+  assert.equal(claudeBlocked.state, "blocked");
+  assert.deepEqual(claudeBlocked.exhaustedWindowIds, ["five_hour"]);
+  assert.equal(claudeBlocked.resetsAt, "2026-11-28T13:00:00.000Z");
+
+  const codexReady = assessProviderUsage({
+    usageResponse: blockedUsage,
+    providerId: "codex",
+    nowMs: now,
+  });
+  assert.equal(codexReady.state, "ready");
+  assert.equal(codexReady.usedPct, 25);
+
+  // Missing previously exhausted window fails closed as unknown
+  const missingReq = assessProviderUsage({
+    usageResponse: {
+      providers: [
+        {
+          providerId: "claude",
+          status: "available",
+          fetchedAt: "2026-11-28T09:59:00.000Z",
+          windows: [{ id: "weekly", label: "Weekly", usedPct: 30 }],
+        },
+      ],
+    },
+    providerId: "claude",
+    nowMs: now,
+    requiredWindowIds: ["five_hour"],
+  });
+  assert.equal(missingReq.state, "unknown");
+
+  // Unknown provider returns no_source and remains eligible as fallback if ready
+  assert.equal(
+    assessProviderUsage({
+      usageResponse: blockedUsage,
+      providerId: "antigravity",
+      nowMs: now,
+    }).state,
+    "no_source",
+  );
+  assert.equal(
+    isFallbackProviderEligible({
+      providerId: "claude",
+      usageResponse: blockedUsage,
+      nowMs: now,
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    isFallbackProviderEligible({
+      providerId: "codex",
+      usageResponse: blockedUsage,
+      cooldownUntilMs: now + 60_000,
+      nowMs: now,
+    }).eligible,
+    false,
+  );
+  assert.equal(
+    isFallbackProviderEligible({
+      providerId: "codex",
+      usageResponse: blockedUsage,
+      nowMs: now,
+    }).eligible,
+    true,
+  );
+
+  // Reset delay adds grace + bounded jitter
+  assert.equal(
+    computeResetDelayMs({
+      resetsAt: "2026-11-28T10:05:00.000Z",
+      nowMs: now,
+      jitterRatio: 0.5,
+    }),
+    5 * 60_000 + 60_000 + 7_500,
+  );
+
+  // Secret redaction
+  const dirty =
+    "Use Bearer eyJhbGciOiJIUzI1NiJ9.abcdef and sk-ant-api03-1234567890abcdef123456 and OPENAI_API_KEY=sk-proj-abcdefghijklmnop";
+  const clean = redactSensitiveText(dirty);
+  assert.doesNotMatch(clean, /eyJhbGci/);
+  assert.doesNotMatch(clean, /sk-ant-api03/);
+  assert.doesNotMatch(clean, /sk-proj-/);
+  assert.match(clean, /\[REDACTED\]/);
+});
+
+function createFailoverEnv(t: test.TestContext) {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-failover-"));
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const agents = new Map<string, Record<string, unknown>>();
+  const timelines = new Map<string, Array<Record<string, unknown>>>();
+  const appendedItems: Array<{
+    agentId: string;
+    item: Record<string, unknown>;
+  }> = [];
+  const createdAgents: Array<{
+    workspaceId?: string;
+    options: Record<string, unknown>;
+  }> = [];
+  const sentMessages: Array<{
+    agentId: string;
+    text: string;
+    options?: unknown;
+  }> = [];
+  let archivedCount = 0;
+  let createSeq = 0;
+  let usageResponse: unknown = { providers: [] };
+
+  const paseo = {
+    providers: {
+      async snapshot() {
+        return {
+          entries: [
+            {
+              provider: "claude",
+              label: "Claude",
+              status: "ready",
+              modes: [{ id: "auto" }],
+              models: [
+                {
+                  id: "claude-opus-5-5",
+                  label: "Opus 5.5",
+                  thinkingOptions: [{ id: "high", label: "High" }],
+                  defaultThinkingOptionId: "high",
+                },
+              ],
+            },
+            {
+              provider: "codex",
+              label: "Codex",
+              status: "ready",
+              modes: [{ id: "auto-review" }, { id: "auto" }],
+              models: [
+                {
+                  id: "gpt-6.2-astra",
+                  label: "GPT-6.2-Astra",
+                  thinkingOptions: [{ id: "high", label: "High" }],
+                  defaultThinkingOptionId: "high",
+                },
+              ],
+            },
+            {
+              provider: "antigravity",
+              label: "Antigravity",
+              status: "ready",
+              modes: [{ id: "auto" }],
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  thinkingOptions: [{ id: "xhigh", label: "Extra" }],
+                  defaultThinkingOptionId: "xhigh",
+                },
+              ],
+            },
+          ],
+        };
+      },
+      async listUsage() {
+        return usageResponse;
+      },
+    },
+    workspaces: {
+      ref(workspaceId: string) {
+        return {
+          agents: {
+            async create(options: Record<string, unknown>) {
+              const id = `backup-coord-${++createSeq}`;
+              createdAgents.push({ workspaceId, options });
+              const cfg = options.config as {
+                provider: string;
+                thinkingOptionId?: string;
+              };
+              const [prov, ...rest] = cfg.provider.split("/");
+              agents.set(id, {
+                id,
+                workspaceId,
+                parentAgentId:
+                  typeof options.parent === "string" ? options.parent : null,
+                cwd,
+                provider: prov,
+                model: rest.join("/") || null,
+                thinkingOptionId: cfg.thinkingOptionId ?? null,
+                title: options.title ?? "",
+                status: "running",
+                metadata: {
+                  ...((options.metadata as Record<string, unknown>) ?? {}),
+                },
+                labels: {
+                  ...((options.labels as Record<string, string>) ?? {}),
+                },
+                createdAt: new Date(
+                  Date.now() + createSeq * 1000,
+                ).toISOString(),
+                updatedAt: new Date(
+                  Date.now() + createSeq * 1000,
+                ).toISOString(),
+              });
+              return { id };
+            },
+          },
+        };
+      },
+    },
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      async create(options: Record<string, unknown>) {
+        const id = `backup-coord-${++createSeq}`;
+        createdAgents.push({ options });
+        agents.set(id, {
+          id,
+          workspaceId: null,
+          parentAgentId: null,
+          cwd,
+          provider: "codex",
+          status: "running",
+          metadata: {
+            ...((options.metadata as Record<string, unknown>) ?? {}),
+          },
+          labels: {},
+        });
+        return { id };
+      },
+      ref(agentId: string) {
+        return {
+          async refresh() {
+            const agent = agents.get(agentId);
+            return agent ? { agent } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const existing = agents.get(agentId);
+            if (existing) {
+              const next = {
+                ...((existing.metadata as Record<string, unknown>) ?? {}),
+              };
+              for (const [k, v] of Object.entries(patch)) {
+                if (v === null) delete next[k];
+                else next[k] = v;
+              }
+              existing.metadata = next;
+            }
+          },
+          async send(text: string, options?: unknown) {
+            sentMessages.push({ agentId, text, options });
+          },
+          async archive() {
+            archivedCount += 1;
+          },
+          timeline: {
+            async refetch() {
+              return { entries: timelines.get(agentId) ?? [] };
+            },
+            async append(item: Record<string, unknown>) {
+              appendedItems.push({ agentId, item });
+              return { seq: 1, epoch: "e1" };
+            },
+          },
+        };
+      },
+    },
+  };
+
+  return {
+    cwd,
+    agents,
+    timelines,
+    appendedItems,
+    createdAgents,
+    sentMessages,
+    paseo: paseo as never,
+    setUsage: (u: unknown) => {
+      usageResponse = u;
+    },
+    getArchivedCount: () => archivedCount,
+  };
+}
+
+test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, preserves Developer/Reviewer, keeps old tab unarchived, and bridges in-flight subagent once", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-11-28T10:00:00.000Z");
+  let stateChanges = 0;
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+    onStateChange: () => {
+      stateChanges += 1;
+    },
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [
+        // Same provider as coordinator -> MUST be skipped automatically
+        { model: "claude/claude-opus-5-5", thinking: "high" },
+        // Cross-provider backup -> selected!
+        { model: "codex/gpt-6.2-astra", thinking: "high", mode: "auto" },
+      ],
+      maxHandoffs: 3,
+      triggerOnOverload: false,
+    },
+  });
+
+  // Seed coordinator A + finished Developer D1 + in-flight Reviewer R1
+  env.agents.set("coord-a", {
+    id: "coord-a",
+    workspaceId: "wks_1",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "实现暗色主题切换",
+    status: "error",
+    lastError: "You've hit your 5-hour limit",
+    lastUserMessageAt: "2026-11-28T09:50:00.000Z",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_DIRECTIVES_METADATA_KEY]: { requireReview: true },
+    },
+    labels: {},
+    createdAt: "2026-11-28T09:40:00.000Z",
+    updatedAt: "2026-11-28T09:59:00.000Z",
+  });
+  env.agents.set("dev-1", {
+    id: "dev-1",
+    workspaceId: "wks_1",
+    parentAgentId: "coord-a",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Developer: 暗色主题",
+    status: "idle",
+    metadata: {},
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+    createdAt: "2026-11-28T09:42:00.000Z",
+    updatedAt: "2026-11-28T09:55:00.000Z",
+  });
+  env.agents.set("rev-1", {
+    id: "rev-1",
+    workspaceId: "wks_1",
+    parentAgentId: "coord-a",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.2-astra",
+    title: "Code Reviewer #1",
+    status: "running",
+    metadata: {},
+    labels: { [TEAM_ROLE_LABEL_KEY]: "code-reviewer" },
+    createdAt: "2026-11-28T09:56:00.000Z",
+    updatedAt: "2026-11-28T09:58:00.000Z",
+  });
+
+  env.timelines.set("coord-a", [
+    {
+      item: {
+        type: "user_message",
+        text: "[Team 任务启动]\n任务目标：实现暗色主题切换 (token sk-ant-api03-supersecretvalue123456)\n生效预设：`Standard`（模式：`simple`）",
+      },
+    },
+    {
+      item: {
+        type: "assistant_message",
+        text: "已派发 Developer 完成改动，现已派发 Reviewer #1 审查。",
+      },
+    },
+  ]);
+  env.timelines.set("dev-1", [
+    {
+      item: {
+        type: "assistant_message",
+        text: "已完成 src/theme.ts 修改并通过全部 12 项测试。",
+      },
+    },
+  ]);
+  env.timelines.set("rev-1", [
+    {
+      item: {
+        type: "assistant_message",
+        text: "REQUEST_CHANGES\nblocking: src/theme.ts:12 缺少高对比度回退。",
+      },
+    },
+  ]);
+
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:30.000Z",
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: "2026-11-28T13:00:00.000Z",
+          },
+        ],
+      },
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:30.000Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 20 }],
+      },
+    ],
+  });
+
+  // Trigger coordinator 5h limit failure
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-a",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "实现暗色主题切换",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "turn-limit",
+      outcome: {
+        kind: "failed",
+        error: {
+          code: "rate_limit_error",
+          message: "You've hit your 5-hour limit",
+        },
+      },
+    },
+    env.paseo,
+  );
+
+  // 1. Created ONE sibling agent in SAME workspace (no parent!), did NOT archive old coordinator
+  assert.equal(env.createdAgents.length, 1);
+  assert.equal(env.createdAgents[0].workspaceId, "wks_1");
+  assert.equal(env.createdAgents[0].options.parent, undefined);
+  assert.equal(env.getArchivedCount(), 0);
+  assert.ok(stateChanges > 0);
+
+  const createdConfig = env.createdAgents[0].options.config as {
+    provider: string;
+    thinkingOptionId?: string;
+    modeId?: string;
+  };
+  assert.equal(createdConfig.provider, "codex/gpt-6.2-astra");
+  assert.equal(createdConfig.thinkingOptionId, "high");
+  assert.equal(createdConfig.modeId, "auto");
+
+  // 2. Handoff prompt preserves Developer/Reviewer IDs, redacts secrets, and notes in-flight rev-1
+  const handoffPrompt = String(env.createdAgents[0].options.prompt);
+  assert.match(handoffPrompt, /dev-1/);
+  assert.match(handoffPrompt, /rev-1/);
+  assert.match(handoffPrompt, /send_agent_prompt/);
+  assert.match(handoffPrompt, /\[REDACTED\]/);
+  assert.doesNotMatch(handoffPrompt, /supersecretvalue/);
+
+  // 3. Metadata links old <-> new coordinator and carries saved directives
+  const oldMeta = env.agents.get("coord-a")?.metadata as Record<
+    string,
+    unknown
+  >;
+  const newMeta = env.agents.get("backup-coord-1")?.metadata as Record<
+    string,
+    unknown
+  >;
+  assert.equal(oldMeta[TEAM_HANDOFF_TO_METADATA_KEY], "backup-coord-1");
+  assert.equal(oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY], "coord-a");
+  assert.equal(newMeta[TEAM_ENABLED_METADATA_KEY], true);
+  assert.equal(newMeta[TEAM_HANDOFF_FROM_METADATA_KEY], "coord-a");
+  assert.equal(newMeta[TEAM_HANDOFF_COUNT_METADATA_KEY], 1);
+  assert.deepEqual(newMeta[TEAM_DIRECTIVES_METADATA_KEY], {
+    requireReview: true,
+  });
+
+  // 4. Inline transition card appended to old coordinator timeline
+  assert.equal(env.appendedItems.length, 1);
+  assert.equal(env.appendedItems[0].agentId, "coord-a");
+  assert.equal(
+    env.appendedItems[0].item.kind,
+    COORDINATOR_HANDOFF_TIMELINE_KIND,
+  );
+
+  // 5. In-flight rev-1 finishes -> bridged ONCE to backup-coord-1!
+  env.agents.get("rev-1")!.status = "idle";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-1",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-a",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {},
+      },
+      turnId: "rev-turn-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "backup-coord-1");
+  assert.match(env.sentMessages[0].text, /REQUEST_CHANGES/);
+  assert.deepEqual(env.sentMessages[0].options, {
+    activeTurnBehavior: "queue",
+  });
+
+  // 6. Later, backup-coord-1 reuses dev-1 via send_agent_prompt -> when dev-1 finishes THAT new turn,
+  //    plugin MUST NOT duplicate Paseo's native callback!
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-1",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-a",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer: 暗色主题",
+        background: false,
+        metadata: {},
+      },
+      turnId: "dev-rework-2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+
+  // 7. Old coordinator receiving another error NEVER spawns a duplicate backup
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-a",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "实现暗色主题切换",
+        background: false,
+        metadata: oldMeta as Record<string, never>,
+      },
+      turnId: "turn-limit-2",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(env.createdAgents.length, 1);
+});
+
+test("CoordinatorFailoverManager supports wait_reset fail-closed scheduling, handoff_then_wait fallback, and manual recovery controls", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-11-28T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  // Configure handoff_then_wait with NO eligible backup (claude exhausted, no other backup listed)
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff_then_wait",
+      fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+      maxHandoffs: 3,
+      continuePrompt: "继续收口当前团队任务。",
+    },
+  });
+
+  env.agents.set("coord-wait", {
+    id: "coord-wait",
+    workspaceId: "wks_w",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "重构缓存层",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T09:58:00.000Z",
+    lastUsage: { outputTokens: 0 },
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.timelines.set("coord-wait", [
+    {
+      provider: "claude",
+      turnId: "t-zero",
+      timestamp: "2026-11-28T09:59:00.000Z",
+      item: {
+        type: "assistant_message",
+        messageId: "notice-1",
+        text: "You've hit your session limit · resets 2026-11-28T10:02:00Z",
+      },
+    },
+  ]);
+
+  // Both claude AND codex exhausted -> handoff_then_wait gracefully falls back to wait_reset!
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:50.000Z",
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: "2026-11-28T10:02:00.000Z",
+          },
+        ],
+      },
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: "2026-11-28T09:59:50.000Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 100 }],
+      },
+    ],
+  });
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-wait",
+        workspaceId: "wks_w",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "重构缓存层",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-zero",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+
+  const waitState = manager.getRecoveryState("coord-wait");
+  assert.ok(waitState);
+  assert.equal(waitState.phase, "waiting_reset");
+  assert.equal(waitState.resetsAt, "2026-11-28T10:02:00.000Z");
+  assert.equal(env.createdAgents.length, 0);
+
+  // Manual resume_now immediately sends configured continuePrompt and clears wait state
+  const resumed = await manager.controlRecovery(env.paseo, {
+    agentId: "coord-wait",
+    action: "resume_now",
+    language: "zh",
+  });
+  assert.equal(resumed.ok, true);
+  assert.equal(manager.getRecoveryState("coord-wait"), null);
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].text, "继续收口当前团队任务。");
+
+  // Manual handoff with explicit targetModel succeeds even when strategy is wait_reset
+  env.setUsage({
+    providers: [
+      {
+        providerId: "antigravity",
+        status: "available",
+        fetchedAt: "2026-11-28T10:00:00.000Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 10 }],
+      },
+    ],
+  });
+  const manual = await manager.manualHandoff(env.paseo, {
+    agentId: "coord-wait",
+    targetModel: "antigravity/gemini-4-neon",
+    language: "zh",
+  });
+  assert.equal(manual.toModel, "antigravity/gemini-4-neon");
+  assert.equal(manual.fromAgentId, "coord-wait");
+  assert.ok(manual.toAgentId);
+
+  // Cancel action clears state cleanly
+  const cancelled = await manager.controlRecovery(env.paseo, {
+    agentId: "coord-wait",
+    action: "cancel",
+    language: "en",
+  });
+  assert.equal(cancelled.ok, true);
+});
+
+test("wait_reset timer reschedules while blocked, auto-resumes once quota clears, and aborts on new user activity", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-11-28T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+    resetGraceMs: 0,
+    fallbackCheckIntervalMs: 25,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "wait_reset",
+      fallbacks: [],
+      maxHandoffs: 3,
+    },
+  });
+
+  env.agents.set("coord-timer", {
+    id: "coord-timer",
+    workspaceId: "wks_t",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Migrate schema",
+    status: "error",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T09:59:00.000Z",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // Start blocked (100% used, reset 20ms in the future)
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: "2026-11-28T10:00:00.000Z",
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: new Date(nowMs + 20).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-timer",
+        workspaceId: "wks_t",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Migrate schema",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-blocked",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getRecoveryState("coord-timer")?.phase, "waiting_reset");
+
+  // First check still blocked -> must NOT send yet
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(env.sentMessages.length, 0);
+  assert.equal(manager.getRecoveryState("coord-timer")?.phase, "waiting_reset");
+
+  // Now quota resets to 0% -> next check sends continuation prompt ONCE and clears state
+  nowMs += 60_000;
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [{ id: "five_hour", label: "5h", usedPct: 0 }],
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-timer");
+  assert.match(env.sentMessages[0].text, /Continue the unfinished task/);
+  assert.equal(manager.getRecoveryState("coord-timer"), null);
+
+  // Anti-race: if user sends a new message while waiting, auto-resume aborts cleanly
+  env.agents.set("coord-race", {
+    id: "coord-race",
+    workspaceId: "wks_t",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Race guard test",
+    status: "error",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T10:00:00.000Z",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: new Date(nowMs + 20).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-race",
+        workspaceId: "wks_t",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Race guard test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-race",
+      outcome: {
+        kind: "failed",
+        error: { message: "rate_limit_error" },
+      },
+    },
+    env.paseo,
+  );
+  // User sends a new message before timer fires
+  env.agents.get("coord-race")!.lastUserMessageAt = "2026-11-28T10:05:00.000Z";
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [{ id: "five_hour", label: "5h", usedPct: 0 }],
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(manager.getRecoveryState("coord-race"), null);
+});
+
+test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without waking exhausted C1, then C1 hands off preserving R1_backup", async (t) => {
+  const env = createFailoverEnv(t);
+  const nowMs = Date.parse("2026-11-28T11:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+          },
+        ],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model: "antigravity/gemini-4-neon", thinking: "xhigh" }],
+      maxHandoffs: 3,
+    },
+  });
+
+  env.agents.set("c1", {
+    id: "c1",
+    workspaceId: "wks_b1",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "审查支付模块",
+    status: "running",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-11-28T10:50:00Z",
+    updatedAt: "2026-11-28T10:55:00Z",
+  });
+  env.agents.set("r1", {
+    id: "r1",
+    workspaceId: "wks_b1",
+    parentAgentId: "c1",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Code Reviewer #1",
+    status: "error",
+    metadata: {},
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_SLOT_LABEL_KEY]: "0",
+    },
+    createdAt: "2026-11-28T10:52:00Z",
+    updatedAt: "2026-11-28T10:59:00Z",
+  });
+  env.timelines.set("r1", [
+    { item: { type: "user_message", text: "Review src/pay.ts thoroughly." } },
+  ]);
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: "2026-11-28T10:59:30Z",
+        windows: [{ id: "five_hour", label: "5h", usedPct: 100 }],
+      },
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: "2026-11-28T10:59:30Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 10 }],
+      },
+      {
+        providerId: "antigravity",
+        status: "available",
+        fetchedAt: "2026-11-28T10:59:30Z",
+        windows: [{ id: "5h", label: "5h", usedPct: 10 }],
+      },
+    ],
+  });
+
+  // Step 1: R1 hits 5h limit FIRST
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "r1",
+        workspaceId: "wks_b1",
+        parentAgentId: "c1",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {},
+      },
+      turnId: "r1-limit",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  // R1_backup created under c1; old r1 NOT archived; c1 NOT woken because claude is in cooldown!
+  assert.equal(env.createdAgents.length, 1);
+  assert.equal(env.createdAgents[0].options.parent, "c1");
+  assert.equal(
+    (env.createdAgents[0].options.config as { provider: string }).provider,
+    "codex/gpt-6.2-astra",
+  );
+  assert.equal(env.sentMessages.length, 0);
+  assert.equal(env.getArchivedCount(), 0);
+  assert.ok(manager.getProviderCooldowns().has("claude"));
+
+  // Step 2: Now C1 hits 5h limit -> hands off to C2 (antigravity), preserving R1_backup (NOT dead r1!)
+  env.agents.get("c1")!.status = "error";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "c1",
+        workspaceId: "wks_b1",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "审查支付模块",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "c1-limit",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.createdAgents.length, 2);
+  const c2Create = env.createdAgents[1];
+  assert.equal(c2Create.options.parent, undefined);
+  const c2Prompt = String(c2Create.options.prompt);
+  assert.match(c2Prompt, /backup-coord-1/);
+  assert.doesNotMatch(c2Prompt, /agent_id=`r1`/);
+
+  // Step 3: R1_backup finishes -> bridged ONCE to C2!
+  const r1BackupId = "backup-coord-1";
+  const c2Id = "backup-coord-2";
+  env.agents.get(r1BackupId)!.status = "idle";
+  env.timelines.set(r1BackupId, [
+    {
+      item: { type: "assistant_message", text: "APPROVE\nAll checks passed." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: r1BackupId,
+        workspaceId: "wks_b1",
+        parentAgentId: "c1",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {},
+      },
+      turnId: "r1b-done",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, c2Id);
+  assert.match(env.sentMessages[0].text, /APPROVE/);
+});
+
+test("Boundary 2 (C1 first, then in-flight R1 on same provider): R1_backup attaches directly to C2 and R1 error never leaks to C2", async (t) => {
+  const env = createFailoverEnv(t);
+  const nowMs = Date.parse("2026-11-28T11:10:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+          },
+        ],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+      maxHandoffs: 3,
+    },
+  });
+
+  env.agents.set("c1", {
+    id: "c1",
+    workspaceId: "wks_b2",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "优化缓存",
+    status: "error",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-11-28T11:00:00Z",
+    updatedAt: "2026-11-28T11:05:00Z",
+  });
+  env.agents.set("r1", {
+    id: "r1",
+    workspaceId: "wks_b2",
+    parentAgentId: "c1",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Code Reviewer #1",
+    status: "running",
+    metadata: {},
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_SLOT_LABEL_KEY]: "0",
+    },
+    createdAt: "2026-11-28T11:02:00Z",
+    updatedAt: "2026-11-28T11:04:00Z",
+  });
+  env.timelines.set("r1", [
+    { item: { type: "user_message", text: "Review cache invalidation." } },
+  ]);
+
+  // Step 1: C1 hits 5h limit FIRST -> C2 (antigravity) created; R1 registered in pendingBridgeChildren
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "c1",
+        workspaceId: "wks_b2",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "优化缓存",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "c1-lim",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(env.createdAgents.length, 1);
+  const c2Id = "backup-coord-1";
+
+  // Step 2: In-flight R1 hits 5h limit -> R1 swaps to R1_backup attached DIRECTLY to C2!
+  //         R1's 5h error MUST NOT be bridged; C2 gets clean swapped notice!
+  env.agents.get("r1")!.status = "error";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "r1",
+        workspaceId: "wks_b2",
+        parentAgentId: "c1",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {},
+      },
+      turnId: "r1-lim",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.createdAgents.length, 2);
+  assert.equal(env.createdAgents[1].options.parent, c2Id);
+  assert.equal(
+    (env.createdAgents[1].options.config as { provider: string }).provider,
+    "codex/gpt-6.2-astra",
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, c2Id);
+  assert.match(env.sentMessages[0].text, /自动切换备用模型/);
+  assert.doesNotMatch(env.sentMessages[0].text, /5-hour limit/);
+});
+
+test("Boundary 3 (Simultaneous Promise.all 5h limit on C1 + R1): per-tree lock serializes with zero duplicates or leaked errors", async (t) => {
+  const env = createFailoverEnv(t);
+  const nowMs = Date.parse("2026-11-28T11:20:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+          },
+        ],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+      maxHandoffs: 3,
+    },
+  });
+
+  env.agents.set("c1", {
+    id: "c1",
+    workspaceId: "wks_b3",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "并发测试",
+    status: "error",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-11-28T11:15:00Z",
+    updatedAt: "2026-11-28T11:19:00Z",
+  });
+  env.agents.set("r1", {
+    id: "r1",
+    workspaceId: "wks_b3",
+    parentAgentId: "c1",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Code Reviewer #1",
+    status: "error",
+    metadata: {},
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_SLOT_LABEL_KEY]: "0",
+    },
+    createdAt: "2026-11-28T11:16:00Z",
+    updatedAt: "2026-11-28T11:19:00Z",
+  });
+
+  // Fire BOTH simultaneously via Promise.all!
+  await Promise.all([
+    manager.onTurnEnded(
+      {
+        agent: {
+          id: "c1",
+          workspaceId: "wks_b3",
+          parentAgentId: null,
+          provider: "claude",
+          cwd: env.cwd,
+          title: "并发测试",
+          background: false,
+          metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+        },
+        turnId: "sim-c1",
+        outcome: {
+          kind: "failed",
+          error: { message: "You've hit your 5-hour limit" },
+        },
+      },
+      env.paseo,
+    ),
+    manager.onTurnEnded(
+      {
+        agent: {
+          id: "r1",
+          workspaceId: "wks_b3",
+          parentAgentId: "c1",
+          provider: "claude",
+          cwd: env.cwd,
+          title: "Code Reviewer #1",
+          background: false,
+          metadata: {},
+        },
+        turnId: "sim-r1",
+        outcome: {
+          kind: "failed",
+          error: { message: "You've hit your 5-hour limit" },
+        },
+      },
+      env.paseo,
+    ),
+  ]);
+
+  // Exactly 2 agents created: 1 backup coordinator (no parent) + 1 backup reviewer (with parent), zero archives!
+  assert.equal(env.createdAgents.length, 2);
+  const newCoords = env.createdAgents.filter((c) => !c.options.parent);
+  const newSubs = env.createdAgents.filter((c) => Boolean(c.options.parent));
+  assert.equal(newCoords.length, 1);
+  assert.equal(newSubs.length, 1);
+  assert.equal(env.getArchivedCount(), 0);
+  // Zero raw 5h error bridges leaked
+  for (const msg of env.sentMessages) {
+    assert.doesNotMatch(msg.text, /5-hour limit/);
+  }
+});
+
+test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continues) & controlRecovery handoff_now on subagent", async (t) => {
+  const env = createFailoverEnv(t);
+  const nowMs = Date.parse("2026-11-28T11:30:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: {
+          model: "claude/claude-opus-5-5",
+          fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+        },
+        codeReviewers: [{ model: "antigravity/gemini-4-neon" }],
+        planReviewers: [{ model: "antigravity/gemini-4-neon" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [],
+      maxHandoffs: 1,
+    },
+  });
+
+  env.agents.set("coord-p", {
+    id: "coord-p",
+    workspaceId: "wks_p",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "并行开发测试",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-11-28T11:20:00Z",
+    updatedAt: "2026-11-28T11:25:00Z",
+  });
+  env.agents.set("dev-auth", {
+    id: "dev-auth",
+    workspaceId: "wks_p",
+    parentAgentId: "coord-p",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Developer: Auth API",
+    status: "error",
+    metadata: {},
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_SCOPE_LABEL_KEY]: "auth-api",
+      [TEAM_WAVE_LABEL_KEY]: "wave-1",
+    },
+    createdAt: "2026-11-28T11:21:00Z",
+    updatedAt: "2026-11-28T11:29:00Z",
+  });
+  env.agents.set("dev-ui", {
+    id: "dev-ui",
+    workspaceId: "wks_p",
+    parentAgentId: "coord-p",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Developer: Settings UI",
+    status: "running",
+    metadata: {},
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_SCOPE_LABEL_KEY]: "settings-ui",
+      [TEAM_WAVE_LABEL_KEY]: "wave-1",
+    },
+    createdAt: "2026-11-28T11:21:05Z",
+    updatedAt: "2026-11-28T11:28:00Z",
+  });
+  env.timelines.set("dev-auth", [
+    {
+      item: { type: "user_message", text: "Implement src/auth.ts allowlist." },
+    },
+    {
+      item: { type: "assistant_message", text: "Started editing src/auth.ts." },
+    },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-auth",
+        workspaceId: "wks_p",
+        parentAgentId: "coord-p",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Developer: Auth API",
+        background: false,
+        metadata: {},
+      },
+      turnId: "dev-auth-lim",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.createdAgents.length, 1);
+  const newDev = env.createdAgents[0];
+  assert.equal(newDev.options.parent, "coord-p");
+  assert.deepEqual(newDev.options.labels, {
+    "paseo.parent-agent-id": "coord-p",
+    [TEAM_ROLE_LABEL_KEY]: "developer",
+    [TEAM_SCOPE_LABEL_KEY]: "auth-api",
+    [TEAM_WAVE_LABEL_KEY]: "wave-1",
+  });
+  assert.match(String(newDev.options.prompt), /git status/);
+  assert.match(String(newDev.options.prompt), /auth-api/);
+  // dev-ui stays completely untouched; old dev-auth stays unarchived with subagent handoff card
+  assert.equal(env.agents.get("dev-ui")?.status, "running");
+  assert.equal(env.getArchivedCount(), 0);
+  assert.equal(env.appendedItems.length, 1);
+  assert.equal(
+    (env.appendedItems[0].item.data as { role?: string }).role,
+    "developer",
+  );
+  // Healthy coordinator receives swap notice
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-p");
+
+  // maxHandoffs=1 prevents infinite automatic loop if the new backup also hits a limit
+  const newDevId = "backup-coord-1";
+  env.agents.get(newDevId)!.status = "error";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: newDevId,
+        workspaceId: "wks_p",
+        parentAgentId: "coord-p",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer: Auth API",
+        background: false,
+        metadata: env.agents.get(newDevId)!.metadata as Record<string, never>,
+      },
+      turnId: "dev-bak-lim",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(env.createdAgents.length, 1);
+  assert.equal(manager.getRecoveryState(newDevId)?.phase, "cooldown_exhausted");
+
+  // Manual controlRecovery("handoff_now") on a subagent overrides maxHandoffs cleanly when another fallback exists
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: {
+          model: "claude/claude-opus-5-5",
+          fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+        },
+        codeReviewers: [{ model: "antigravity/gemini-4-neon" }],
+        planReviewers: [{ model: "antigravity/gemini-4-neon" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [],
+      maxHandoffs: 1,
+    },
+  });
+  // Simulate real Paseo daemon snapshot shape (parentAgentId omitted, parent ONLY in labels["paseo.parent-agent-id"])
+  env.agents.get(newDevId)!.parentAgentId = undefined;
+  const manualSub = await manager.controlRecovery(env.paseo, {
+    agentId: newDevId,
+    action: "handoff_now",
+    language: "zh",
+  });
+  assert.equal(manualSub.ok, true);
+  assert.ok(manualSub.newAgentId);
+  assert.equal(env.createdAgents.length, 2);
+  assert.equal(
+    (env.createdAgents[1].options.labels as Record<string, string>)[
+      "paseo.parent-agent-id"
+    ],
+    "coord-p",
+  );
+});
+
+test("Boundary 5 (wait_reset child-first wake-up): coordinator defers while same-tree subagent is still waiting", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+    resetGraceMs: 0,
+    fallbackCheckIntervalMs: 30,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "wait_reset",
+      fallbacks: [],
+      maxHandoffs: 3,
+    },
+  });
+
+  env.agents.set("cw", {
+    id: "cw",
+    workspaceId: "wks_w2",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "等待子会话先醒",
+    status: "error",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T11:59:00Z",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("rw", {
+    id: "rw",
+    workspaceId: "wks_w2",
+    parentAgentId: "cw",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Code Reviewer #1",
+    status: "error",
+    activeTurn: null,
+    pendingPermissions: [],
+    lastUserMessageAt: "2026-11-28T11:59:00Z",
+    metadata: {},
+    labels: { [TEAM_ROLE_LABEL_KEY]: "code-reviewer" },
+  });
+
+  // Arm C1 with earlier reset (15ms) and R1 with slightly later reset (55ms)
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: new Date(nowMs + 15).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "cw",
+        workspaceId: "wks_w2",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "等待子会话先醒",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "cw-lim",
+      outcome: { kind: "failed", error: { message: "5-hour limit" } },
+    },
+    env.paseo,
+  );
+
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            usedPct: 100,
+            resetsAt: new Date(nowMs + 55).toISOString(),
+          },
+        ],
+      },
+    ],
+  });
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rw",
+        workspaceId: "wks_w2",
+        parentAgentId: "cw",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {},
+      },
+      turnId: "rw-lim",
+      outcome: { kind: "failed", error: { message: "5-hour limit" } },
+    },
+    env.paseo,
+  );
+
+  // Immediately clear claude quota: C1 wakes at 15ms -> MUST defer because rw is still in waitStates!
+  // Then rw wakes at 55ms -> rw resumes FIRST, then C1 resumes after rw!
+  nowMs += 100_000;
+  env.setUsage({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date(nowMs).toISOString(),
+        windows: [{ id: "five_hour", label: "5h", usedPct: 0 }],
+      },
+    ],
+  });
+
+  await new Promise((r) => setTimeout(r, 140));
+  assert.ok(env.sentMessages.length >= 1);
+  assert.equal(env.sentMessages[0].agentId, "rw");
+});

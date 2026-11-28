@@ -3,10 +3,16 @@ import {
   type PluginAgentPanelProps,
   type PluginScreenProps,
   type PluginWorkspacePanelProps,
+  useRpc,
   useSubscription,
   useWorkspace,
 } from "@getpaseo/plugin/client";
-import { Icon, Loading, ScrollView } from "@getpaseo/plugin/client/ui";
+import {
+  Icon,
+  Loading,
+  ScrollView,
+  useToast,
+} from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
 import {
   Pressable,
@@ -17,8 +23,11 @@ import {
 import {
   type AgentRoleDto,
   type AgentTreeSnapshotDto,
+  controlCoordinatorRecoveryRpc,
   type ConversationGraphPayloadDto,
+  type CoordinatorRecoveryStateDto,
   type GraphNodeDto,
+  handoffCoordinatorRpc,
   type LiveAgentStatusDto,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
@@ -166,12 +175,14 @@ function ToolbarButton({
   icon,
   label,
   primary,
+  compact,
   onPress,
 }: {
   theme: PluginTheme;
   icon: string;
   label: string;
   primary?: boolean;
+  compact?: boolean;
   onPress: () => void;
 }) {
   const fg = primary ? theme.colors.accentForeground : theme.colors.foreground;
@@ -182,9 +193,9 @@ function ToolbarButton({
       style={({ hovered }: HoverState) => ({
         flexDirection: "row",
         alignItems: "center",
-        gap: 7,
-        paddingHorizontal: 14,
-        paddingVertical: 8,
+        gap: compact ? 5 : 7,
+        paddingHorizontal: compact ? 10 : 14,
+        paddingVertical: compact ? 6 : 8,
         borderRadius: 8,
         borderWidth: 1,
         borderColor: primary ? theme.colors.accent : theme.colors.border,
@@ -196,8 +207,11 @@ function ToolbarButton({
         opacity: primary && hovered ? 0.9 : 1,
       })}
     >
-      <Icon name={icon} size={15} color={fg} />
-      <Text style={{ color: fg, fontSize: 13, fontWeight: "600" }}>
+      <Icon name={icon} size={compact ? 14 : 15} color={fg} />
+      <Text
+        numberOfLines={1}
+        style={{ color: fg, fontSize: compact ? 12.5 : 13, fontWeight: "600" }}
+      >
         {label}
       </Text>
     </Pressable>
@@ -270,11 +284,23 @@ function NodeCard({
   compact: boolean;
   onSelect: () => void;
 }) {
-  const pal = statusMeta(theme, lang, node.status, node.role);
+  const t = UI_TEXT[lang];
+  const isHandedOff = Boolean(node.handedOffTo);
+  const pal = isHandedOff
+    ? {
+        dot: theme.colors.foregroundMuted,
+        border: theme.colors.border,
+        labelColor: theme.colors.foregroundMuted,
+        pillBg: theme.colors.surface0,
+        pillBorder: theme.colors.border,
+        label: t.statusHandedOff,
+      }
+    : statusMeta(theme, lang, node.status, node.role);
   const isActive =
-    node.status === "running" ||
-    node.status === "initializing" ||
-    node.status === "awaiting_permission";
+    !isHandedOff &&
+    (node.status === "running" ||
+      node.status === "initializing" ||
+      node.status === "awaiting_permission");
 
   return (
     <Pressable
@@ -391,12 +417,12 @@ function NodeCard({
         >
           {node.modelBadge}
         </Text>
-        {node.perspectiveLabel ? (
+        {node.scopeLabel ? (
           <Text
             numberOfLines={1}
             style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
           >
-            {UI_TEXT[lang].focusPrefix} {node.perspectiveLabel}
+            {UI_TEXT[lang].scopePrefix} {node.scopeLabel}
           </Text>
         ) : node.title && node.title !== node.label ? (
           <Text
@@ -427,7 +453,7 @@ function NodeInspectorCard({
   const metaLine = [
     node.modelBadge,
     pal.label,
-    node.perspectiveLabel ? `${t.focusPrefix} ${node.perspectiveLabel}` : "",
+    node.scopeLabel ? `${t.scopePrefix} ${node.scopeLabel}` : "",
     formatShortTime(node.updatedAt),
   ]
     .filter(Boolean)
@@ -517,6 +543,131 @@ function NodeInspectorCard({
   );
 }
 
+function CoordinatorRecoveryBanner({
+  recovery,
+  theme,
+  lang,
+  onControl,
+  busy,
+}: {
+  recovery: CoordinatorRecoveryStateDto;
+  theme: PluginTheme;
+  lang: UiLanguage;
+  onControl: (action: "cancel" | "resume_now" | "handoff_now") => void;
+  busy: boolean;
+}) {
+  const t = UI_TEXT[lang];
+  const baseTitle =
+    recovery.phase === "waiting_reset"
+      ? t.recoveryWaitingTitle
+      : recovery.phase === "checking"
+        ? t.recoveryCheckingTitle
+        : recovery.phase === "resuming"
+          ? t.recoveryResumingTitle
+          : recovery.phase === "handing_off"
+            ? t.recoveryHandingOffTitle
+            : t.recoveryExhaustedTitle;
+  const subRoleTag =
+    recovery.role && recovery.role !== "coordinator"
+      ? `[${recovery.role}] `
+      : "";
+  const title = `${subRoleTag}${baseTitle}`;
+  const metaParts = [
+    typeof recovery.usedPct === "number"
+      ? t.recoveryUsedPct(recovery.usedPct)
+      : "",
+    recovery.resetsAt
+      ? t.recoveryResetAt(formatShortTime(recovery.resetsAt))
+      : "",
+    recovery.nextCheckAt
+      ? t.recoveryNextCheck(formatShortTime(recovery.nextCheckAt))
+      : "",
+  ].filter(Boolean);
+
+  return (
+    <View
+      style={{
+        padding: 14,
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor:
+          recovery.phase === "cooldown_exhausted"
+            ? theme.colors.statusDanger
+            : theme.colors.statusWarning,
+        backgroundColor: theme.colors.surface1,
+        gap: 10,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Icon
+          name={recovery.phase === "handing_off" ? "ArrowRightLeft" : "Clock"}
+          size={15}
+          color={
+            recovery.phase === "cooldown_exhausted"
+              ? theme.colors.statusDanger
+              : theme.colors.statusWarning
+          }
+        />
+        <Text
+          style={{
+            flex: 1,
+            color: theme.colors.foreground,
+            fontSize: 13.5,
+            fontWeight: "700",
+          }}
+        >
+          {title}
+        </Text>
+      </View>
+
+      {metaParts.length > 0 ? (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+          {metaParts.join(" · ")}
+        </Text>
+      ) : null}
+
+      {recovery.reason ? (
+        <Text
+          numberOfLines={2}
+          style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+        >
+          {recovery.reason}
+        </Text>
+      ) : null}
+
+      {!busy &&
+      (recovery.phase === "waiting_reset" ||
+        recovery.phase === "cooldown_exhausted") ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <ToolbarButton
+            theme={theme}
+            primary
+            icon="ArrowRightLeft"
+            label={t.recoveryHandoffNowBtn}
+            onPress={() => onControl("handoff_now")}
+          />
+          {recovery.phase === "waiting_reset" ? (
+            <>
+              <ToolbarButton
+                theme={theme}
+                icon="Play"
+                label={t.recoveryResumeNowBtn}
+                onPress={() => onControl("resume_now")}
+              />
+              <ToolbarButton
+                theme={theme}
+                icon="X"
+                label={t.recoveryCancelBtn}
+                onPress={() => onControl("cancel")}
+              />
+            </>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
 function AgentTreeCanvas({
   tree,
   theme,
@@ -524,6 +675,8 @@ function AgentTreeCanvas({
   lang,
   hideHeader,
   onOpenAgent,
+  onRecoveryControl,
+  recoveryBusy,
 }: {
   tree: AgentTreeSnapshotDto;
   theme: PluginTheme;
@@ -531,6 +684,11 @@ function AgentTreeCanvas({
   lang: UiLanguage;
   hideHeader?: boolean;
   onOpenAgent?: OpenAgentFn;
+  onRecoveryControl?: (
+    agentId: string,
+    action: "cancel" | "resume_now" | "handoff_now",
+  ) => void;
+  recoveryBusy?: boolean;
 }) {
   const t = UI_TEXT[lang];
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -620,6 +778,18 @@ function AgentTreeCanvas({
             />
           </View>
         </View>
+      ) : null}
+
+      {tree.recovery && onRecoveryControl ? (
+        <CoordinatorRecoveryBanner
+          recovery={tree.recovery}
+          theme={theme}
+          lang={lang}
+          busy={Boolean(recoveryBusy)}
+          onControl={(action) =>
+            onRecoveryControl(tree.recovery!.agentId, action)
+          }
+        />
       ) : null}
 
       <View
@@ -873,8 +1043,12 @@ function ConversationGraphPanelContent({
 }) {
   const lang = useUiLanguage();
   const t = UI_TEXT[lang];
+  const toast = useToast();
+  const runHandoff = useRpc(handoffCoordinatorRpc);
+  const controlRecovery = useRpc(controlCoordinatorRecoveryRpc);
   const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const [viewMode, setViewMode] = useState<"graph" | "config">("graph");
+  const [actionBusy, setActionBusy] = useState(false);
   const [payload, setPayload] = useState<ConversationGraphPayloadDto | null>(
     null,
   );
@@ -904,6 +1078,48 @@ function ConversationGraphPanelContent({
   const mainChatId =
     payload?.tree?.rootAgentId ??
     (agentId ? (payload?.rootAgentId ?? agentId) : null);
+
+  const handleManualHandoff = async (targetCoordId: string) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    try {
+      const res = await runHandoff({
+        agentId: targetCoordId,
+        language: lang,
+      });
+      toast.show(res.message);
+      focusWorkspaceGraphAgent(workspaceId, res.toAgentId);
+      openAgent?.({ agentId: res.toAgentId });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleRecoveryControl = async (
+    targetCoordId: string,
+    action: "cancel" | "resume_now" | "handoff_now",
+  ) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    try {
+      const res = await controlRecovery({
+        agentId: targetCoordId,
+        action,
+        language: lang,
+      });
+      toast.show(res.message);
+      if (res.newAgentId) {
+        focusWorkspaceGraphAgent(workspaceId, res.newAgentId);
+        openAgent?.({ agentId: res.newAgentId });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setActionBusy(false);
+    }
+  };
 
   const topBarPadding = layout.compact ? 14 : 22;
 
@@ -964,30 +1180,51 @@ function ConversationGraphPanelContent({
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
+          flexWrap: "wrap",
           paddingHorizontal: topBarPadding,
           paddingVertical: 12,
           borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
           backgroundColor: theme.colors.surface1,
-          gap: 10,
+          gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {mainChatId && openAgent ? (
             <ToolbarButton
               theme={theme}
               icon="ArrowLeft"
               label={t.backToMainChat}
+              compact={layout.compact}
               onPress={() => openAgent({ agentId: mainChatId })}
             />
           ) : null}
         </View>
-        <ToolbarButton
-          theme={theme}
-          icon="Settings2"
-          label={t.configureTeam}
-          onPress={() => setViewMode("config")}
-        />
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 8,
+          }}
+        >
+          {payload.tree && mainChatId && !actionBusy ? (
+            <ToolbarButton
+              theme={theme}
+              icon="ArrowRightLeft"
+              label={t.handoffNowBtn}
+              compact={layout.compact}
+              onPress={() => void handleManualHandoff(mainChatId)}
+            />
+          ) : null}
+          <ToolbarButton
+            theme={theme}
+            icon="Settings2"
+            label={t.configureTeam}
+            compact={layout.compact}
+            onPress={() => setViewMode("config")}
+          />
+        </View>
       </View>
 
       <ScrollView
@@ -1005,6 +1242,8 @@ function ConversationGraphPanelContent({
             compact={layout.compact}
             lang={lang}
             onOpenAgent={openAgent}
+            onRecoveryControl={(id, act) => void handleRecoveryControl(id, act)}
+            recoveryBusy={actionBusy}
           />
         ) : (
           <View
@@ -1041,6 +1280,26 @@ function ConversationGraphPanelContent({
         )}
       </ScrollView>
     </View>
+  );
+}
+
+export function ConversationTeamScreen({
+  theme,
+  layout,
+  params,
+  navigation,
+}: PluginScreenProps) {
+  const workspaceId = params?.workspaceId ?? "";
+  const agentId = params?.agentId || undefined;
+  return (
+    <ConversationGraphPanelContent
+      key={`${workspaceId}:${agentId ?? ""}`}
+      theme={theme}
+      layout={layout}
+      workspaceId={workspaceId}
+      agentId={agentId}
+      navigation={navigation}
+    />
   );
 }
 
@@ -1311,12 +1570,21 @@ export function GlobalTeamGraphScreen({
     : undefined;
 
   const runningTrees = useMemo(
-    () => (trees ?? []).filter((tr) => tr.runningCount + tr.attentionCount > 0),
+    () =>
+      (trees ?? []).filter(
+        (tr) =>
+          tr.runningCount + tr.attentionCount > 0 ||
+          Boolean(tr.recovery && tr.recovery.phase !== "handed_off"),
+      ),
     [trees],
   );
   const historyTrees = useMemo(
     () =>
-      (trees ?? []).filter((tr) => tr.runningCount + tr.attentionCount === 0),
+      (trees ?? []).filter(
+        (tr) =>
+          tr.runningCount + tr.attentionCount === 0 &&
+          !(tr.recovery && tr.recovery.phase !== "handed_off"),
+      ),
     [trees],
   );
 

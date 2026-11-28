@@ -29,6 +29,9 @@ test("createEmptyConfig and normalizeRoleSpec handle valid and legacy inputs", (
   assert.equal(empty.schemaVersion, 5);
   assert.equal(empty.default, "Standard");
   assert.equal(empty.teams.Standard.developer.model, AUTO_MODEL);
+  assert.equal(empty.coordinatorFailover?.strategy, "off");
+  assert.deepEqual(empty.coordinatorFailover?.fallbacks, []);
+  assert.equal(empty.coordinatorFailover?.maxHandoffs, 3);
 
   assert.deepEqual(normalizeRoleSpec("bare-profile"), { model: AUTO_MODEL });
   assert.deepEqual(normalizeRoleSpec("codex/gpt-6"), { model: "codex/gpt-6" });
@@ -154,4 +157,118 @@ test("defaultConfigPath respects XDG_CONFIG_HOME overrides", (t) => {
 
   process.env.XDG_CONFIG_HOME = "/tmp/xdg-cfg";
   assert.equal(defaultConfigPath(), "/tmp/xdg-cfg/paseo-team/config.json");
+});
+
+test("migrateConfig normalizes and persists coordinatorFailover settings safely", () => {
+  const migrated = migrateConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff_then_wait",
+      fallbacks: [
+        { model: "codex/gpt-6.2-astra", thinking: "high", mode: "auto" },
+        { model: "auto" },
+        "invalid-bare",
+        "antigravity/gemini-4-neon",
+      ],
+      maxHandoffs: 99,
+      triggerOnOverload: true,
+      continuePrompt: "  继续完成任务  ",
+    },
+  });
+
+  assert.equal(migrated.coordinatorFailover?.strategy, "handoff_then_wait");
+  assert.deepEqual(migrated.coordinatorFailover?.fallbacks, [
+    { model: "codex/gpt-6.2-astra", thinking: "high", mode: "auto" },
+    { model: "antigravity/gemini-4-neon" },
+  ]);
+  assert.equal(migrated.coordinatorFailover?.maxHandoffs, 10);
+  assert.equal(migrated.coordinatorFailover?.triggerOnOverload, true);
+  assert.equal(migrated.coordinatorFailover?.continuePrompt, "继续完成任务");
+});
+
+test("normalizeRoleSpec and migrateConfig preserve per-role 1-level fallbacks and 4+ dynamic reviewers", (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-dyn-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const specWithFallbacks = normalizeRoleSpec({
+    model: "claude/claude-opus-5-5",
+    thinking: "high",
+    fallbacks: [
+      {
+        model: "codex/gpt-6.2-astra",
+        thinking: "high",
+        mode: "auto",
+        // Nested fallbacks must be stripped (1-level only)
+        fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+      },
+      { model: "auto" },
+      "bare-invalid",
+      "antigravity/gemini-4-neon",
+    ],
+  });
+  assert.deepEqual(specWithFallbacks, {
+    model: "claude/claude-opus-5-5",
+    thinking: "high",
+    fallbacks: [
+      { model: "codex/gpt-6.2-astra", thinking: "high", mode: "auto" },
+      { model: "antigravity/gemini-4-neon" },
+    ],
+  });
+
+  const migrated = migrateConfig({
+    schemaVersion: 5,
+    default: "Multi",
+    teams: {
+      Multi: {
+        developer: {
+          model: "antigravity/gemini-4-neon",
+          fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+        },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+          },
+          { model: "codex/gpt-6.2-astra" },
+          { model: "antigravity/gemini-4-neon" },
+          { model: "claude/claude-sonnet-5-5" },
+        ],
+        planReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+          },
+          { model: "codex/gpt-6.2-astra" },
+          { model: "antigravity/gemini-4-neon" },
+        ],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+  });
+
+  assert.equal(migrated.teams.Multi.codeReviewers.length, 4);
+  assert.equal(migrated.teams.Multi.planReviewers.length, 3);
+  assert.equal(migrated.teams.Multi.separatePlanReviewers, true);
+  assert.deepEqual(migrated.teams.Multi.developer.fallbacks, [
+    { model: "codex/gpt-6.2-astra", thinking: "high" },
+  ]);
+
+  const cfgPath = path.join(tmp, "config.json");
+  saveConfig(migrated, cfgPath);
+  const reloaded = loadConfig(cfgPath);
+  assert.equal(reloaded.config.teams.Multi.codeReviewers.length, 4);
+  assert.deepEqual(reloaded.config.teams.Multi.codeReviewers[0].fallbacks, [
+    { model: "codex/gpt-6.2-astra" },
+  ]);
 });

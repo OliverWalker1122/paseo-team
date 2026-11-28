@@ -11,7 +11,7 @@ What real workflow gap or friction does this solve?
 
 ## Proposed solution
 
-Describe the minimal change that fits Paseo Team's architecture (native Paseo workspaces, separated roles, evidence-only quality gate).
+Describe the minimal change that fits Paseo Team's architecture (native Paseo workspaces, separated roles, single-source-of-truth live agent tree).
 
 ## Alternatives considered
 

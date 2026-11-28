@@ -13,22 +13,6 @@ export function detectPromptLanguage(
   return fallback;
 }
 
-export const PERSPECTIVE_LABELS: Record<
-  UiLanguage,
-  Record<"spec-boundary" | "arch-simplicity" | "comprehensive", string>
-> = {
-  en: {
-    "spec-boundary": "Spec & Real Edge Cases",
-    "arch-simplicity": "Architecture & Simplicity",
-    comprehensive: "Spec, Architecture & Edge Cases",
-  },
-  zh: {
-    "spec-boundary": "需求规格与真实边界场景",
-    "arch-simplicity": "架构一致性与复杂度删减",
-    comprehensive: "需求、架构与边界综合审查",
-  },
-};
-
 export const UI_TEXT = {
   en: {
     // Navigation
@@ -71,7 +55,7 @@ export const UI_TEXT = {
     cancelBtn: "Cancel",
     sectionDeveloper: "Developer",
     sectionDeveloperInfo:
-      "The only role that edits files. Works directly in this workspace and runs the full test suite.",
+      "Edits files in this workspace. One model spec is shared when the coordinator splits independent modules into parallel developers.",
     effortLabel: "Reasoning effort",
     effortDefault: "Model default",
     modeLabel: "Permission mode",
@@ -81,15 +65,16 @@ export const UI_TEXT = {
       "Automatically pick the provider's recommended non-interactive mode (e.g. auto-review / auto).",
     sectionReview: "Code review",
     sectionReviewInfo:
-      "Cross review: two reviewers examine each change independently from opposing angles and never see each other's verdict.",
-    rev1RoleTitle: "Code Reviewer #1",
+      'Add as many independent full-scope reviewers as you want. All configured reviewers run by default; override per task with e.g. "use 2 reviewers" or "all reviewers".',
+    codeRevRoleTitle: (idx: number) => `Code Reviewer #${idx + 1}`,
+    codeRevRoleHint: "Independent full-scope review",
+    addCodeReviewerBtn: "Add reviewer",
+    addPlanReviewerBtn: "Add plan reviewer",
+    removeRoleBtn: "Remove",
     devRoleTitle: "Developer",
-    devRoleHint: "Writes the code and runs the checks",
-    rev1RoleHint: "Requirements and real edge cases",
-    rev2RoleTitle: "Code Reviewer #2",
-    rev2RoleHint: "Architecture and simpler alternatives",
+    devRoleHint: "Writes code and runs checks (supports parallel modules)",
     sameModelHint: (model: string) =>
-      `Both reviewers use the Developer's model (${model}). Reviewers from a different model family catch more of its blind spots.`,
+      `All reviewers use the Developer's model (${model}). Adding reviewers from other model families catches more blind spots.`,
     sectionComplex: "Complex tasks",
     sectionComplexInfo: "Only used for cross-module or architectural work.",
     planAuthorLabel: "Who writes the plan",
@@ -101,12 +86,17 @@ export const UI_TEXT = {
     separatePlanRevHint:
       "When off, plan review reuses the code reviewers above.",
     planRevRoleTitle: (idx: number) => `Plan Reviewer #${idx + 1}`,
-    planRevRoleHint: "Independent cross review before implementation",
+    planRevRoleHint: "Independent full-scope plan review",
+    roleFallbacksBtn: (n: number) => (n > 0 ? `Backup (${n})` : "Backup"),
+    roleFallbacksEmpty:
+      "No backup models yet. Add cross-provider models to auto-switch if this role hits a 5h limit.",
+    roleFallbackSlot: (idx: number) => `Backup #${idx + 1}`,
+    scopePrefix: "Scope:",
+    parallelLayerSuffix: (n: number) => ` · ${n} parallel`,
+    subagentHandoffCardTitle: "Subagent switched to backup model",
 
     // Model picker
     unsetModelLabel: "Not set — pick a model",
-    noneReviewerLabel: "Off (single reviewer)",
-    noneReviewerDesc: "Run one code reviewer instead of two",
     selectModelTitle: "Choose model",
     searchModelPlaceholder: "Filter by provider or model",
     noMatchingModels: "No models match this filter.",
@@ -141,7 +131,6 @@ export const UI_TEXT = {
     terminalErrorSubtitle:
       "Check highlighted session above to approve or resolve",
     agentCountLabel: (n: number) => `${n} agent${n === 1 ? "" : "s"}`,
-    focusPrefix: "Focus:",
     openSubagentBtn: "Open chat",
     responsibilityTitle: "Session",
     emptyTitle: "No team session or subagents in this chat yet",
@@ -156,6 +145,57 @@ export const UI_TEXT = {
     kickoffDetails: "Details",
     kickoffHide: "Hide",
     composerTeamToggle: "Team mode",
+
+    // Coordinator & quota policy
+    sectionCoordinator: "Coordinator",
+    sectionCoordinatorInfo:
+      "Plans tasks, dispatches subagents, and resolves review disagreements. Uses the current chat's model; expand Backup to configure cross-provider failover (shared across presets).",
+    coordRoleTitle: "Coordinator",
+    coordRoleHint:
+      "Follows the active chat's model; preserves existing Developer & Reviewer sessions on switch",
+    coordCurrentChatBadge: "Current chat model",
+    sectionFailover: "Quota protection",
+    sectionFailoverInfo:
+      "Shared 5h / usage limit policy for the Coordinator and any role with Backup models configured above. Superseded tabs stay in place (never archived). Avoid running another auto-resume watchdog plugin simultaneously when Wait for reset is enabled.",
+    failoverNoBackupsConfiguredHint:
+      "No backup models configured yet. Expand Backup on Coordinator or any role above to add cross-provider models.",
+    failoverStrategyLabel: "On 5h / usage limit",
+    failoverOff: "Off",
+    failoverHandoff: "Switch to backup model (cross-provider)",
+    failoverWaitReset: "Wait for quota reset and continue",
+    failoverHandoffThenWait: "Switch to backup first, wait if all exhausted",
+    failoverAddFallback: "Add backup model",
+    failoverNoFallbacks:
+      "Add at least one cross-provider model to enable automatic or manual coordinator switching.",
+    failoverMaxHandoffsLabel: "Max automatic switches per task",
+    failoverMaxHandoffsHint: "Prevents handoff loops across providers.",
+    failoverOverloadLabel: "Also switch on provider overload (529)",
+    failoverOverloadHint:
+      "Treat temporary capacity/overload failures as handoff triggers.",
+    handoffNowBtn: "Switch coordinator",
+    handoffCardTitleFrom: "Coordinator handed off to backup tab",
+    handoffCardTitleTo: "Coordinator resumed via handoff",
+    handoffReasonQuota: "5h / usage limit reached",
+    handoffReasonOverload: "Provider overloaded",
+    handoffReasonManual: "Manual switch",
+    handoffPreservedCount: (n: number) =>
+      n === 0
+        ? "No subagents spawned yet"
+        : `${n} existing subagent${n === 1 ? "" : "s"} preserved for reuse`,
+    handoffOpenGraphBtn: "Open Team graph",
+    recoveryWaitingTitle: "Waiting for coordinator quota reset",
+    recoveryCheckingTitle: "Checking coordinator quota",
+    recoveryResumingTitle: "Resuming coordinator",
+    recoveryHandingOffTitle: "Switching coordinator to backup model",
+    recoveryExhaustedTitle: "All coordinator backups exhausted",
+    recoveryResetAt: (time: string) => `Est. reset ${time}`,
+    recoveryNextCheck: (time: string) => `Next check ${time}`,
+    recoveryUsedPct: (pct: number) => `5h used ${Math.round(pct)}%`,
+    recoveryCancelBtn: "Cancel wait",
+    recoveryResumeNowBtn: "Continue now",
+    recoveryHandoffNowBtn: "Switch backup now",
+    statusHandedOff: "Handed off",
+    statusWaitingReset: "Waiting reset",
   },
   zh: {
     // Navigation
@@ -196,7 +236,7 @@ export const UI_TEXT = {
     cancelBtn: "取消",
     sectionDeveloper: "开发",
     sectionDeveloperInfo:
-      "唯一可以修改文件的角色，直接在当前工作区改代码并运行完整测试。",
+      "负责修改代码并跑检查；一套模型即可，独立子模块可由主控拆成多路并行开发。",
     effortLabel: "推理强度",
     effortDefault: "模型默认",
     modeLabel: "权限模式",
@@ -205,15 +245,16 @@ export const UI_TEXT = {
     modeDefaultDesc: "自动选择该模型提供商推荐的权限模式。",
     sectionReview: "代码审查",
     sectionReviewInfo:
-      "交叉审核：两位审查员从对立视角独立审查每次改动，彼此看不到对方结论。",
-    rev1RoleTitle: "代码审查 #1",
+      "可按需添加任意数量的独立全量审查员。默认全部启用；任务里可指定如「用2个评审」或「用全部评审」。",
+    codeRevRoleTitle: (idx: number) => `代码审查 #${idx + 1}`,
+    codeRevRoleHint: "独立全量代码审查",
+    addCodeReviewerBtn: "添加审查员",
+    addPlanReviewerBtn: "添加方案审查",
+    removeRoleBtn: "移除",
     devRoleTitle: "开发者",
-    devRoleHint: "写代码并跑检查",
-    rev1RoleHint: "需求符合度与真实边界场景",
-    rev2RoleTitle: "代码审查 #2",
-    rev2RoleHint: "架构一致性与更简单的方案",
+    devRoleHint: "写代码并跑检查（支持独立模块多路并行）",
     sameModelHint: (model: string) =>
-      `两位审查员都在用开发者的模型（${model}）。换成其他模型家族，更容易发现它的盲点。`,
+      `全部审查员都在用开发者的模型（${model}）。加入其他模型家族更容易发现盲点。`,
     sectionComplex: "复杂任务",
     sectionComplexInfo: "仅在跨模块或架构级任务中使用。",
     planAuthorLabel: "由谁起草方案",
@@ -224,12 +265,17 @@ export const UI_TEXT = {
     separatePlanRevTitle: "单独设置方案审查",
     separatePlanRevHint: "关闭时，方案审查复用上面的代码审查模型。",
     planRevRoleTitle: (idx: number) => `方案审查 #${idx + 1}`,
-    planRevRoleHint: "实现前的独立交叉审核",
+    planRevRoleHint: "实现前的独立全量方案审查",
+    roleFallbacksBtn: (n: number) => (n > 0 ? `备用 (${n})` : "备用"),
+    roleFallbacksEmpty:
+      "暂无备用模型。可添加跨 Provider 模型，在该角色撞 5h 限额时自动切换。",
+    roleFallbackSlot: (idx: number) => `备用 #${idx + 1}`,
+    scopePrefix: "负责：",
+    parallelLayerSuffix: (n: number) => ` · ${n} 路并行`,
+    subagentHandoffCardTitle: "子会话已切换至备用模型",
 
     // Model picker
     unsetModelLabel: "未设置，请选择模型",
-    noneReviewerLabel: "关闭（单人审查）",
-    noneReviewerDesc: "只派 1 位代码审查，不开第 2 位",
     selectModelTitle: "选择模型",
     searchModelPlaceholder: "按提供商或模型名筛选",
     noMatchingModels: "没有匹配的模型。",
@@ -262,7 +308,6 @@ export const UI_TEXT = {
     terminalErrorTitle: "存在待处理项",
     terminalErrorSubtitle: "请查看上方高亮会话以授权或排查异常",
     agentCountLabel: (n: number) => `${n} 个会话`,
-    focusPrefix: "侧重：",
     openSubagentBtn: "进入对话",
     responsibilityTitle: "会话标题",
     emptyTitle: "当前对话还没有团队会话或子会话",
@@ -277,5 +322,54 @@ export const UI_TEXT = {
     kickoffDetails: "展开参数",
     kickoffHide: "收起",
     composerTeamToggle: "团队模式",
+
+    // Coordinator & quota policy
+    sectionCoordinator: "主控",
+    sectionCoordinatorInfo:
+      "负责拆解任务、调度子会话与裁决审查分歧；默认跟随当前对话所选模型，可展开「备用」配置跨 Provider 接力链（全局跨预设共用）。",
+    coordRoleTitle: "主控",
+    coordRoleHint: "跟随当前对话模型；切换备用时保留原有开发与审查会话",
+    coordCurrentChatBadge: "跟随当前对话",
+    sectionFailover: "限额兜底策略",
+    sectionFailoverInfo:
+      "全队共用的 5h / 配额限额处理策略：对上方「主控」及任意配置了「备用」模型的角色生效；旧会话一律保留在原位不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",
+    failoverNoBackupsConfiguredHint:
+      "尚未配置任何备用模型：请在上方「主控」或任意角色行右侧点击「备用」添加跨 Provider 模型。",
+    failoverStrategyLabel: "撞 5h 限额策略",
+    failoverOff: "关闭",
+    failoverHandoff: "自动切换备用模型（跨 Provider）",
+    failoverWaitReset: "原会话等待 5h 重置后自动续跑",
+    failoverHandoffThenWait: "优先切备用模型，全耗尽再等重置",
+    failoverAddFallback: "添加备用模型",
+    failoverNoFallbacks:
+      "请至少添加一个跨 Provider 备用模型，即可启用主控自动/手动切换。",
+    failoverMaxHandoffsLabel: "单任务最大自动切换次数",
+    failoverMaxHandoffsHint: "防止多 Provider 间反复切换死循环。",
+    failoverOverloadLabel: "服务过载（529）时也触发",
+    failoverOverloadHint: "将临时过载 / 容量不足纳入自动兜底触发条件。",
+    handoffNowBtn: "切换主控模型",
+    handoffCardTitleFrom: "主控已交接至备用模型标签页",
+    handoffCardTitleTo: "主控已接力接管",
+    handoffReasonQuota: "触发 5h / 配额限额",
+    handoffReasonOverload: "服务过载",
+    handoffReasonManual: "手动切换",
+    handoffPreservedCount: (n: number) =>
+      n === 0
+        ? "尚未派发子会话"
+        : `已保留 ${n} 个原 Developer / Reviewer 会话可继续复用`,
+    handoffOpenGraphBtn: "在团队图谱查看",
+    recoveryWaitingTitle: "主控等待 5h 额度重置",
+    recoveryCheckingTitle: "正在检查主控额度",
+    recoveryResumingTitle: "额度已恢复，正在续跑主控",
+    recoveryHandingOffTitle: "正在将主控切换至备用模型",
+    recoveryExhaustedTitle: "备用主控模型均已耗尽",
+    recoveryResetAt: (time: string) => `预计重置 ${time}`,
+    recoveryNextCheck: (time: string) => `下次检查 ${time}`,
+    recoveryUsedPct: (pct: number) => `5h 已用 ${Math.round(pct)}%`,
+    recoveryCancelBtn: "取消等待",
+    recoveryResumeNowBtn: "立即继续",
+    recoveryHandoffNowBtn: "立即切备用",
+    statusHandedOff: "已交接",
+    statusWaitingReset: "等待重置",
   },
 } as const;

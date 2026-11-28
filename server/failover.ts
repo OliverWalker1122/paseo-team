@@ -1,0 +1,2297 @@
+import type { PaseoApi } from "@getpaseo/client";
+import type {
+  PluginHookAgent,
+  PluginTurnOutcome,
+} from "@getpaseo/plugin/server";
+import {
+  type AgentRoleDto,
+  type BaseRoleModelSpecDto,
+  COORDINATOR_HANDOFF_TIMELINE_KIND,
+  type CoordinatorFailoverConfigDto,
+  type CoordinatorHandoffTimelineDataDto,
+  type CoordinatorRecoveryStateDto,
+  hasTeamSlashPrefix,
+  type ProviderCatalogItemDto,
+  type RoleModelSpecDto,
+  TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_ENABLED_METADATA_KEY,
+  TEAM_HANDOFF_COUNT_METADATA_KEY,
+  TEAM_HANDOFF_FROM_METADATA_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
+  TEAM_HANDOFF_REASON_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_ROLE_LABEL_KEY,
+  TEAM_SCOPE_LABEL_KEY,
+  TEAM_SLOT_LABEL_KEY,
+  TEAM_SUBAGENT_METADATA_KEY,
+  TEAM_WAVE_LABEL_KEY,
+} from "../shared/contracts.ts";
+import { detectPromptLanguage, type UiLanguage } from "../shared/i18n.ts";
+import {
+  DEFAULT_MAX_HANDOFFS,
+  loadConfig,
+  normalizeCoordinatorFailover,
+  resolveEffectiveTeam,
+} from "./config-store.ts";
+import {
+  fetchLiveAgentMap,
+  inferTeamRole,
+  type LiveAgentRecord,
+  readProviderCatalog,
+} from "./handlers.ts";
+import {
+  buildBridgedSubagentResultPrompt,
+  buildCoordinatorHandoffPrompt,
+  buildCoordinatorSubagentSwappedNotice,
+  buildCoordinatorSubagentWaitingNotice,
+  buildSubagentHandoffPrompt,
+  type HandoffSubagentBrief,
+} from "./prompts.ts";
+import {
+  type AgentSnapshotLike,
+  assessProviderUsage,
+  classifyTurnInterruption,
+  computeResetDelayMs,
+  DEFAULT_PROVIDER_COOLDOWN_MS,
+  FALLBACK_CHECK_INTERVAL_MS,
+  isFallbackProviderEligible,
+  redactSensitiveText,
+  RESET_GRACE_MS,
+  type TimelineEntryLike,
+  type TimelinePageLike,
+} from "./quota.ts";
+
+const DEFAULT_CONTINUE_PROMPT_ZH = "继续当前未完成的任务。";
+const DEFAULT_CONTINUE_PROMPT_EN = "Continue the unfinished task.";
+const MAX_TRANSCRIPT_EXCERPTS = 10;
+const MAX_EXCERPT_CHARS = 700;
+const MAX_SUBAGENT_SUMMARY_CHARS = 600;
+const MAX_BRIDGED_SUMMARY_CHARS = 2400;
+const MAX_BRIDGED_DEDUPE_KEYS = 200;
+
+interface WaitRuntimeState {
+  agentId: string;
+  role: AgentRoleDto;
+  treeKey: string;
+  provider: string;
+  generation: number;
+  activityVersion: number;
+  lastUserMessageAt: string | null;
+  handledNoticeId: string | null;
+  exhaustedWindowIds: string[];
+  hasNoUsageSource: boolean;
+  knownResetMs: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+  continuePrompt: string;
+  publicState: CoordinatorRecoveryStateDto;
+}
+
+export interface FailoverManagerOptions {
+  now?: () => number;
+  random?: () => number;
+  resetGraceMs?: number;
+  fallbackCheckIntervalMs?: number;
+  onStateChange?: () => void;
+}
+
+function truncateClean(text: string, maxChars: number): string {
+  const normalized = redactSensitiveText(text).replace(/\r\n/g, "\n").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function extractGoalFromMessage(text: string): string {
+  const trimmed = text.trim();
+  const zh = /^\[Team 任务启动\][^\n]*\n任务目标：([^\n]+)/.exec(trimmed);
+  if (zh) return zh[1].trim();
+  const en = /^\[Team Kickoff\][^\n]*\nGoal:\s*([^\n]+)/.exec(trimmed);
+  if (en) return en[1].trim();
+  const zhHandoff = /^\[Team 主控交接\][\s\S]*?\n核心任务目标：([^\n]+)/.exec(
+    trimmed,
+  );
+  if (zhHandoff) return zhHandoff[1].trim();
+  const enHandoff =
+    /^\[Team Coordinator Handoff\][\s\S]*?\nTask goal:\s*([^\n]+)/.exec(
+      trimmed,
+    );
+  if (enHandoff) return enHandoff[1].trim();
+  return trimmed.replace(/^\/paseo-team\s+/i, "").trim();
+}
+
+function extractTranscriptContext(
+  page: TimelinePageLike | null | undefined,
+  fallbackTitle: string,
+): { goal: string; excerpts: string[] } {
+  const entries: TimelineEntryLike[] = Array.isArray(page?.entries)
+    ? page.entries
+    : [];
+  let goal = "";
+  const excerpts: string[] = [];
+
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (!item) continue;
+    if (item.type === "user_message" && typeof item.text === "string") {
+      const cleaned = extractGoalFromMessage(item.text);
+      if (!goal && cleaned) {
+        goal = truncateClean(cleaned, 300);
+      }
+      if (cleaned) {
+        excerpts.push(`- User: ${truncateClean(cleaned, MAX_EXCERPT_CHARS)}`);
+      }
+    } else if (
+      item.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    ) {
+      excerpts.push(
+        `- Coordinator: ${truncateClean(item.text, MAX_EXCERPT_CHARS)}`,
+      );
+    }
+  }
+
+  return {
+    goal: goal || truncateClean(fallbackTitle || "Continue team task", 300),
+    excerpts: excerpts.slice(-MAX_TRANSCRIPT_EXCERPTS),
+  };
+}
+
+function extractLatestAssistantSummary(
+  page: TimelinePageLike | null | undefined,
+  maxChars: number,
+): string {
+  const entries = Array.isArray(page?.entries) ? page.entries : [];
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]?.item;
+    if (
+      item?.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    ) {
+      return truncateClean(item.text, maxChars);
+    }
+    if (
+      item?.type === "error" &&
+      typeof item.message === "string" &&
+      item.message.trim()
+    ) {
+      return truncateClean(`Error: ${item.message}`, maxChars);
+    }
+  }
+  return "";
+}
+
+function extractFirstUserPrompt(
+  page: TimelinePageLike | null | undefined,
+  fallbackTitle: string,
+  maxChars = 3200,
+): string {
+  const entries = Array.isArray(page?.entries) ? page.entries : [];
+  for (const entry of entries) {
+    const item = entry?.item;
+    if (
+      item?.type === "user_message" &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    ) {
+      return truncateClean(item.text, maxChars);
+    }
+  }
+  return truncateClean(fallbackTitle || "Continue assigned task", maxChars);
+}
+
+function resolveCoordinatorLaunchConfig(options: {
+  spec: BaseRoleModelSpecDto;
+  catalog: ProviderCatalogItemDto[];
+  role?: AgentRoleDto;
+}): {
+  provider: string;
+  modeId?: string;
+  thinkingOptionId?: string;
+} {
+  const { spec, catalog, role } = options;
+  const providerId = spec.model.split("/")[0] ?? spec.model;
+  const catEntry = catalog.find((c) => c.provider === providerId);
+  const availableModes = catEntry?.modes ?? [];
+
+  let modeId: string | undefined;
+  const configuredMode = spec.mode?.trim();
+  if (
+    configuredMode &&
+    configuredMode !== "auto_default" &&
+    (availableModes.length === 0 || availableModes.includes(configuredMode))
+  ) {
+    modeId = configuredMode;
+  } else if (
+    role &&
+    role !== "coordinator" &&
+    availableModes.includes("auto-review")
+  ) {
+    modeId = "auto-review";
+  } else if (availableModes.includes("auto")) {
+    modeId = "auto";
+  } else if (role === "developer" && availableModes.includes("acceptEdits")) {
+    modeId = "acceptEdits";
+  } else if (availableModes.includes("auto-review")) {
+    modeId = "auto-review";
+  } else if (catEntry?.defaultModeId) {
+    modeId = catEntry.defaultModeId;
+  }
+
+  let thinkingOptionId =
+    spec.thinking && spec.thinking !== "auto" ? spec.thinking : undefined;
+  if (thinkingOptionId && catEntry && catEntry.models.length > 0) {
+    const modelEntry = catEntry.models.find((m) => m.fullId === spec.model);
+    if (
+      modelEntry &&
+      modelEntry.thinkingOptions.length > 0 &&
+      !modelEntry.thinkingOptions.some((t) => t.id === thinkingOptionId)
+    ) {
+      thinkingOptionId = modelEntry.defaultThinkingId;
+    }
+  }
+
+  return {
+    provider: spec.model,
+    ...(modeId ? { modeId } : {}),
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+  };
+}
+
+function asMetadataRecord(raw: unknown): Record<string, unknown> {
+  return raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+}
+
+function formatModelLabel(agent: {
+  provider?: string | null;
+  model?: string | null;
+}): string {
+  const provider = agent.provider || "agent";
+  return agent.model ? `${provider}/${agent.model}` : provider;
+}
+
+function extractParentAgentId(
+  agent?: {
+    parentAgentId?: string | null;
+    labels?: Record<string, string> | null;
+  } | null,
+): string | null {
+  if (!agent) return null;
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) {
+    return agent.parentAgentId.trim();
+  }
+  const fromLabel = agent.labels?.["paseo.parent-agent-id"];
+  if (typeof fromLabel === "string" && fromLabel.trim()) {
+    return fromLabel.trim();
+  }
+  return null;
+}
+
+function isTeamCoordinatorSnapshot(agent: {
+  parentAgentId?: string | null;
+  labels?: Record<string, string> | null;
+  title?: string | null;
+  background?: boolean;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  if (agent.background) return false;
+  if (extractParentAgentId(agent)) return false;
+  const meta = asMetadataRecord(agent.metadata);
+  return (
+    meta[TEAM_ENABLED_METADATA_KEY] === true ||
+    hasTeamSlashPrefix(agent.title ?? "")
+  );
+}
+
+/**
+ * Coordinates cross-provider coordinator handoff, in-flight subagent callback
+ * bridging (preserving existing Developer & Reviewer sessions), and fail-closed
+ * quota-reset auto-resume.
+ */
+export class CoordinatorFailoverManager {
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly resetGraceMs: number;
+  private readonly fallbackCheckIntervalMs: number;
+  private readonly onStateChange?: () => void;
+
+  private readonly waitStates = new Map<string, WaitRuntimeState>();
+  private readonly recoverySnapshots = new Map<
+    string,
+    CoordinatorRecoveryStateDto
+  >();
+  private readonly inFlightHandoffs = new Set<string>();
+  private readonly handedOffTo = new Map<string, string>();
+  private readonly pendingBridgeChildren = new Map<string, string>();
+  private readonly providerCooldownUntil = new Map<string, number>();
+  private readonly bridgedTurns = new Set<string>();
+  private readonly handledNotices = new Map<string, string>();
+  private readonly treeLocks = new Map<string, Promise<void>>();
+  private disposed = false;
+
+  constructor(options: FailoverManagerOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? (() => Math.random());
+    this.resetGraceMs = options.resetGraceMs ?? RESET_GRACE_MS;
+    this.fallbackCheckIntervalMs =
+      options.fallbackCheckIntervalMs ?? FALLBACK_CHECK_INTERVAL_MS;
+    this.onStateChange = options.onStateChange;
+  }
+
+  private emitStateChange(): void {
+    try {
+      this.onStateChange?.();
+    } catch {
+      // Ignore observer failure
+    }
+  }
+
+  private setRecoveryState(
+    agentId: string,
+    state: CoordinatorRecoveryStateDto | null,
+  ): void {
+    if (state) {
+      this.recoverySnapshots.set(agentId, state);
+    } else {
+      this.recoverySnapshots.delete(agentId);
+    }
+    this.emitStateChange();
+  }
+
+  getRecoveryState(agentId: string): CoordinatorRecoveryStateDto | null {
+    return this.recoverySnapshots.get(agentId) ?? null;
+  }
+
+  getAllRecoveryStates(): ReadonlyMap<string, CoordinatorRecoveryStateDto> {
+    return this.recoverySnapshots;
+  }
+
+  getProviderCooldowns(): ReadonlyMap<string, number> {
+    const nowMs = this.now();
+    for (const [prov, until] of this.providerCooldownUntil.entries()) {
+      if (until <= nowMs) this.providerCooldownUntil.delete(prov);
+    }
+    return this.providerCooldownUntil;
+  }
+
+  /**
+   * Serializes all failover & callback-bridging decisions within a logical team
+   * tree so simultaneous coordinator + subagent 5h quota limits never race.
+   */
+  private async withTreeLock<T>(
+    treeKey: string,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const prev = this.treeLocks.get(treeKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = prev.then(() => gate);
+    this.treeLocks.set(treeKey, tail);
+    await prev;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (this.treeLocks.get(treeKey) === tail) {
+        this.treeLocks.delete(treeKey);
+      }
+    }
+  }
+
+  private async resolveTreeKey(
+    agent: {
+      id: string;
+      parentAgentId?: string | null;
+      labels?: Record<string, string> | null;
+      metadata?: Record<string, unknown> | null;
+    },
+    paseo: PaseoApi,
+  ): Promise<string> {
+    const parentId = extractParentAgentId(agent);
+    if (!parentId) {
+      const meta = asMetadataRecord(agent.metadata);
+      const grp = meta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+      return typeof grp === "string" && grp.trim() ? grp.trim() : agent.id;
+    }
+    const parentSnap = (
+      await paseo.agents
+        .ref(parentId)
+        .refresh()
+        .catch(() => null)
+    )?.agent;
+    const parentMeta = asMetadataRecord(parentSnap?.metadata);
+    const grp = parentMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+    return typeof grp === "string" && grp.trim() ? grp.trim() : parentId;
+  }
+
+  isHandedOff(
+    agentId: string,
+    metadata?: Record<string, unknown> | null,
+  ): boolean {
+    if (this.handedOffTo.has(agentId)) return true;
+    const meta = asMetadataRecord(metadata);
+    return (
+      typeof meta[TEAM_HANDOFF_TO_METADATA_KEY] === "string" &&
+      Boolean((meta[TEAM_HANDOFF_TO_METADATA_KEY] as string).trim())
+    );
+  }
+
+  getHandedOffTarget(
+    agentId: string,
+    metadata?: Record<string, unknown> | null,
+  ): string | null {
+    const inMem = this.handedOffTo.get(agentId);
+    if (inMem) return inMem;
+    const meta = asMetadataRecord(metadata);
+    const val = meta[TEAM_HANDOFF_TO_METADATA_KEY];
+    return typeof val === "string" && val.trim() ? val.trim() : null;
+  }
+
+  private clearWaitTimer(agentId: string, clearSnapshot = false): void {
+    const existing = this.waitStates.get(agentId);
+    if (existing) {
+      existing.generation += 1;
+      if (existing.timer) {
+        clearTimeout(existing.timer);
+        existing.timer = null;
+      }
+      this.waitStates.delete(agentId);
+    }
+    if (clearSnapshot) {
+      this.setRecoveryState(agentId, null);
+    }
+  }
+
+  onTurnStarted(agentId: string): void {
+    const state = this.waitStates.get(agentId);
+    if (state) {
+      state.activityVersion += 1;
+      this.clearWaitTimer(agentId, true);
+    } else if (
+      this.recoverySnapshots.get(agentId)?.phase === "cooldown_exhausted"
+    ) {
+      this.setRecoveryState(agentId, null);
+    }
+  }
+
+  onAgentClosedOrArchived(agentId: string): void {
+    this.clearWaitTimer(agentId, true);
+  }
+
+  private readFailoverConfig(): CoordinatorFailoverConfigDto {
+    try {
+      const { config } = loadConfig();
+      return normalizeCoordinatorFailover(config.coordinatorFailover);
+    } catch {
+      return normalizeCoordinatorFailover(undefined);
+    }
+  }
+
+  private async safeListUsage(paseo: PaseoApi): Promise<unknown> {
+    try {
+      if (typeof paseo.providers?.listUsage === "function") {
+        return await paseo.providers.listUsage();
+      }
+    } catch {
+      // Usage API optional across daemons/providers
+    }
+    return null;
+  }
+
+  private recordProviderCooldown(
+    providerId: string,
+    resetsAt: string | null,
+  ): void {
+    const nowMs = this.now();
+    const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+    const until =
+      Number.isFinite(resetMs) && resetMs > nowMs
+        ? resetMs + 60_000
+        : nowMs + DEFAULT_PROVIDER_COOLDOWN_MS;
+    const prev = this.providerCooldownUntil.get(providerId) ?? 0;
+    if (until > prev) {
+      this.providerCooldownUntil.set(providerId, until);
+    }
+  }
+
+  /**
+   * Resolves the terminal active coordinator along a handoff chain (A -> B -> C),
+   * working seamlessly both in-memory and after plugin reload via persisted metadata.
+   */
+  private async resolveActiveCoordinatorTarget(
+    paseo: PaseoApi,
+    startCoordinatorId: string,
+    liveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<string | null> {
+    let current = startCoordinatorId;
+    const visited = new Set<string>();
+    let moved = false;
+
+    while (current && !visited.has(current)) {
+      visited.add(current);
+      let next: string | null = this.handedOffTo.get(current) ?? null;
+      if (!next && liveMap?.has(current)) {
+        next = liveMap.get(current)?.handoffTo ?? null;
+      }
+      if (!next) {
+        const snap = await paseo.agents
+          .ref(current)
+          .refresh()
+          .catch(() => null);
+        const meta = asMetadataRecord(snap?.agent?.metadata);
+        const val = meta[TEAM_HANDOFF_TO_METADATA_KEY];
+        next = typeof val === "string" && val.trim() ? val.trim() : null;
+      }
+      if (!next) break;
+      this.handedOffTo.set(current, next);
+      current = next;
+      moved = true;
+    }
+
+    return moved ? current : null;
+  }
+
+  /**
+   * Forwards finished results of in-flight subagents (Developer / Reviewer / Expert)
+   * that were running when their original coordinator handed off. Consumes the
+   * one-shot pending-bridge registration so subsequent turns initiated directly by
+   * the new coordinator via `send_agent_prompt` use Paseo's native callback without duplicates.
+   */
+  private async maybeBridgeSubagentCompletion(
+    agent: PluginHookAgent,
+    outcome: PluginTurnOutcome,
+    turnId: string | null,
+    paseo: PaseoApi,
+  ): Promise<void> {
+    const parentId = extractParentAgentId(agent);
+    if (!parentId || agent.background) return;
+    const liveMap = await fetchLiveAgentMap(paseo);
+    const activeCoordId = await this.resolveActiveCoordinatorTarget(
+      paseo,
+      parentId,
+      liveMap,
+    );
+    if (!activeCoordId || activeCoordId === agent.id) return;
+
+    // Only bridge subagents that were actually in-flight at handoff time (either
+    // tracked in memory or persisted on the active coordinator's metadata across reloads).
+    let isPendingBridge = this.pendingBridgeChildren.has(agent.id);
+    const activeSnap = (
+      await paseo.agents
+        .ref(activeCoordId)
+        .refresh()
+        .catch(() => null)
+    )?.agent;
+    if (
+      !activeSnap ||
+      activeSnap.status === "closed" ||
+      activeSnap.archivedAt
+    ) {
+      this.pendingBridgeChildren.delete(agent.id);
+      return;
+    }
+
+    const activeMeta = asMetadataRecord(activeSnap.metadata);
+    const persistedBridgeIds = Array.isArray(
+      activeMeta["paseo-team.pendingBridgeIds"],
+    )
+      ? (activeMeta["paseo-team.pendingBridgeIds"] as unknown[]).filter(
+          (x): x is string => typeof x === "string" && Boolean(x),
+        )
+      : [];
+    if (!isPendingBridge && persistedBridgeIds.includes(agent.id)) {
+      isPendingBridge = true;
+    }
+    if (!isPendingBridge) return;
+
+    const dedupeKey = `${agent.id}:${turnId ?? outcome.kind}:${this.now() >> 12}`;
+    const stableKey = turnId ? `${agent.id}:${turnId}` : dedupeKey;
+    if (this.bridgedTurns.has(stableKey)) return;
+    this.bridgedTurns.add(stableKey);
+    if (this.bridgedTurns.size > MAX_BRIDGED_DEDUPE_KEYS) {
+      const first = this.bridgedTurns.values().next().value;
+      if (first) this.bridgedTurns.delete(first);
+    }
+
+    // Consume one-shot bridge registration BEFORE sending so future rework turns
+    // dispatched by the new coordinator do not get double-notified.
+    this.pendingBridgeChildren.delete(agent.id);
+    if (persistedBridgeIds.includes(agent.id)) {
+      const remainingPersisted = persistedBridgeIds.filter(
+        (id) => id !== agent.id,
+      );
+      const activeHandle = paseo.agents.ref(activeCoordId);
+      if (typeof activeHandle.setMetadata === "function") {
+        void activeHandle
+          .setMetadata({
+            "paseo-team.pendingBridgeIds":
+              remainingPersisted.length > 0 ? remainingPersisted : null,
+          })
+          .catch(() => {});
+      }
+    }
+
+    const childHandle = paseo.agents.ref(agent.id);
+    const page = (await childHandle.timeline
+      ?.refetch?.({ direction: "tail", limit: 8, wholeTurns: true })
+      .catch(() => null)) as TimelinePageLike | null;
+    let summary = extractLatestAssistantSummary(
+      page,
+      MAX_BRIDGED_SUMMARY_CHARS,
+    );
+    if (!summary && outcome.kind === "failed") {
+      summary = truncateClean(
+        `Error: ${outcome.error.message}`,
+        MAX_BRIDGED_SUMMARY_CHARS,
+      );
+    }
+
+    // Find sibling subagents in the same handoff group still running
+    const groupId =
+      liveMap.get(activeCoordId)?.handoffGroup ??
+      liveMap.get(parentId)?.handoffGroup ??
+      parentId;
+    const groupCoordIds = new Set<string>([parentId, activeCoordId]);
+    for (const rec of liveMap.values()) {
+      if (rec.handoffGroup && rec.handoffGroup === groupId) {
+        groupCoordIds.add(rec.id);
+      }
+    }
+    const remainingInFlightIds: string[] = [];
+    for (const rec of liveMap.values()) {
+      if (rec.id === agent.id || rec.background || rec.archivedAt) continue;
+      if (rec.parentAgentId && groupCoordIds.has(rec.parentAgentId)) {
+        if (
+          rec.status === "running" ||
+          rec.status === "initializing" ||
+          rec.status === "awaiting_permission"
+        ) {
+          remainingInFlightIds.push(rec.id);
+        }
+      }
+    }
+
+    const childRec = liveMap.get(agent.id);
+    const role =
+      inferTeamRole({
+        labels: childRec?.labels,
+        title: agent.title,
+      }) ?? "subagent";
+    const lang = detectPromptLanguage(
+      `${activeSnap.title ?? ""} ${agent.title ?? ""} ${summary}`,
+      "en",
+    );
+    const prompt = buildBridgedSubagentResultPrompt({
+      childAgentId: agent.id,
+      role,
+      title: agent.title || role,
+      outcomeKind: outcome.kind,
+      summary,
+      remainingInFlightIds,
+      lang,
+    });
+
+    await paseo.agents
+      .ref(activeCoordId)
+      .send(prompt, { activeTurnBehavior: "queue" })
+      .catch((err) => {
+        console.error(
+          "[paseo-team] failed to bridge subagent result to new coordinator:",
+          err,
+        );
+      });
+  }
+
+  /**
+   * Main hook entry called on every `agent.turn.after`.
+   * Serialized per logical team tree via `withTreeLock` so simultaneous
+   * coordinator + same-provider subagent 5h limits execute deterministically.
+   */
+  async onTurnEnded(
+    event: {
+      agent: PluginHookAgent;
+      turnId: string | null;
+      outcome: PluginTurnOutcome;
+    },
+    paseo: PaseoApi,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const { agent } = event;
+    if (agent.background) return;
+
+    const treeKey = await this.resolveTreeKey(agent, paseo);
+    await this.withTreeLock(treeKey, async () => {
+      if (this.disposed) return;
+      await this.handleTurnEndedLocked(event, paseo, treeKey);
+    });
+  }
+
+  private async handleTurnEndedLocked(
+    event: {
+      agent: PluginHookAgent;
+      turnId: string | null;
+      outcome: PluginTurnOutcome;
+    },
+    paseo: PaseoApi,
+    treeKey: string,
+  ): Promise<void> {
+    const { agent, turnId, outcome } = event;
+
+    // 1. Subagents: MUST evaluate per-role quota failover FIRST before any
+    //    callback bridge so a failed subagent being replaced never leaks a
+    //    spurious error to the coordinator.
+    if (extractParentAgentId(agent)) {
+      const handledByFailover = await this.maybeHandleSubagentFailover(
+        agent,
+        outcome,
+        turnId,
+        paseo,
+        treeKey,
+      );
+      if (handledByFailover) return;
+      await this.maybeBridgeSubagentCompletion(agent, outcome, turnId, paseo);
+      return;
+    }
+
+    if (!isTeamCoordinatorSnapshot(agent)) return;
+    if (this.isHandedOff(agent.id, agent.metadata)) return;
+
+    const failoverCfg = this.readFailoverConfig();
+    if (failoverCfg.strategy === "off") return;
+
+    const handle = paseo.agents.ref(agent.id);
+    const snapshot = (await handle.refresh().catch(() => null))?.agent as
+      | (AgentSnapshotLike & {
+          workspaceId?: string | null;
+          cwd?: string;
+          model?: string | null;
+          title?: string | null;
+          archivedAt?: string | null;
+          metadata?: Record<string, unknown>;
+          background?: boolean;
+        })
+      | undefined;
+    if (
+      !snapshot ||
+      snapshot.status === "closed" ||
+      snapshot.archivedAt ||
+      snapshot.background
+    ) {
+      return;
+    }
+    if (this.isHandedOff(agent.id, snapshot.metadata)) return;
+
+    let tailPage: TimelinePageLike | null = null;
+    if (outcome.kind === "completed") {
+      // Only fetch tail timeline on zero-output turns to avoid unnecessary daemon traffic.
+      if (snapshot.lastUsage?.outputTokens !== 0) return;
+      tailPage = (await handle.timeline
+        ?.refetch?.({ direction: "tail", limit: 12 })
+        .catch(() => null)) as TimelinePageLike | null;
+    }
+
+    const interruption = classifyTurnInterruption({
+      outcome,
+      snapshot,
+      timelinePage: tailPage,
+      turnId,
+      triggerOnOverload: failoverCfg.triggerOnOverload === true,
+      nowMs: this.now(),
+    });
+    if (!interruption) return;
+
+    if (
+      interruption.noticeId &&
+      this.handledNotices.get(agent.id) === interruption.noticeId
+    ) {
+      return;
+    }
+
+    const usageResponse = await this.safeListUsage(paseo);
+    const currentUsage = assessProviderUsage({
+      usageResponse,
+      providerId: snapshot.provider,
+      nowMs: this.now(),
+    });
+    const effectiveResetAt =
+      currentUsage.resetsAt ?? interruption.parsedResetsAt;
+
+    if (interruption.reason === "quota") {
+      this.recordProviderCooldown(snapshot.provider, effectiveResetAt);
+    }
+
+    const lang = detectPromptLanguage(snapshot.title ?? "", "en");
+
+    if (
+      failoverCfg.strategy === "handoff" ||
+      failoverCfg.strategy === "handoff_then_wait"
+    ) {
+      const handoffResult = await this.tryHandoffCoordinator({
+        paseo,
+        agentId: agent.id,
+        reason: interruption.reason,
+        reasonDetail: interruption.detail,
+        failoverCfg,
+        usageResponse,
+        lang,
+      });
+      if (handoffResult.ok) {
+        if (interruption.noticeId) {
+          this.handledNotices.set(agent.id, interruption.noticeId);
+        }
+        return;
+      }
+      if (failoverCfg.strategy === "handoff") {
+        this.setRecoveryState(agent.id, {
+          agentId: agent.id,
+          role: "coordinator",
+          phase: "cooldown_exhausted",
+          strategy: failoverCfg.strategy,
+          reason: handoffResult.reason,
+          resetsAt: effectiveResetAt,
+          usedPct: currentUsage.usedPct,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        return;
+      }
+      // strategy === "handoff_then_wait": gracefully fall through to wait_reset
+    }
+
+    // Schedule fail-closed wait_reset auto-resume on the SAME coordinator session
+    this.armWaitForReset({
+      paseo,
+      agentId: agent.id,
+      role: "coordinator",
+      treeKey,
+      provider: snapshot.provider,
+      strategy: failoverCfg.strategy,
+      reason: interruption.detail,
+      resetsAt: effectiveResetAt,
+      usedPct: currentUsage.usedPct,
+      exhaustedWindowIds: currentUsage.exhaustedWindowIds,
+      hasNoUsageSource: currentUsage.state === "no_source",
+      lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
+      noticeId: interruption.noticeId ?? null,
+      continuePrompt:
+        failoverCfg.continuePrompt ||
+        (lang === "zh"
+          ? DEFAULT_CONTINUE_PROMPT_ZH
+          : DEFAULT_CONTINUE_PROMPT_EN),
+    });
+  }
+
+  /**
+   * Resolves the configured backup chain for a team subagent role/slot and
+   * executes cross-provider handoff or wait-for-reset under the shared strategy.
+   * Returns true if failover took ownership (caller must skip error bridging).
+   */
+  private async maybeHandleSubagentFailover(
+    agent: PluginHookAgent,
+    outcome: PluginTurnOutcome,
+    turnId: string | null,
+    paseo: PaseoApi,
+    treeKey: string,
+  ): Promise<boolean> {
+    const hookParentId = extractParentAgentId(agent);
+    if (!hookParentId || agent.background) return false;
+    if (this.isHandedOff(agent.id, agent.metadata)) return true;
+
+    const failoverCfg = this.readFailoverConfig();
+    if (failoverCfg.strategy === "off") return false;
+
+    const handle = paseo.agents.ref(agent.id);
+    const snapshot = (await handle.refresh().catch(() => null))?.agent as
+      | (AgentSnapshotLike & {
+          workspaceId?: string | null;
+          parentAgentId?: string | null;
+          cwd?: string;
+          model?: string | null;
+          title?: string | null;
+          archivedAt?: string | null;
+          labels?: Record<string, string>;
+          metadata?: Record<string, unknown>;
+          background?: boolean;
+        })
+      | undefined;
+    if (
+      !snapshot ||
+      snapshot.status === "closed" ||
+      snapshot.archivedAt ||
+      snapshot.background
+    ) {
+      return false;
+    }
+    if (this.isHandedOff(agent.id, snapshot.metadata)) return true;
+
+    const labels = snapshot.labels ?? {};
+    const parentId = extractParentAgentId(snapshot) ?? hookParentId;
+    const subRole = inferTeamRole({
+      labels,
+      title: snapshot.title ?? agent.title,
+    });
+    if (!subRole) return false;
+
+    let tailPage: TimelinePageLike | null = null;
+    if (outcome.kind === "completed") {
+      if (snapshot.lastUsage?.outputTokens !== 0) return false;
+      tailPage = (await handle.timeline
+        ?.refetch?.({ direction: "tail", limit: 12 })
+        .catch(() => null)) as TimelinePageLike | null;
+    }
+
+    const interruption = classifyTurnInterruption({
+      outcome,
+      snapshot,
+      timelinePage: tailPage,
+      turnId,
+      triggerOnOverload: failoverCfg.triggerOnOverload === true,
+      nowMs: this.now(),
+    });
+    if (!interruption) return false;
+
+    if (
+      interruption.noticeId &&
+      this.handledNotices.get(agent.id) === interruption.noticeId
+    ) {
+      return true;
+    }
+
+    const usageResponse = await this.safeListUsage(paseo);
+    const currentUsage = assessProviderUsage({
+      usageResponse,
+      providerId: snapshot.provider,
+      nowMs: this.now(),
+    });
+    const effectiveResetAt =
+      currentUsage.resetsAt ?? interruption.parsedResetsAt;
+
+    if (interruption.reason === "quota") {
+      this.recordProviderCooldown(snapshot.provider, effectiveResetAt);
+    }
+
+    const liveMap = await fetchLiveAgentMap(paseo);
+    const activeCoordId =
+      (await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap)) ??
+      parentId;
+    const activeCoordSnap = (
+      await paseo.agents
+        .ref(activeCoordId)
+        .refresh()
+        .catch(() => null)
+    )?.agent as
+      | {
+          id: string;
+          provider?: string;
+          title?: string | null;
+          status?: string;
+          archivedAt?: string | null;
+          metadata?: Record<string, unknown>;
+        }
+      | undefined;
+
+    const lang = detectPromptLanguage(
+      `${activeCoordSnap?.title ?? ""} ${snapshot.title ?? ""}`,
+      "en",
+    );
+
+    const roleFallbacks = this.resolveSubagentFallbacks({
+      cwd: snapshot.cwd || agent.cwd,
+      role: subRole,
+      slotRaw: labels[TEAM_SLOT_LABEL_KEY],
+      coordinatorMetadata: activeCoordSnap?.metadata,
+    });
+
+    if (
+      (failoverCfg.strategy === "handoff" ||
+        failoverCfg.strategy === "handoff_then_wait") &&
+      roleFallbacks.length > 0
+    ) {
+      const swapped = await this.tryHandoffSubagent({
+        paseo,
+        oldAgent: snapshot,
+        subRole,
+        labels,
+        activeCoordId,
+        activeCoordSnap,
+        roleFallbacks,
+        reason: interruption.reason,
+        reasonDetail: interruption.detail,
+        failoverCfg,
+        usageResponse,
+        lang,
+      });
+      if (swapped.ok) {
+        if (interruption.noticeId) {
+          this.handledNotices.set(agent.id, interruption.noticeId);
+        }
+        return true;
+      }
+      if (failoverCfg.strategy === "handoff") {
+        this.setRecoveryState(agent.id, {
+          agentId: agent.id,
+          role: subRole,
+          phase: "cooldown_exhausted",
+          strategy: failoverCfg.strategy,
+          reason: swapped.reason,
+          resetsAt: effectiveResetAt,
+          usedPct: currentUsage.usedPct,
+          updatedAt: new Date(this.now()).toISOString(),
+        });
+        // Exhausted with no fallback -> let normal bridge report failure to coordinator
+        return false;
+      }
+    }
+
+    if (
+      failoverCfg.strategy === "wait_reset" ||
+      failoverCfg.strategy === "handoff_then_wait"
+    ) {
+      this.armWaitForReset({
+        paseo,
+        agentId: agent.id,
+        role: subRole,
+        treeKey,
+        provider: snapshot.provider,
+        strategy: failoverCfg.strategy,
+        reason: interruption.detail,
+        resetsAt: effectiveResetAt,
+        usedPct: currentUsage.usedPct,
+        exhaustedWindowIds: currentUsage.exhaustedWindowIds,
+        hasNoUsageSource: currentUsage.state === "no_source",
+        lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
+        noticeId: interruption.noticeId ?? null,
+        continuePrompt:
+          failoverCfg.continuePrompt ||
+          (lang === "zh"
+            ? DEFAULT_CONTINUE_PROMPT_ZH
+            : DEFAULT_CONTINUE_PROMPT_EN),
+      });
+
+      // Notify active coordinator ONLY if its provider is not currently cooled down
+      if (
+        activeCoordSnap &&
+        !activeCoordSnap.archivedAt &&
+        activeCoordSnap.status !== "closed" &&
+        !this.isProviderInCooldown(activeCoordSnap.provider)
+      ) {
+        const notice = buildCoordinatorSubagentWaitingNotice({
+          role: subRole,
+          agentId: agent.id,
+          resetsAt: effectiveResetAt,
+          lang,
+        });
+        await paseo.agents
+          .ref(activeCoordId)
+          .send(notice, { activeTurnBehavior: "queue" })
+          .catch(() => {});
+      }
+      return true;
+    }
+
+    return false;
+  }
+
+  private isProviderInCooldown(providerId: string | undefined): boolean {
+    if (!providerId) return false;
+    const until = this.providerCooldownUntil.get(providerId);
+    return until !== undefined && until > this.now();
+  }
+
+  private resolveSubagentFallbacks(options: {
+    cwd: string;
+    role: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
+    slotRaw?: string;
+    coordinatorMetadata?: Record<string, unknown>;
+  }): BaseRoleModelSpecDto[] {
+    try {
+      const { config } = loadConfig();
+      const coordMeta = asMetadataRecord(options.coordinatorMetadata);
+      const savedDir = asMetadataRecord(
+        coordMeta[TEAM_DIRECTIVES_METADATA_KEY],
+      );
+      const teamOverride =
+        typeof savedDir.teamOverride === "string"
+          ? savedDir.teamOverride
+          : undefined;
+      const eff = resolveEffectiveTeam(config, options.cwd, { teamOverride });
+      const slotIdx = Number.parseInt(options.slotRaw ?? "0", 10);
+      const safeSlot = Number.isFinite(slotIdx) && slotIdx >= 0 ? slotIdx : 0;
+
+      if (options.role === "developer") {
+        return eff.preset.developer.fallbacks ?? [];
+      }
+      if (options.role === "expert") {
+        return eff.preset.expert?.fallbacks ?? [];
+      }
+      if (options.role === "plan-reviewer") {
+        return (
+          eff.preset.planReviewers[safeSlot]?.fallbacks ??
+          eff.preset.planReviewers[0]?.fallbacks ??
+          []
+        );
+      }
+      return (
+        eff.preset.codeReviewers[safeSlot]?.fallbacks ??
+        eff.preset.codeReviewers[0]?.fallbacks ??
+        []
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async tryHandoffSubagent(options: {
+    paseo: PaseoApi;
+    oldAgent: {
+      id: string;
+      workspaceId?: string | null;
+      cwd?: string;
+      provider: string;
+      model?: string | null;
+      title?: string | null;
+      metadata?: Record<string, unknown>;
+    };
+    subRole: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
+    labels: Record<string, string>;
+    activeCoordId: string;
+    activeCoordSnap?: {
+      id: string;
+      provider?: string;
+      status?: string;
+      archivedAt?: string | null;
+      metadata?: Record<string, unknown>;
+    };
+    roleFallbacks: BaseRoleModelSpecDto[];
+    reason: "quota" | "overload" | "manual";
+    reasonDetail?: string;
+    failoverCfg: CoordinatorFailoverConfigDto;
+    usageResponse: unknown;
+    lang: UiLanguage;
+    allowOverMax?: boolean;
+  }): Promise<
+    | { ok: true; toAgentId: string; toModel: string }
+    | { ok: false; reason: string }
+  > {
+    const {
+      paseo,
+      oldAgent,
+      subRole,
+      labels,
+      activeCoordId,
+      activeCoordSnap,
+      roleFallbacks,
+      reason,
+      reasonDetail,
+      failoverCfg,
+      usageResponse,
+      lang,
+      allowOverMax = false,
+    } = options;
+    const agentId = oldAgent.id;
+    if (this.inFlightHandoffs.has(agentId)) {
+      return { ok: false, reason: "Subagent handoff already in progress." };
+    }
+    this.inFlightHandoffs.add(agentId);
+
+    try {
+      const oldMeta = asMetadataRecord(oldAgent.metadata);
+      const currentCount =
+        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number"
+          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
+          : 0;
+      const maxHandoffs = failoverCfg.maxHandoffs ?? DEFAULT_MAX_HANDOFFS;
+      if (!allowOverMax && currentCount >= maxHandoffs) {
+        return {
+          ok: false,
+          reason: `Reached max automatic switches (${maxHandoffs}) for ${subRole}.`,
+        };
+      }
+
+      const cwd = oldAgent.cwd;
+      if (!cwd) {
+        return { ok: false, reason: "Subagent cwd is unavailable." };
+      }
+      const { providers } = await readProviderCatalog(paseo, cwd);
+
+      let selectedSpec: BaseRoleModelSpecDto | null = null;
+      for (const candidate of roleFallbacks) {
+        const candProvider = candidate.model.split("/")[0] ?? "";
+        if (!candProvider || candProvider === oldAgent.provider) continue;
+        const cat = providers.find(
+          (p) => p.provider === candProvider && p.ready,
+        );
+        if (!cat) continue;
+        const check = isFallbackProviderEligible({
+          providerId: candProvider,
+          usageResponse,
+          cooldownUntilMs: this.providerCooldownUntil.get(candProvider),
+          nowMs: this.now(),
+        });
+        if (!check.eligible) continue;
+        selectedSpec = candidate;
+        break;
+      }
+
+      if (!selectedSpec) {
+        return {
+          ok: false,
+          reason:
+            lang === "zh"
+              ? `角色 ${subRole} 暂无可用的跨 Provider 备用模型。`
+              : `No eligible cross-provider backup model for ${subRole}.`,
+        };
+      }
+
+      this.clearWaitTimer(agentId, false);
+      const handle = paseo.agents.ref(agentId);
+      const page = (await handle.timeline
+        ?.refetch?.({ direction: "tail", limit: 30 })
+        .catch(() => null)) as TimelinePageLike | null;
+      const originalPrompt = extractFirstUserPrompt(
+        page,
+        oldAgent.title ?? subRole,
+      );
+      const partialProgress = extractLatestAssistantSummary(
+        page,
+        MAX_SUBAGENT_SUMMARY_CHARS,
+      );
+      const scopeLabel = labels[TEAM_SCOPE_LABEL_KEY]?.trim() || undefined;
+      const fromModel = formatModelLabel(oldAgent);
+      const launch = resolveCoordinatorLaunchConfig({
+        spec: selectedSpec,
+        catalog: providers,
+        role: subRole,
+      });
+
+      const subPrompt = buildSubagentHandoffPrompt({
+        role: subRole,
+        fromAgentId: agentId,
+        fromModel,
+        reason,
+        reasonDetail: reasonDetail
+          ? truncateClean(reasonDetail, 180)
+          : undefined,
+        originalPrompt,
+        ...(partialProgress ? { partialProgress } : {}),
+        ...(scopeLabel ? { scopeLabel } : {}),
+        lang,
+      });
+
+      const handoffGroupId =
+        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
+        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          : agentId;
+
+      const preservedLabels: Record<string, string> = {
+        "paseo.parent-agent-id": activeCoordId,
+        [TEAM_ROLE_LABEL_KEY]: subRole,
+      };
+      if (labels["paseo.parent-server-id"]) {
+        preservedLabels["paseo.parent-server-id"] =
+          labels["paseo.parent-server-id"];
+      }
+      if (labels[TEAM_SLOT_LABEL_KEY]) {
+        preservedLabels[TEAM_SLOT_LABEL_KEY] = labels[TEAM_SLOT_LABEL_KEY];
+      }
+      if (scopeLabel) preservedLabels[TEAM_SCOPE_LABEL_KEY] = scopeLabel;
+      if (labels[TEAM_WAVE_LABEL_KEY]) {
+        preservedLabels[TEAM_WAVE_LABEL_KEY] = labels[TEAM_WAVE_LABEL_KEY];
+      }
+
+      const createPayload = {
+        config: {
+          provider: launch.provider,
+          ...(launch.modeId ? { modeId: launch.modeId } : {}),
+          ...(launch.thinkingOptionId
+            ? { thinkingOptionId: launch.thinkingOptionId }
+            : {}),
+        },
+        parent: activeCoordId,
+        title: oldAgent.title?.trim() || subRole,
+        prompt: subPrompt,
+        labels: preservedLabels,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+          [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
+          [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
+          [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
+        } as unknown as Record<string, never>,
+      };
+
+      const createdHandle =
+        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
+          ? await paseo.workspaces
+              .ref(oldAgent.workspaceId)
+              .agents.create(createPayload)
+          : await paseo.agents.create({
+              ...createPayload,
+              cwd,
+            });
+
+      const newSubId = createdHandle.id;
+      this.handedOffTo.set(agentId, newSubId);
+      // Consume old subagent's bridge entry so its quota error is never forwarded.
+      this.pendingBridgeChildren.delete(agentId);
+
+      // Keep old subagent visible in place (NEVER archive!), stamp metadata + card.
+      if (typeof handle.setMetadata === "function") {
+        await handle
+          .setMetadata({
+            [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+            [TEAM_HANDOFF_TO_METADATA_KEY]: newSubId,
+            [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
+          })
+          .catch(() => {});
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const cardData: CoordinatorHandoffTimelineDataDto = {
+        direction: "from",
+        role: subRole,
+        fromAgentId: agentId,
+        toAgentId: newSubId,
+        fromModel,
+        toModel: launch.provider,
+        reason,
+        ...(reasonDetail
+          ? { reasonDetail: truncateClean(reasonDetail, 160) }
+          : {}),
+        preservedSubagents: [],
+        handoffCount: currentCount + 1,
+        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
+        at: nowIso,
+      };
+      if (typeof handle.timeline?.append === "function") {
+        await handle.timeline
+          .append({
+            type: "plugin",
+            id: `paseo-team-sub-handoff-${agentId}-${newSubId}`,
+            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
+            version: 1,
+            data: cardData,
+          })
+          .catch(() => {});
+      }
+
+      this.setRecoveryState(agentId, {
+        agentId,
+        role: subRole,
+        phase: "handed_off",
+        strategy: failoverCfg.strategy,
+        reason: reasonDetail ?? reason,
+        targetAgentId: newSubId,
+        targetModel: launch.provider,
+        handoffCount: currentCount + 1,
+        updatedAt: nowIso,
+      });
+
+      // Notify active coordinator ONLY when its provider is healthy (not in same-provider cooldown)
+      // so we don't pointlessly wake an already-exhausted same-provider coordinator.
+      if (
+        activeCoordSnap &&
+        !activeCoordSnap.archivedAt &&
+        activeCoordSnap.status !== "closed" &&
+        !this.isProviderInCooldown(activeCoordSnap.provider)
+      ) {
+        const notice = buildCoordinatorSubagentSwappedNotice({
+          role: subRole,
+          oldAgentId: agentId,
+          newAgentId: newSubId,
+          oldModel: fromModel,
+          newModel: launch.provider,
+          ...(scopeLabel ? { scopeLabel } : {}),
+          lang,
+        });
+        await paseo.agents
+          .ref(activeCoordId)
+          .send(notice, { activeTurnBehavior: "queue" })
+          .catch(() => {});
+      }
+
+      return { ok: true, toAgentId: newSubId, toModel: launch.provider };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[paseo-team] subagent handoff failed:", err);
+      return { ok: false, reason: msg };
+    } finally {
+      this.inFlightHandoffs.delete(agentId);
+    }
+  }
+
+  /**
+   * Public RPC entrypoint for manual coordinator handoff (`/paseo-team handoff` or UI button).
+   */
+  async manualHandoff(
+    paseo: PaseoApi,
+    input: {
+      agentId: string;
+      targetModel?: string;
+      language?: UiLanguage;
+    },
+  ): Promise<{
+    fromAgentId: string;
+    toAgentId: string;
+    toModel: string;
+    preservedSubagentCount: number;
+    message: string;
+  }> {
+    const snap = (
+      await paseo.agents
+        .ref(input.agentId)
+        .refresh()
+        .catch(() => null)
+    )?.agent as
+      | {
+          parentAgentId?: string | null;
+          labels?: Record<string, string> | null;
+          metadata?: Record<string, unknown> | null;
+        }
+      | undefined;
+    const treeKey = await this.resolveTreeKey(
+      {
+        id: input.agentId,
+        parentAgentId: extractParentAgentId(snap),
+        labels: snap?.labels ?? null,
+        metadata: snap?.metadata ?? null,
+      },
+      paseo,
+    );
+    return this.withTreeLock(treeKey, async () => {
+      const failoverCfg = this.readFailoverConfig();
+      const usageResponse = await this.safeListUsage(paseo);
+      const result = await this.tryHandoffCoordinator({
+        paseo,
+        agentId: input.agentId,
+        reason: "manual",
+        targetModelOverride: input.targetModel,
+        failoverCfg,
+        usageResponse,
+        lang: input.language,
+        allowOverMax: true,
+      });
+      if (!result.ok) {
+        throw new Error(result.reason);
+      }
+      const zh = (input.language ?? result.lang) === "zh";
+      return {
+        fromAgentId: input.agentId,
+        toAgentId: result.toAgentId,
+        toModel: result.toModel,
+        preservedSubagentCount: result.preservedSubagentCount,
+        message: zh
+          ? `主控已切换至 ${result.toModel}，保留 ${result.preservedSubagentCount} 个原班子会话。`
+          : `Coordinator switched to ${result.toModel} (${result.preservedSubagentCount} subagent(s) preserved).`,
+      };
+    });
+  }
+
+  /**
+   * Public RPC entrypoint for user intervention on a waiting/exhausted coordinator.
+   */
+  async controlRecovery(
+    paseo: PaseoApi,
+    input: {
+      agentId: string;
+      action: "cancel" | "resume_now" | "handoff_now";
+      language?: UiLanguage;
+    },
+  ): Promise<{ ok: boolean; newAgentId?: string; message: string }> {
+    const zh = input.language === "zh";
+    if (input.action === "cancel") {
+      this.clearWaitTimer(input.agentId, true);
+      return {
+        ok: true,
+        message: zh
+          ? "已取消等待重置，不会自动发送继续消息。"
+          : "Cancelled quota reset wait.",
+      };
+    }
+
+    if (input.action === "handoff_now") {
+      this.clearWaitTimer(input.agentId, true);
+      const snap = (
+        await paseo.agents
+          .ref(input.agentId)
+          .refresh()
+          .catch(() => null)
+      )?.agent as
+        | {
+            id: string;
+            workspaceId?: string | null;
+            parentAgentId?: string | null;
+            cwd?: string;
+            provider: string;
+            model?: string | null;
+            title?: string | null;
+            labels?: Record<string, string>;
+            metadata?: Record<string, unknown>;
+          }
+        | undefined;
+      const snapParentId = extractParentAgentId(snap);
+      if (snap && snapParentId) {
+        const treeKey = await this.resolveTreeKey(
+          {
+            id: snap.id,
+            parentAgentId: snapParentId,
+            labels: snap.labels,
+            metadata: snap.metadata,
+          },
+          paseo,
+        );
+        return this.withTreeLock(treeKey, async () => {
+          const labels = snap.labels ?? {};
+          const subRole = inferTeamRole({ labels, title: snap.title });
+          if (!subRole) {
+            throw new Error(
+              zh
+                ? "无法识别该子会话的角色。"
+                : "Could not determine subagent role for handoff.",
+            );
+          }
+          const failoverCfg = this.readFailoverConfig();
+          const usageResponse = await this.safeListUsage(paseo);
+          const liveMap = await fetchLiveAgentMap(paseo);
+          const activeCoordId =
+            (await this.resolveActiveCoordinatorTarget(
+              paseo,
+              snapParentId,
+              liveMap,
+            )) ?? snapParentId;
+          const activeCoordSnap = (
+            await paseo.agents
+              .ref(activeCoordId)
+              .refresh()
+              .catch(() => null)
+          )?.agent as
+            | {
+                id: string;
+                provider?: string;
+                status?: string;
+                archivedAt?: string | null;
+                metadata?: Record<string, unknown>;
+              }
+            | undefined;
+          const roleFallbacks = this.resolveSubagentFallbacks({
+            cwd: snap.cwd ?? "",
+            role: subRole,
+            slotRaw: labels[TEAM_SLOT_LABEL_KEY],
+            coordinatorMetadata: activeCoordSnap?.metadata,
+          });
+          const swapped = await this.tryHandoffSubagent({
+            paseo,
+            oldAgent: snap,
+            subRole,
+            labels,
+            activeCoordId,
+            activeCoordSnap,
+            roleFallbacks,
+            reason: "manual",
+            failoverCfg,
+            usageResponse,
+            lang: input.language ?? (zh ? "zh" : "en"),
+            allowOverMax: true,
+          });
+          if (!swapped.ok) {
+            throw new Error(swapped.reason);
+          }
+          return {
+            ok: true,
+            newAgentId: swapped.toAgentId,
+            message: zh
+              ? `子会话已切换至备用模型 ${swapped.toModel}。`
+              : `Subagent switched to backup model ${swapped.toModel}.`,
+          };
+        });
+      }
+      const res = await this.manualHandoff(paseo, {
+        agentId: input.agentId,
+        language: input.language,
+      });
+      return {
+        ok: true,
+        newAgentId: res.toAgentId,
+        message: res.message,
+      };
+    }
+
+    // resume_now
+    const wait = this.waitStates.get(input.agentId);
+    const prompt =
+      wait?.continuePrompt ||
+      (zh ? DEFAULT_CONTINUE_PROMPT_ZH : DEFAULT_CONTINUE_PROMPT_EN);
+    this.clearWaitTimer(input.agentId, true);
+    await paseo.agents.ref(input.agentId).send(prompt);
+    return {
+      ok: true,
+      message: zh
+        ? "已立即向原主控发送继续指令。"
+        : "Sent continuation prompt to coordinator.",
+    };
+  }
+
+  private async tryHandoffCoordinator(options: {
+    paseo: PaseoApi;
+    agentId: string;
+    reason: "quota" | "overload" | "manual";
+    reasonDetail?: string;
+    targetModelOverride?: string;
+    failoverCfg: CoordinatorFailoverConfigDto;
+    usageResponse: unknown;
+    lang?: UiLanguage;
+    allowOverMax?: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        toAgentId: string;
+        toModel: string;
+        preservedSubagentCount: number;
+        lang: UiLanguage;
+      }
+    | { ok: false; reason: string }
+  > {
+    const {
+      paseo,
+      agentId,
+      reason,
+      reasonDetail,
+      targetModelOverride,
+      failoverCfg,
+      usageResponse,
+      allowOverMax = false,
+    } = options;
+
+    if (this.inFlightHandoffs.has(agentId)) {
+      return {
+        ok: false,
+        reason: "Handoff already in progress for this coordinator.",
+      };
+    }
+    this.inFlightHandoffs.add(agentId);
+
+    try {
+      const handle = paseo.agents.ref(agentId);
+      const refreshed = await handle.refresh().catch(() => null);
+      const oldAgent = refreshed?.agent as
+        | {
+            id: string;
+            workspaceId?: string | null;
+            parentAgentId?: string | null;
+            cwd?: string;
+            provider: string;
+            model?: string | null;
+            title?: string | null;
+            status?: string;
+            archivedAt?: string | null;
+            labels?: Record<string, string> | null;
+            metadata?: Record<string, unknown>;
+          }
+        | undefined;
+      if (!oldAgent || !oldAgent.cwd) {
+        return {
+          ok: false,
+          reason: "Coordinator session could not be loaded.",
+        };
+      }
+      if (extractParentAgentId(oldAgent)) {
+        return {
+          ok: false,
+          reason:
+            "Only the top-level coordinator can be handed off; subagents stay intact.",
+        };
+      }
+      if (this.isHandedOff(agentId, oldAgent.metadata)) {
+        return {
+          ok: false,
+          reason:
+            "This coordinator has already handed off to a backup session.",
+        };
+      }
+
+      const oldMeta = asMetadataRecord(oldAgent.metadata);
+      const currentCount =
+        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number"
+          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
+          : 0;
+      const maxHandoffs = failoverCfg.maxHandoffs ?? DEFAULT_MAX_HANDOFFS;
+      if (!allowOverMax && currentCount >= maxHandoffs) {
+        return {
+          ok: false,
+          reason: `Reached max automatic handoffs (${maxHandoffs}) for this task.`,
+        };
+      }
+
+      const lang =
+        options.lang ?? detectPromptLanguage(oldAgent.title ?? "", "en");
+      const { providers } = await readProviderCatalog(paseo, oldAgent.cwd);
+
+      // Select eligible cross-provider fallback candidate
+      let selectedSpec: RoleModelSpecDto | null = null;
+      if (targetModelOverride?.trim()) {
+        const trimmed = targetModelOverride.trim();
+        const prov = trimmed.split("/")[0] ?? trimmed;
+        const cat = providers.find((p) => p.provider === prov && p.ready);
+        if (!cat) {
+          return {
+            ok: false,
+            reason:
+              lang === "zh"
+                ? `目标模型提供商「${prov}」当前不可用。`
+                : `Target provider "${prov}" is not ready.`,
+          };
+        }
+        selectedSpec = { model: trimmed };
+      } else {
+        for (const candidate of failoverCfg.fallbacks) {
+          const candProvider = candidate.model.split("/")[0] ?? "";
+          if (!candProvider || candProvider === oldAgent.provider) continue;
+          const cat = providers.find(
+            (p) => p.provider === candProvider && p.ready,
+          );
+          if (!cat) continue;
+          const check = isFallbackProviderEligible({
+            providerId: candProvider,
+            usageResponse,
+            cooldownUntilMs: this.providerCooldownUntil.get(candProvider),
+            nowMs: this.now(),
+          });
+          if (!check.eligible) continue;
+          selectedSpec = candidate;
+          break;
+        }
+      }
+
+      if (!selectedSpec) {
+        return {
+          ok: false,
+          reason:
+            lang === "zh"
+              ? "没有可用的跨 Provider 备用主控模型（请在「团队 → 配置」添加，或备用模型均在冷却/限额中）。"
+              : "No eligible cross-provider backup coordinator model available.",
+        };
+      }
+
+      this.clearWaitTimer(agentId, false);
+      this.setRecoveryState(agentId, {
+        agentId,
+        role: "coordinator",
+        phase: "handing_off",
+        strategy: failoverCfg.strategy,
+        reason: reasonDetail ?? reason,
+        targetModel: selectedSpec.model,
+        handoffCount: currentCount + 1,
+        updatedAt: new Date(this.now()).toISOString(),
+      });
+
+      // Collect existing subagents across the entire handoff lineage (DO NOT recreate them!)
+      const liveMap = await fetchLiveAgentMap(paseo);
+      const handoffGroupId =
+        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
+        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          : agentId;
+
+      const lineageCoordIds = new Set<string>([agentId]);
+      for (const rec of liveMap.values()) {
+        if (rec.handoffGroup === handoffGroupId) {
+          lineageCoordIds.add(rec.id);
+        }
+      }
+
+      const subagentRecords = [...liveMap.values()]
+        .filter(
+          (rec) =>
+            !rec.background &&
+            !rec.archivedAt &&
+            rec.parentAgentId !== null &&
+            lineageCoordIds.has(rec.parentAgentId) &&
+            // Skip superseded subagents that already handed off to a live backup
+            !(
+              (rec.handoffTo && liveMap.has(rec.handoffTo)) ||
+              (this.handedOffTo.has(rec.id) &&
+                liveMap.has(this.handedOffTo.get(rec.id)!))
+            ),
+        )
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      const preservedSubagents: HandoffSubagentBrief[] = [];
+      const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
+        [];
+      const inFlightSubagentIds: string[] = [];
+
+      for (const sub of subagentRecords) {
+        const role =
+          inferTeamRole({ labels: sub.labels, title: sub.title }) ?? "subagent";
+        const isInFlight =
+          sub.status === "running" ||
+          sub.status === "initializing" ||
+          sub.status === "awaiting_permission";
+        if (isInFlight) {
+          inFlightSubagentIds.push(sub.id);
+        }
+        let lastSummary: string | undefined;
+        if (!isInFlight) {
+          const subPage = (await paseo.agents
+            .ref(sub.id)
+            .timeline?.refetch?.({ direction: "tail", limit: 6 })
+            .catch(() => null)) as TimelinePageLike | null;
+          const extracted = extractLatestAssistantSummary(
+            subPage,
+            MAX_SUBAGENT_SUMMARY_CHARS,
+          );
+          if (extracted) lastSummary = extracted;
+        }
+        const badge = sub.model ? `${sub.provider}/${sub.model}` : sub.provider;
+        const scopeLabel =
+          sub.scopeLabel ||
+          sub.labels[TEAM_SCOPE_LABEL_KEY]?.trim() ||
+          undefined;
+        preservedSubagents.push({
+          agentId: sub.id,
+          role,
+          modelBadge: badge,
+          status: sub.status,
+          title: sub.title || role,
+          ...(scopeLabel ? { scopeLabel } : {}),
+          ...(lastSummary ? { lastSummary } : {}),
+        });
+        preservedSummaryCards.push({
+          agentId: sub.id,
+          role,
+          status: sub.status,
+          title: sub.title || role,
+        });
+      }
+
+      // Extract bounded, redacted transcript from previous coordinator
+      const coordPage = (await handle.timeline
+        ?.refetch?.({ direction: "tail", limit: 30 })
+        .catch(() => null)) as TimelinePageLike | null;
+      const { goal, excerpts } = extractTranscriptContext(
+        coordPage,
+        oldAgent.title ?? "",
+      );
+
+      const fromModel = formatModelLabel(oldAgent);
+      const launch = resolveCoordinatorLaunchConfig({
+        spec: selectedSpec,
+        catalog: providers,
+      });
+
+      const handoffPrompt = buildCoordinatorHandoffPrompt({
+        fromAgentId: agentId,
+        fromModel,
+        reason,
+        reasonDetail: reasonDetail
+          ? truncateClean(reasonDetail, 180)
+          : undefined,
+        goal,
+        recentTranscript: excerpts,
+        preservedSubagents,
+        inFlightSubagentIds,
+        lang,
+      });
+
+      const newMetadata: Record<string, unknown> = {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+        [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
+        [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
+        [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
+        ...(inFlightSubagentIds.length > 0
+          ? { "paseo-team.pendingBridgeIds": inFlightSubagentIds }
+          : {}),
+      };
+      if (oldMeta[TEAM_DIRECTIVES_METADATA_KEY] !== undefined) {
+        newMetadata[TEAM_DIRECTIVES_METADATA_KEY] =
+          oldMeta[TEAM_DIRECTIVES_METADATA_KEY];
+      }
+
+      const newTitle = oldAgent.title?.trim() || goal;
+
+      // Create sibling Agent tab in the SAME workspace (NO `parent`, NEVER archive old coordinator!)
+      const createPayload = {
+        config: {
+          provider: launch.provider,
+          ...(launch.modeId ? { modeId: launch.modeId } : {}),
+          ...(launch.thinkingOptionId
+            ? { thinkingOptionId: launch.thinkingOptionId }
+            : {}),
+        },
+        title: newTitle,
+        prompt: handoffPrompt,
+        metadata: newMetadata as Record<string, never>,
+      };
+
+      const createdHandle =
+        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
+          ? await paseo.workspaces
+              .ref(oldAgent.workspaceId)
+              .agents.create(createPayload)
+          : await paseo.agents.create({
+              ...createPayload,
+              cwd: oldAgent.cwd,
+            });
+
+      const newAgentId = createdHandle.id;
+      this.handedOffTo.set(agentId, newAgentId);
+      for (const childId of inFlightSubagentIds) {
+        this.pendingBridgeChildren.set(childId, handoffGroupId);
+      }
+
+      // Keep old coordinator in place (NO archive!), stamp anti-split-brain metadata & transition card
+      if (typeof handle.setMetadata === "function") {
+        await handle
+          .setMetadata({
+            [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+            [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
+            [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
+          })
+          .catch(() => {});
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const cardData: CoordinatorHandoffTimelineDataDto = {
+        direction: "from",
+        fromAgentId: agentId,
+        toAgentId: newAgentId,
+        fromModel,
+        toModel: launch.provider,
+        reason,
+        ...(reasonDetail
+          ? { reasonDetail: truncateClean(reasonDetail, 160) }
+          : {}),
+        preservedSubagents: preservedSummaryCards,
+        handoffCount: currentCount + 1,
+        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
+        at: nowIso,
+      };
+
+      if (typeof handle.timeline?.append === "function") {
+        await handle.timeline
+          .append({
+            type: "plugin",
+            id: `paseo-team-handoff-${agentId}-${newAgentId}`,
+            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
+            version: 1,
+            data: cardData,
+          })
+          .catch(() => {});
+      }
+
+      this.setRecoveryState(agentId, {
+        agentId,
+        role: "coordinator",
+        phase: "handed_off",
+        strategy: failoverCfg.strategy,
+        reason: reasonDetail ?? reason,
+        targetAgentId: newAgentId,
+        targetModel: launch.provider,
+        handoffCount: currentCount + 1,
+        updatedAt: nowIso,
+      });
+
+      return {
+        ok: true,
+        toAgentId: newAgentId,
+        toModel: launch.provider,
+        preservedSubagentCount: preservedSubagents.length,
+        lang,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("[paseo-team] coordinator handoff failed:", err);
+      this.setRecoveryState(agentId, null);
+      return { ok: false, reason: msg };
+    } finally {
+      this.inFlightHandoffs.delete(agentId);
+    }
+  }
+
+  private armWaitForReset(options: {
+    paseo: PaseoApi;
+    agentId: string;
+    role: AgentRoleDto;
+    treeKey: string;
+    provider: string;
+    strategy: CoordinatorFailoverConfigDto["strategy"];
+    reason: string;
+    resetsAt: string | null;
+    usedPct: number | null;
+    exhaustedWindowIds: string[];
+    hasNoUsageSource: boolean;
+    lastUserMessageAt: string | null;
+    noticeId: string | null;
+    continuePrompt: string;
+  }): void {
+    this.clearWaitTimer(options.agentId, false);
+    const nowMs = this.now();
+    const delayMs = computeResetDelayMs({
+      resetsAt: options.resetsAt,
+      nowMs,
+      jitterRatio: this.random(),
+      graceMs: this.resetGraceMs,
+      fallbackIntervalMs: this.fallbackCheckIntervalMs,
+    });
+    const nextCheckAt = new Date(nowMs + delayMs).toISOString();
+    const resetMs = options.resetsAt
+      ? Date.parse(options.resetsAt)
+      : Number.NaN;
+
+    const publicState: CoordinatorRecoveryStateDto = {
+      agentId: options.agentId,
+      role: options.role,
+      phase: "waiting_reset",
+      strategy: options.strategy,
+      reason: truncateClean(options.reason, 180),
+      resetsAt: options.resetsAt,
+      nextCheckAt,
+      usedPct: options.usedPct,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+
+    const runtime: WaitRuntimeState = {
+      agentId: options.agentId,
+      role: options.role,
+      treeKey: options.treeKey,
+      provider: options.provider,
+      generation: 1,
+      activityVersion: 0,
+      lastUserMessageAt: options.lastUserMessageAt,
+      handledNoticeId: options.noticeId,
+      exhaustedWindowIds: [...options.exhaustedWindowIds],
+      hasNoUsageSource: options.hasNoUsageSource,
+      knownResetMs: Number.isFinite(resetMs) ? resetMs : null,
+      timer: null,
+      continuePrompt: options.continuePrompt,
+      publicState,
+    };
+    this.waitStates.set(options.agentId, runtime);
+    this.setRecoveryState(options.agentId, publicState);
+    this.scheduleWaitCheck(options.paseo, runtime, delayMs);
+  }
+
+  private scheduleWaitCheck(
+    paseo: PaseoApi,
+    runtime: WaitRuntimeState,
+    delayMs: number,
+  ): void {
+    if (this.disposed) return;
+    if (runtime.timer) clearTimeout(runtime.timer);
+    const generation = runtime.generation;
+    runtime.publicState = {
+      ...runtime.publicState,
+      nextCheckAt: new Date(this.now() + delayMs).toISOString(),
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.setRecoveryState(runtime.agentId, runtime.publicState);
+
+    const timer = setTimeout(() => {
+      runtime.timer = null;
+      void this.runWaitCheck(paseo, runtime.agentId, generation).catch(() => {
+        const cur = this.waitStates.get(runtime.agentId);
+        if (!cur || cur.generation !== generation || this.disposed) return;
+        this.scheduleWaitCheck(paseo, cur, this.fallbackCheckIntervalMs);
+      });
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    runtime.timer = timer;
+  }
+
+  private async runWaitCheck(
+    paseo: PaseoApi,
+    agentId: string,
+    generation: number,
+  ): Promise<void> {
+    const runtime = this.waitStates.get(agentId);
+    const isCurrent = () =>
+      !this.disposed &&
+      this.waitStates.get(agentId) === runtime &&
+      runtime?.generation === generation;
+    if (!runtime || !isCurrent()) return;
+
+    const activityVersion = runtime.activityVersion;
+    runtime.publicState = {
+      ...runtime.publicState,
+      phase: "checking",
+      nextCheckAt: null,
+      updatedAt: new Date(this.now()).toISOString(),
+    };
+    this.setRecoveryState(agentId, runtime.publicState);
+
+    const handle = paseo.agents.ref(agentId);
+    const snap = (await handle.refresh().catch(() => null))?.agent as
+      | (AgentSnapshotLike & {
+          archivedAt?: string | null;
+          metadata?: Record<string, unknown>;
+        })
+      | undefined;
+    if (!isCurrent()) return;
+
+    if (
+      !snap ||
+      snap.status === "closed" ||
+      snap.archivedAt ||
+      this.isHandedOff(agentId, snap.metadata)
+    ) {
+      this.clearWaitTimer(agentId, true);
+      return;
+    }
+
+    if (
+      snap.activeTurn ||
+      snap.status === "running" ||
+      snap.status === "initializing" ||
+      (Array.isArray(snap.pendingPermissions) &&
+        snap.pendingPermissions.length > 0) ||
+      (snap.lastUserMessageAt ?? null) !== runtime.lastUserMessageAt
+    ) {
+      // User already interacted or a new turn started — cancel auto-resume safely.
+      this.clearWaitTimer(agentId, true);
+      return;
+    }
+
+    const usageResponse = await this.safeListUsage(paseo);
+    if (!isCurrent()) return;
+
+    const nowMs = this.now();
+    const assessment = assessProviderUsage({
+      usageResponse,
+      providerId: runtime.provider,
+      nowMs,
+      requiredWindowIds: runtime.exhaustedWindowIds,
+    });
+
+    if (assessment.exhaustedWindowIds.length > 0) {
+      runtime.exhaustedWindowIds = [
+        ...new Set([
+          ...runtime.exhaustedWindowIds,
+          ...assessment.exhaustedWindowIds,
+        ]),
+      ];
+    }
+
+    const canResume =
+      assessment.state === "ready" ||
+      (assessment.state === "no_source" &&
+        runtime.knownResetMs !== null &&
+        nowMs >= runtime.knownResetMs);
+
+    if (!canResume) {
+      const nextResetAt =
+        assessment.resetsAt ?? runtime.publicState.resetsAt ?? null;
+      const nextDelay = computeResetDelayMs({
+        resetsAt: nextResetAt,
+        nowMs,
+        jitterRatio: this.random(),
+        graceMs: this.resetGraceMs,
+        fallbackIntervalMs: this.fallbackCheckIntervalMs,
+      });
+      runtime.publicState = {
+        ...runtime.publicState,
+        phase: "waiting_reset",
+        reason: assessment.reason,
+        resetsAt: nextResetAt,
+        usedPct: assessment.usedPct ?? runtime.publicState.usedPct ?? null,
+        updatedAt: new Date(nowMs).toISOString(),
+      };
+      this.scheduleWaitCheck(paseo, runtime, nextDelay);
+      return;
+    }
+
+    // Child-first guard: if the coordinator is ready to resume under wait_reset,
+    // defer if any subagent in the same tree is still waiting_reset or running
+    // so subagents recover first and naturally wake the coordinator when done.
+    if (runtime.role === "coordinator") {
+      const hasWaitingSubagent = [...this.waitStates.values()].some(
+        (other) =>
+          other.agentId !== agentId &&
+          other.treeKey === runtime.treeKey &&
+          other.role !== "coordinator",
+      );
+      if (hasWaitingSubagent) {
+        runtime.publicState = {
+          ...runtime.publicState,
+          phase: "waiting_reset",
+          reason: "Waiting for paused subagent(s) in this team to resume first",
+          updatedAt: new Date(this.now()).toISOString(),
+        };
+        this.scheduleWaitCheck(
+          paseo,
+          runtime,
+          Math.min(this.fallbackCheckIntervalMs, 30_000),
+        );
+        return;
+      }
+    }
+
+    // Final anti-race snapshot refresh immediately before sending continuation.
+    const finalSnap = (await handle.refresh().catch(() => null))?.agent as
+      | (AgentSnapshotLike & {
+          archivedAt?: string | null;
+          metadata?: Record<string, unknown>;
+        })
+      | undefined;
+    if (
+      !isCurrent() ||
+      runtime.activityVersion !== activityVersion ||
+      !finalSnap ||
+      finalSnap.status === "closed" ||
+      finalSnap.archivedAt ||
+      this.isHandedOff(agentId, finalSnap.metadata) ||
+      finalSnap.activeTurn ||
+      finalSnap.status === "running" ||
+      finalSnap.status === "initializing" ||
+      (Array.isArray(finalSnap.pendingPermissions) &&
+        finalSnap.pendingPermissions.length > 0) ||
+      (finalSnap.lastUserMessageAt ?? null) !== runtime.lastUserMessageAt
+    ) {
+      this.clearWaitTimer(agentId, true);
+      return;
+    }
+
+    // Consume wait state BEFORE awaiting send so a single interruption never fires twice.
+    const continuePrompt = runtime.continuePrompt;
+    if (runtime.handledNoticeId) {
+      this.handledNotices.set(agentId, runtime.handledNoticeId);
+    }
+    this.clearWaitTimer(agentId, false);
+    this.setRecoveryState(agentId, {
+      ...runtime.publicState,
+      phase: "resuming",
+      nextCheckAt: null,
+      updatedAt: new Date(this.now()).toISOString(),
+    });
+
+    try {
+      await handle.send(continuePrompt);
+    } catch (err) {
+      console.error("[paseo-team] auto-resume send failed:", err);
+    } finally {
+      if (this.recoverySnapshots.get(agentId)?.phase === "resuming") {
+        this.setRecoveryState(agentId, null);
+      }
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    for (const state of this.waitStates.values()) {
+      if (state.timer) clearTimeout(state.timer);
+    }
+    this.waitStates.clear();
+    this.recoverySnapshots.clear();
+    this.inFlightHandoffs.clear();
+    this.handedOffTo.clear();
+    this.pendingBridgeChildren.clear();
+    this.providerCooldownUntil.clear();
+    this.bridgedTurns.clear();
+    this.handledNotices.clear();
+    this.treeLocks.clear();
+  }
+}

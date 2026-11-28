@@ -4,7 +4,16 @@ import { z } from "zod";
 export const TEAM_ENABLED_METADATA_KEY = "paseo-team.enabled";
 export const TEAM_SUBAGENT_METADATA_KEY = "paseo-team.subagent";
 export const TEAM_ROLE_LABEL_KEY = "paseo-team.role";
-export const TEAM_PERSPECTIVE_LABEL_KEY = "paseo-team.perspective";
+export const TEAM_SLOT_LABEL_KEY = "paseo-team.slot";
+export const TEAM_SCOPE_LABEL_KEY = "paseo-team.scope";
+export const TEAM_WAVE_LABEL_KEY = "paseo-team.wave";
+export const TEAM_HANDOFF_GROUP_METADATA_KEY = "paseo-team.handoffGroup";
+export const TEAM_HANDOFF_FROM_METADATA_KEY = "paseo-team.handoffFrom";
+export const TEAM_HANDOFF_TO_METADATA_KEY = "paseo-team.handoffTo";
+export const TEAM_HANDOFF_COUNT_METADATA_KEY = "paseo-team.handoffCount";
+export const TEAM_HANDOFF_REASON_METADATA_KEY = "paseo-team.handoffReason";
+export const TEAM_DIRECTIVES_METADATA_KEY = "paseo-team.directives";
+export const COORDINATOR_HANDOFF_TIMELINE_KIND = "team-coordinator-handoff";
 
 export function hasTeamSlashPrefix(prompt: string): boolean {
   return /^\s*\/paseo-team(?:\s|$)/i.test(prompt);
@@ -23,10 +32,14 @@ export function stripTeamSlashPrefix(prompt: string): string {
 export const UiLanguageSchema = z.enum(["en", "zh"]);
 export const ComplexModeSchema = z.enum(["expert", "simple"]);
 
-export const RoleModelSpecSchema = z.object({
+export const BaseRoleModelSpecSchema = z.object({
   model: z.string().min(1),
   thinking: z.string().min(1).optional(),
   mode: z.string().min(1).optional(),
+});
+
+export const RoleModelSpecSchema = BaseRoleModelSpecSchema.extend({
+  fallbacks: z.array(BaseRoleModelSpecSchema).optional(),
 });
 
 export const TeamPresetSchema = z.object({
@@ -39,11 +52,27 @@ export const TeamPresetSchema = z.object({
   description: z.string().optional(),
 });
 
+export const CoordinatorFailoverStrategySchema = z.enum([
+  "off",
+  "handoff",
+  "wait_reset",
+  "handoff_then_wait",
+]);
+
+export const CoordinatorFailoverConfigSchema = z.object({
+  strategy: CoordinatorFailoverStrategySchema,
+  fallbacks: z.array(BaseRoleModelSpecSchema),
+  maxHandoffs: z.number().int().min(1).max(10).optional(),
+  triggerOnOverload: z.boolean().optional(),
+  continuePrompt: z.string().optional(),
+});
+
 export const PaseoTeamConfigSchema = z.object({
   schemaVersion: z.literal(5),
   teams: z.record(z.string(), TeamPresetSchema),
   default: z.string().nullable(),
   projects: z.record(z.string(), z.string()),
+  coordinatorFailover: CoordinatorFailoverConfigSchema.optional(),
 });
 
 export const ProviderThinkingChoiceSchema = z.object({
@@ -108,8 +137,10 @@ export const GraphNodeSchema = z.object({
   label: z.string(),
   title: z.string(),
   modelBadge: z.string(),
-  perspectiveLabel: z.string().optional(),
+  scopeLabel: z.string().optional(),
   status: LiveAgentStatusSchema,
+  handedOffTo: z.string().optional(),
+  handedOffFrom: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -119,6 +150,50 @@ export const GraphLayerSchema = z.object({
   title: z.string(),
   status: z.enum(["running", "awaiting_permission", "error", "idle"]),
   nodes: z.array(GraphNodeSchema),
+});
+
+export const CoordinatorRecoveryStateSchema = z.object({
+  agentId: z.string(),
+  role: AgentRoleSchema.optional(),
+  phase: z.enum([
+    "waiting_reset",
+    "checking",
+    "resuming",
+    "handing_off",
+    "handed_off",
+    "cooldown_exhausted",
+  ]),
+  strategy: CoordinatorFailoverStrategySchema,
+  reason: z.string(),
+  resetsAt: z.string().nullable().optional(),
+  nextCheckAt: z.string().nullable().optional(),
+  usedPct: z.number().nullable().optional(),
+  targetAgentId: z.string().nullable().optional(),
+  targetModel: z.string().nullable().optional(),
+  handoffCount: z.number().int().optional(),
+  updatedAt: z.string(),
+});
+
+export const CoordinatorHandoffTimelineDataSchema = z.object({
+  direction: z.enum(["from", "to"]),
+  role: AgentRoleSchema.optional(),
+  fromAgentId: z.string(),
+  toAgentId: z.string(),
+  fromModel: z.string(),
+  toModel: z.string(),
+  reason: z.enum(["quota", "overload", "manual"]),
+  reasonDetail: z.string().optional(),
+  preservedSubagents: z.array(
+    z.object({
+      agentId: z.string(),
+      role: AgentRoleSchema,
+      status: LiveAgentStatusSchema,
+      title: z.string(),
+    }),
+  ),
+  handoffCount: z.number().int(),
+  workspaceId: z.string().optional(),
+  at: z.string(),
 });
 
 export const AgentTreeSnapshotSchema = z.object({
@@ -131,6 +206,7 @@ export const AgentTreeSnapshotSchema = z.object({
   runningCount: z.number(),
   attentionCount: z.number(),
   layers: z.array(GraphLayerSchema),
+  recovery: CoordinatorRecoveryStateSchema.nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -142,8 +218,15 @@ export const ConversationGraphPayloadSchema = z.object({
   tree: AgentTreeSnapshotSchema.nullable(),
 });
 
+export type BaseRoleModelSpecDto = z.infer<typeof BaseRoleModelSpecSchema>;
 export type RoleModelSpecDto = z.infer<typeof RoleModelSpecSchema>;
 export type TeamPresetDto = z.infer<typeof TeamPresetSchema>;
+export type CoordinatorFailoverStrategyDto = z.infer<
+  typeof CoordinatorFailoverStrategySchema
+>;
+export type CoordinatorFailoverConfigDto = z.infer<
+  typeof CoordinatorFailoverConfigSchema
+>;
 export type PaseoTeamConfigDto = z.infer<typeof PaseoTeamConfigSchema>;
 export type ProviderCatalogItemDto = z.infer<typeof ProviderCatalogItemSchema>;
 export type ProviderModeChoiceDto = z.infer<typeof ProviderModeChoiceSchema>;
@@ -153,6 +236,12 @@ export type AgentRoleDto = z.infer<typeof AgentRoleSchema>;
 export type LiveAgentStatusDto = z.infer<typeof LiveAgentStatusSchema>;
 export type GraphNodeDto = z.infer<typeof GraphNodeSchema>;
 export type GraphLayerDto = z.infer<typeof GraphLayerSchema>;
+export type CoordinatorRecoveryStateDto = z.infer<
+  typeof CoordinatorRecoveryStateSchema
+>;
+export type CoordinatorHandoffTimelineDataDto = z.infer<
+  typeof CoordinatorHandoffTimelineDataSchema
+>;
 export type AgentTreeSnapshotDto = z.infer<typeof AgentTreeSnapshotSchema>;
 export type ConversationGraphPayloadDto = z.infer<
   typeof ConversationGraphPayloadSchema
@@ -187,6 +276,36 @@ export const startTeamTaskRpc = defineRpc({
   output: z.object({
     coordinatorAgentId: z.string(),
     teamName: z.string(),
+    message: z.string(),
+  }),
+});
+
+export const handoffCoordinatorRpc = defineRpc({
+  name: "paseo_team.coordinator.handoff",
+  input: z.object({
+    agentId: z.string().min(1),
+    targetModel: z.string().min(1).optional(),
+    language: UiLanguageSchema.optional(),
+  }),
+  output: z.object({
+    fromAgentId: z.string(),
+    toAgentId: z.string(),
+    toModel: z.string(),
+    preservedSubagentCount: z.number().int(),
+    message: z.string(),
+  }),
+});
+
+export const controlCoordinatorRecoveryRpc = defineRpc({
+  name: "paseo_team.coordinator.recovery.control",
+  input: z.object({
+    agentId: z.string().min(1),
+    action: z.enum(["cancel", "resume_now", "handoff_now"]),
+    language: UiLanguageSchema.optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    newAgentId: z.string().optional(),
     message: z.string(),
   }),
 });
