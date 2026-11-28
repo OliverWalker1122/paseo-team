@@ -104,6 +104,13 @@ test("coordinator guide and kickoff prompt use zero state-machine tools and embe
           ? /主控不重复运行测试套件/
           : /Never re-run test suites yourself/,
       );
+      // Derived features and low-impact edge cases need user confirmation before being built
+      assert.match(
+        guide,
+        lang === "zh"
+          ? /发散功能先问用户[\s\S]*AskUserQuestion/
+          : /Ask before scope creep[\s\S]*AskUserQuestion/,
+      );
       // Non-convergence after 2 rounds triggers requirement & design rethink, not more patching
       assert.match(
         guide,
