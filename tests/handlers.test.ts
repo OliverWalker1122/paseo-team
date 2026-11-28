@@ -882,7 +882,9 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
     ],
   });
 
-  // Default runs ALL 4 reviewers; Reviewer #1 proactively switches claude -> antigravity backup!
+  // Default lists all 4 reviewers so Coordinator can escalate on complex tasks,
+  // marks #1/#2 as default and tags #3/#4 as complex/all-review only;
+  // Reviewer #1 proactively switches claude -> antigravity backup!
   const allRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
     lang: "zh",
   });
@@ -894,7 +896,27 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
     allRes.guide,
     /Code Reviewer #1 \(独立全量代码审查\): provider="antigravity\/gemini-4-neon"/,
   );
+  assert.match(
+    allRes.guide,
+    /Code Reviewer #3 \(独立全量代码审查 · 仅复杂\/高风险任务或全员评审时追加\):/,
+  );
+  assert.match(
+    allRes.guide,
+    /Code Reviewer #4 \(独立全量代码审查 · 仅复杂\/高风险任务或全员评审时追加\):/,
+  );
   assert.match(allRes.guide, /已自动预切备用/);
+
+  // Explicit "all" override removes the complex-only tier tag on Code Reviewers so all 4 are dispatched unconditionally
+  const explicitAllRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
+    codeReviewerCount: "all",
+    lang: "zh",
+  });
+  assert.match(explicitAllRes.guide, /Code Reviewer #3 \(独立全量代码审查\):/);
+  assert.match(explicitAllRes.guide, /Code Reviewer #4 \(独立全量代码审查\):/);
+  assert.doesNotMatch(
+    explicitAllRes.guide,
+    /Code Reviewer #[34].*仅复杂\/高风险任务或全员评审时追加/,
+  );
 
   // Explicit count=2 takes only first 2 reviewers (and omits #3 and #4)
   const twoRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {

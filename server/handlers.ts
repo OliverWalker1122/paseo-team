@@ -642,8 +642,16 @@ function formatRosterLines(options: {
     planReviewerCount,
   );
   activePlanReviewers.forEach((spec, idx) => {
+    const tierNote =
+      planReviewerCount === undefined &&
+      activePlanReviewers.length > 2 &&
+      idx >= 2
+        ? zh
+          ? " · 仅复杂/高风险任务或全员评审时追加"
+          : " · complex/high-risk tasks or all-review only"
+        : "";
     lines.push(
-      `- Plan Reviewer #${idx + 1} (${zh ? "独立全量方案审查" : "Independent full-scope plan review"}): ${formatLine("plan-reviewer", spec, idx)}`,
+      `- Plan Reviewer #${idx + 1} (${zh ? "独立全量方案审查" : "Independent full-scope plan review"}${tierNote}): ${formatLine("plan-reviewer", spec, idx)}`,
     );
   });
 
@@ -652,8 +660,16 @@ function formatRosterLines(options: {
     codeReviewerCount,
   );
   activeCodeReviewers.forEach((spec, idx) => {
+    const tierNote =
+      codeReviewerCount === undefined &&
+      activeCodeReviewers.length > 2 &&
+      idx >= 2
+        ? zh
+          ? " · 仅复杂/高风险任务或全员评审时追加"
+          : " · complex/high-risk tasks or all-review only"
+        : "";
     lines.push(
-      `- Code Reviewer #${idx + 1} (${zh ? "独立全量代码审查" : "Independent full-scope code review"}): ${formatLine("code-reviewer", spec, idx)}`,
+      `- Code Reviewer #${idx + 1} (${zh ? "独立全量代码审查" : "Independent full-scope code review"}${tierNote}): ${formatLine("code-reviewer", spec, idx)}`,
     );
   });
 
