@@ -1178,9 +1178,9 @@ export function parseAgentEntriesToMap(
   return map;
 }
 
-export async function fetchLiveAgentMap(
+export async function fetchLiveAgentMapOrNull(
   paseo: PaseoApi,
-): Promise<Map<string, LiveAgentRecord>> {
+): Promise<Map<string, LiveAgentRecord> | null> {
   try {
     const listed = await paseo.agents.list({
       page: { limit: 200 },
@@ -1191,8 +1191,14 @@ export async function fetchLiveAgentMap(
     if (!/Daemon client closed/i.test(msg)) {
       console.error("[paseo-team] agents.list failed:", err);
     }
-    return new Map<string, LiveAgentRecord>();
+    return null;
   }
+}
+
+export async function fetchLiveAgentMap(
+  paseo: PaseoApi,
+): Promise<Map<string, LiveAgentRecord>> {
+  return (await fetchLiveAgentMapOrNull(paseo)) ?? new Map();
 }
 
 function resolveRootAgentId(
@@ -1611,27 +1617,32 @@ export function buildConversationGraphFromMap(
 ): ConversationGraphPayloadDto {
   const lang = input.language ?? "en";
 
+  const reqAgentId = input.agentId?.trim() || undefined;
+  const reqWorkspaceId = input.workspaceId?.trim() || undefined;
+
   let rootId: string | null = null;
-  if (input.agentId && liveMap.has(input.agentId)) {
-    const candidateRootId = resolveCanonicalRootId(input.agentId, liveMap);
-    const focusedAgent = liveMap.get(input.agentId);
+  let explicitAgentRootId: string | null = null;
+  if (reqAgentId && liveMap.has(reqAgentId)) {
+    const candidateRootId = resolveCanonicalRootId(reqAgentId, liveMap);
+    explicitAgentRootId = candidateRootId;
+    const focusedAgent = liveMap.get(reqAgentId);
     const candidateRoot = liveMap.get(candidateRootId);
     if (
-      !input.workspaceId ||
-      focusedAgent?.workspaceId === input.workspaceId ||
-      candidateRoot?.workspaceId === input.workspaceId
+      !reqWorkspaceId ||
+      focusedAgent?.workspaceId === reqWorkspaceId ||
+      candidateRoot?.workspaceId === reqWorkspaceId
     ) {
       rootId = candidateRootId;
     }
   }
-  if (!rootId && input.workspaceId) {
+  if (!rootId && reqWorkspaceId) {
     const seenRoots = new Set<string>();
     const candidates = [...liveMap.values()]
       .filter(
         (a) =>
           !a.background &&
           !a.archivedAt &&
-          a.workspaceId === input.workspaceId &&
+          a.workspaceId === reqWorkspaceId &&
           (!a.parentAgentId || !liveMap.has(a.parentAgentId)),
       )
       .map((a) => resolveCanonicalRootId(a.id, liveMap))
@@ -1652,11 +1663,17 @@ export function buildConversationGraphFromMap(
       });
     rootId = candidates[0]?.rootAgentId ?? null;
   }
+  // If an explicit agentId was requested and the requested workspaceId had no
+  // team chat of its own (e.g. mobile/cross-workspace navigation), resolve the
+  // explicit agent's tree rather than showing a false empty screen.
+  if (!rootId && explicitAgentRootId) {
+    rootId = explicitAgentRootId;
+  }
 
   if (!rootId) {
     return {
-      workspaceId: input.workspaceId ?? null,
-      viewerAgentId: input.agentId ?? null,
+      workspaceId: reqWorkspaceId ?? null,
+      viewerAgentId: reqAgentId ?? null,
       rootAgentId: null,
       tree: null,
     };
@@ -1665,16 +1682,16 @@ export function buildConversationGraphFromMap(
   const tree = buildAgentTree(rootId, liveMap, lang, recoveryStates);
   if (!tree || !tree.isTeamChat) {
     return {
-      workspaceId: tree?.workspaceId ?? input.workspaceId ?? null,
-      viewerAgentId: input.agentId ?? null,
+      workspaceId: tree?.workspaceId ?? reqWorkspaceId ?? null,
+      viewerAgentId: reqAgentId ?? null,
       rootAgentId: rootId,
       tree: null,
     };
   }
 
   return {
-    workspaceId: tree.workspaceId ?? input.workspaceId ?? null,
-    viewerAgentId: input.agentId ?? null,
+    workspaceId: tree.workspaceId ?? reqWorkspaceId ?? null,
+    viewerAgentId: reqAgentId ?? null,
     rootAgentId: tree.rootAgentId,
     tree,
   };

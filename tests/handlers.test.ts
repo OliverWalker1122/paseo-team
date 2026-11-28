@@ -786,6 +786,16 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   assert.equal(wsBWithStaleA.rootAgentId, "chat-b");
   assert.equal(wsBWithStaleA.tree?.title, "对话 B");
 
+  // When an explicit agentId is requested with a workspaceId that has NO team chat of its own
+  // (e.g. mobile/cross-workspace navigation), resolve the explicit agent instead of returning empty!
+  const explicitAgentCrossWs = await buildConversationGraph(twoWsPaseo, {
+    workspaceId: "wks_empty_other",
+    agentId: "chat-a",
+    language: "zh",
+  });
+  assert.equal(explicitAgentCrossWs.rootAgentId, "chat-a");
+  assert.equal(explicitAgentCrossWs.tree?.title, "对话 A");
+
   // Even though dev-a has a newer updatedAt than dev-b, chat-b was created later so order stays stable!
   const stableRunning = await listActiveTrees(twoWsPaseo, { language: "zh" });
   assert.deepEqual(

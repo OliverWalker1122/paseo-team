@@ -826,6 +826,44 @@ test("config RPCs, startTeamTaskRpc, and live Paseo graph subscriptions work end
   await new Promise((r) => setTimeout(r, 120));
   assert.equal(convEvents.at(-1)?.tree?.totalAgents, 2);
 
+  // Self-healing refresh: if a newly created Team chat is NOT yet in the cached hub map
+  // (e.g. missed event during mobile/relay reconnect), subscribing with its agentId
+  // triggers a targeted refresh and delivers the live tree instead of a false empty screen.
+  h.agentDirectory.set("late-team-root", {
+    id: "late-team-root",
+    workspaceId: "wks_late",
+    cwd: h.workspaceDir,
+    status: "idle",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "新创建的移动端团队会话",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    createdAt: "2026-11-28T09:32:58.000Z",
+    updatedAt: "2026-11-28T09:33:00.000Z",
+  });
+  const lateEvents: Array<{
+    rootAgentId: string | null;
+    tree: { totalAgents: number; title: string } | null;
+  }> = [];
+  h.rpcs.get(watchConversationGraphSubscription.name)!(
+    { agentId: "late-team-root", workspaceId: "wks_late", language: "zh" },
+    {
+      paseo: h.paseo,
+      signal: ac.signal,
+      push: async (ev: unknown) => {
+        lateEvents.push(
+          ev as {
+            rootAgentId: string | null;
+            tree: { totalAgents: number; title: string } | null;
+          },
+        );
+      },
+    },
+  );
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(lateEvents.at(-1)?.rootAgentId, "late-team-root");
+  assert.equal(lateEvents.at(-1)?.tree?.title, "新创建的移动端团队会话");
+
   // Aborting all subscribers releases the shared daemon subscription cleanly
   ac.abort();
   await new Promise((r) => setTimeout(r, 20));

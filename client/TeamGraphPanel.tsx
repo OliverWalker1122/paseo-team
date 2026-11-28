@@ -1046,16 +1046,17 @@ function ConversationGraphPanelContent({
   const toast = useToast();
   const runHandoff = useRpc(handoffCoordinatorRpc);
   const controlRecovery = useRpc(controlCoordinatorRecoveryRpc);
-  const directory = useWorkspace(workspaceId, (ws) => ws.directory);
   const [viewMode, setViewMode] = useState<"graph" | "config">("graph");
   const [actionBusy, setActionBusy] = useState(false);
   const [payload, setPayload] = useState<ConversationGraphPayloadDto | null>(
     null,
   );
+  const effectiveWorkspaceId = payload?.workspaceId || workspaceId;
+  const directory = useWorkspace(effectiveWorkspaceId, (ws) => ws.directory);
 
   const subInput = useMemo(
     () => ({
-      workspaceId,
+      ...(workspaceId ? { workspaceId } : {}),
       ...(agentId ? { agentId } : {}),
       language: lang,
     }),
@@ -1063,7 +1064,15 @@ function ConversationGraphPanelContent({
   );
 
   useSubscription(watchConversationGraphSubscription, subInput, (ev) => {
-    if (ev.workspaceId && ev.workspaceId !== workspaceId) return;
+    if (agentId) {
+      if (ev.viewerAgentId && ev.viewerAgentId !== agentId) return;
+    } else if (
+      workspaceId &&
+      ev.workspaceId &&
+      ev.workspaceId !== workspaceId
+    ) {
+      return;
+    }
     setPayload(ev);
   });
 
@@ -1289,8 +1298,8 @@ export function ConversationTeamScreen({
   params,
   navigation,
 }: PluginScreenProps) {
-  const workspaceId = params?.workspaceId ?? "";
-  const agentId = params?.agentId || undefined;
+  const workspaceId = params?.workspaceId?.trim() ?? "";
+  const agentId = params?.agentId?.trim() || undefined;
   return (
     <ConversationGraphPanelContent
       key={`${workspaceId}:${agentId ?? ""}`}
