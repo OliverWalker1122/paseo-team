@@ -97,12 +97,19 @@ test("coordinator guide and kickoff prompt use zero state-machine tools and embe
           ? /不要用 `send_agent_prompt` 排队/
           : /do not queue it via `send_agent_prompt`/,
       );
+      // Coordinator relies on Developer's reported checks instead of re-running test suites
+      assert.match(
+        guide,
+        lang === "zh"
+          ? /主控不重复运行测试套件/
+          : /Never re-run test suites yourself/,
+      );
       // Non-convergence after 2 rounds triggers requirement & design rethink, not more patching
       assert.match(
         guide,
         lang === "zh"
-          ? /两轮不收敛即重审需求与方案[\s\S]*抽象分层/
-          : /rethink requirements & design[\s\S]*abstraction layer/,
+          ? /确认需求[\s\S]*功能取舍[\s\S]*抽象分层[\s\S]*重构架构[\s\S]*只做一次/
+          : /reconfirm requirements[\s\S]*feature trade-off[\s\S]*abstraction & layering[\s\S]*architectural refactor[\s\S]*at most once/,
       );
       assert.match(
         guide,
