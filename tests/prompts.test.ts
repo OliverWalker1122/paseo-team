@@ -90,6 +90,13 @@ test("coordinator guide and kickoff prompt use zero state-machine tools and embe
           ? /常规任务默认仅派发前 2 位/
           : /default to dispatching only the first 2/i,
       );
+      // Never queue onto a running subagent: Paseo's completion notice only carries the last turn's reply
+      assert.match(
+        guide,
+        lang === "zh"
+          ? /不要用 `send_agent_prompt` 排队/
+          : /do not queue it via `send_agent_prompt`/,
+      );
       // Non-convergence after 2 rounds triggers requirement & design rethink, not more patching
       assert.match(
         guide,

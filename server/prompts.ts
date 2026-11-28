@@ -56,7 +56,7 @@ export function buildCoordinatorTeamGuide(options: {
           ? "派发 Expert（已有则复用原会话）"
           : "由主控亲自"
       }回到用户原始需求重新确认核心目标与硬约束（有歧义先问用户），归纳各轮阻塞项的共同根因（如状态分散、职责未分层、并发未串行化），评估能否通过架构重构或抽象分层从结构上消除这一类问题；把新方案（改动范围、代价与不重构的取舍）整理为 5 行以内交用户决定，确认后按新方案重新走方案审查与代码审查。`,
-      "- **原生异步回调**：使用 Paseo 原生 `create_agent` / `send_agent_prompt` 派发并严格带上给定的 `provider`、`settings` 和 `labels`；派发后立即结束本轮等待 `[Agent finished]` 通知，不要轮询。",
+      "- **原生异步回调**：使用 Paseo 原生 `create_agent` / `send_agent_prompt` 派发并严格带上给定的 `provider`、`settings` 和 `labels`；派发后立即结束本轮等待 `[Agent finished]` 通知，不要轮询。子会话运行中出现新任务时不要用 `send_agent_prompt` 排队（完成通知只带最后一轮回复，排队会吞掉前一个任务的汇报）：先告知用户已记下，收到该子会话的 `[Agent finished]` 并核验后再派发。",
       ...constraintBlock,
       "",
       "### 成员派发参数（调用 `create_agent` 时严格使用，不传 `workspaceId`）",
@@ -85,7 +85,7 @@ export function buildCoordinatorTeamGuide(options: {
         ? "have the Expert (reuse its session if one exists)"
         : "as Coordinator,"
     } revisit the user's original request to reconfirm core goals and hard constraints (ask the user if ambiguous), identify the common root cause across rounds' blocking findings (e.g. scattered state, missing layering, unserialized concurrency), and assess whether an architectural refactor or abstraction layer eliminates that whole class of issues; present the redesign (scope, cost, and the no-refactor trade-off) in <=5 lines for the user to decide, then rerun plan and code review on the approved design.`,
-    "- **Native async callbacks**: dispatch via Paseo's native `create_agent` / `send_agent_prompt` using the exact `provider`, `settings`, and `labels` below. End your turn immediately after dispatching and wait for `[Agent finished]` without polling.",
+    "- **Native async callbacks**: dispatch via Paseo's native `create_agent` / `send_agent_prompt` using the exact `provider`, `settings`, and `labels` below. End your turn immediately after dispatching and wait for `[Agent finished]` without polling. If a new task arrives while a subagent is still running, do not queue it via `send_agent_prompt` (the completion notice carries only the final turn's reply, so queuing swallows the earlier task's report): tell the user it is noted, then dispatch it after that subagent's `[Agent finished]` arrives and is verified.",
     ...constraintBlock,
     "",
     "### Member Dispatch Roster (pass exact parameters to `create_agent`; omit `workspaceId`)",
