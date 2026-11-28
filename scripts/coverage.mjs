@@ -10,6 +10,7 @@ const TEST_FILES = [
   "tests/check.test.ts",
   "tests/config-store.test.ts",
   "tests/prompts.test.ts",
+  "tests/failover.test.ts",
   "tests/handlers.test.ts",
   "tests/client-ui.test.ts",
   "tests/hooks.integration.test.ts",

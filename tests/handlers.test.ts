@@ -21,8 +21,9 @@ import {
 } from "../server/handlers.ts";
 import {
   TEAM_ENABLED_METADATA_KEY,
-  TEAM_PERSPECTIVE_LABEL_KEY,
   TEAM_ROLE_LABEL_KEY,
+  TEAM_SCOPE_LABEL_KEY,
+  TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 
 process.env.SKIP_DOTENV = "true";
@@ -178,6 +179,37 @@ test("parseInlineTaskDirectives parses Chinese & English presets, modes, and rev
   assert.equal(en.teamOverride, "Fast");
   assert.equal(en.requireReview, true);
   assert.doesNotMatch(en.goal, /^start\s/);
+
+  // Dynamic reviewer counts & parallel Developer directives (ZH + EN)
+  const zhCount = parseInlineTaskDirectives(
+    "重构路由，这轮用2个评审，用3个方案审查，拆成2个并行开发",
+  );
+  assert.equal(zhCount.codeReviewerCount, 2);
+  assert.equal(zhCount.planReviewerCount, 3);
+  assert.equal(zhCount.parallelDevelopers, 2);
+  assert.equal(zhCount.requireReview, true);
+  assert.equal(zhCount.requirePlanReview, true);
+
+  const zhAll = parseInlineTaskDirectives("大改动 用全部评审 单开发");
+  assert.equal(zhAll.codeReviewerCount, "all");
+  assert.equal(zhAll.parallelDevelopers, false);
+
+  const zhShort = parseInlineTaskDirectives("核心重构 4审 并行开发");
+  assert.equal(zhShort.codeReviewerCount, 4);
+  assert.equal(zhShort.parallelDevelopers, true);
+
+  const enCount = parseInlineTaskDirectives(
+    "Build API use 2 reviewers, use 3 plan reviewers, 2 parallel developers",
+  );
+  assert.equal(enCount.codeReviewerCount, 2);
+  assert.equal(enCount.planReviewerCount, 3);
+  assert.equal(enCount.parallelDevelopers, 2);
+
+  const enAll = parseInlineTaskDirectives(
+    "Refactor auth all reviewers single developer",
+  );
+  assert.equal(enAll.codeReviewerCount, "all");
+  assert.equal(enAll.parallelDevelopers, false);
 });
 
 test("unsetRoles detects unset developer, expert, and reviewers", () => {
@@ -233,6 +265,9 @@ test("inferTeamRole resolves explicit labels, legacy role labels, and bilingual 
     "code-reviewer",
   );
   assert.equal(inferTeamRole({ title: "Random helper chat" }), null);
+  // Independent Paseo skills must never be misclassified as Paseo Team roles
+  assert.equal(inferTeamRole({ title: "Advisor: check edge cases" }), null);
+  assert.equal(inferTeamRole({ title: "Handoff: continue refactor" }), null);
 });
 
 test("resolveTeamGuideForCwd, startTeamTask, and read-only paseo_team_roster work cleanly without task.json", async (t) => {
@@ -330,7 +365,7 @@ test("resolveTeamGuideForCwd, startTeamTask, and read-only paseo_team_roster wor
     cwd,
     workspaceId: "wks_1",
     agentId: "coord-1",
-    rawArgs: "实现组件透明度滑块",
+    rawArgs: "实现用户偏好设置",
     language: "zh",
   });
   assert.equal(started.coordinatorAgentId, "coord-1");
@@ -395,63 +430,61 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   const { paseo } = makeMockPaseo([
     {
       id: "root-1",
-      workspaceId: "wks_todo",
-      cwd: "/tmp/todo",
+      workspaceId: "wks_demo",
+      cwd: "/tmp/demo",
       status: "idle",
       provider: "claude",
       model: "claude-opus-5-5",
       thinkingOptionId: "high",
-      title: "自定义组件透明度",
+      title: "实现用户偏好设置",
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
       createdAt: "2026-11-28T00:00:00.000Z",
       updatedAt: "2026-11-28T00:05:00.000Z",
     },
     {
       id: "dev-1",
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       labels: {
         "paseo.parent-agent-id": "root-1",
         [TEAM_ROLE_LABEL_KEY]: "developer",
       },
-      cwd: "/tmp/todo",
+      cwd: "/tmp/demo",
       status: "idle",
       provider: "antigravity",
       model: "gemini-4-neon",
       thinkingOptionId: "xhigh",
-      title: "Developer: 透明度滑块",
+      title: "Developer: 偏好设置实现",
       createdAt: "2026-11-28T00:01:00.000Z",
       updatedAt: "2026-11-28T00:02:00.000Z",
     },
     {
       id: "rev-1",
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       labels: {
         "paseo.parent-agent-id": "root-1",
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-        [TEAM_PERSPECTIVE_LABEL_KEY]: "spec-boundary",
       },
-      cwd: "/tmp/todo",
+      cwd: "/tmp/demo",
       status: "running",
       provider: "claude",
       model: "claude-opus-5-5",
-      title: "Code Reviewer #1: 规格边界",
+      title: "Code Reviewer #1",
       createdAt: "2026-11-28T00:02:30.000Z",
       updatedAt: "2026-11-28T00:03:00.000Z",
     },
     {
       id: "rev-2",
-      workspaceId: "wks_todo",
+      workspaceId: "wks_demo",
       labels: {
         "paseo.parent-agent-id": "root-1",
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-        [TEAM_PERSPECTIVE_LABEL_KEY]: "arch-simplicity",
       },
-      cwd: "/tmp/todo",
+      cwd: "/tmp/demo",
       status: "idle",
       pendingPermissions: [{ id: "p1" }],
       provider: "codex",
       model: "gpt-6.2-astra",
-      title: "Code Reviewer #2: 架构简洁",
+      title: "Code Reviewer #2",
       createdAt: "2026-11-28T00:02:35.000Z",
       updatedAt: "2026-11-28T00:03:10.000Z",
     },
@@ -466,13 +499,25 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
       createdAt: "2026-11-28T00:00:00.000Z",
       updatedAt: "2026-11-28T00:00:00.000Z",
     },
+    {
+      id: "non-team-child",
+      workspaceId: "wks_other",
+      cwd: "/tmp/other",
+      status: "idle",
+      provider: "codex",
+      title: "Advisor: second opinion",
+      labels: { "paseo.parent-agent-id": "standalone-chat" },
+      metadata: {},
+      createdAt: "2026-11-28T00:01:00.000Z",
+      updatedAt: "2026-11-28T00:01:00.000Z",
+    },
   ]);
 
   // Focusing any child (rev-1) resolves to the root tree with 3 layers:
   // Coordinator -> Developer -> parallel [Code Reviewer #1, Code Reviewer #2]
   const graph = await buildConversationGraph(paseo, {
     agentId: "rev-1",
-    workspaceId: "wks_todo",
+    workspaceId: "wks_demo",
     language: "zh",
   });
   assert.equal(graph.rootAgentId, "root-1");
@@ -489,12 +534,8 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   assert.equal(graph.tree.layers[2].nodes[0].label, "代码审查 #1");
   assert.equal(graph.tree.layers[2].nodes[0].status, "running");
   assert.equal(graph.tree.layers[2].nodes[1].status, "awaiting_permission");
-  assert.match(
-    graph.tree.layers[2].nodes[0].perspectiveLabel ?? "",
-    /需求规格/,
-  );
 
-  // Standalone chat without Team mode or subagents returns null tree
+  // Non-team chat (even with an ordinary non-team subagent) stays outside Paseo Team views
   const emptyGraph = await buildConversationGraph(paseo, {
     agentId: "standalone-chat",
     workspaceId: "wks_other",
@@ -502,7 +543,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   });
   assert.equal(emptyGraph.tree, null);
 
-  // listActiveTrees returns only team/subagent trees (excludes standalone chat)
+  // listActiveTrees returns only real Team trees (excludes non-team chats with subagents)
   const activeTrees = await listActiveTrees(paseo, { language: "zh" });
   assert.equal(activeTrees.length, 1);
   assert.equal(activeTrees[0].rootAgentId, "root-1");
@@ -574,6 +615,109 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   assert.ok(nestedTree);
   assert.equal(nestedTree.layers.length, 3);
   assert.equal(nestedTree.layers[2].nodes[0].agentId, "c2");
+
+  // Merged handoff lineage: superseded coordinator + backup coordinator share ONE tree,
+  // preserving original Developer & Reviewer waves without inflating attentionCount from old error.
+  const handoffMap = new Map<string, LiveAgentRecord>([
+    [
+      "coord-old",
+      {
+        id: "coord-old",
+        workspaceId: "w-ho",
+        parentAgentId: null,
+        title: "重构登录流程",
+        cwd: "/repo",
+        status: "error",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: "high",
+        labels: {},
+        isTeamEnabled: true,
+        handoffGroup: "coord-old",
+        handoffFrom: null,
+        handoffTo: "coord-new",
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T01:00:00Z",
+        updatedAt: "2026-11-28T01:05:00Z",
+      },
+    ],
+    [
+      "coord-new",
+      {
+        id: "coord-new",
+        workspaceId: "w-ho",
+        parentAgentId: null,
+        title: "重构登录流程",
+        cwd: "/repo",
+        status: "running",
+        provider: "codex",
+        model: "gpt-6.2-astra",
+        thinkingOptionId: "high",
+        labels: {},
+        isTeamEnabled: true,
+        handoffGroup: "coord-old",
+        handoffFrom: "coord-old",
+        handoffTo: null,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T01:06:00Z",
+        updatedAt: "2026-11-28T01:07:00Z",
+      },
+    ],
+    [
+      "dev-orig",
+      {
+        id: "dev-orig",
+        workspaceId: "w-ho",
+        parentAgentId: "coord-old",
+        title: "Developer: 登录模块",
+        cwd: "/repo",
+        status: "idle",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinkingOptionId: "xhigh",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T01:01:00Z",
+        updatedAt: "2026-11-28T01:04:00Z",
+      },
+    ],
+    [
+      "rev-new",
+      {
+        id: "rev-new",
+        workspaceId: "w-ho",
+        parentAgentId: "coord-new",
+        title: "Code Reviewer #1",
+        cwd: "/repo",
+        status: "running",
+        provider: "codex",
+        model: "gpt-6.2-astra",
+        thinkingOptionId: "high",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "code-reviewer" },
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T01:06:30Z",
+        updatedAt: "2026-11-28T01:07:00Z",
+      },
+    ],
+  ]);
+
+  const mergedTree = buildAgentTree("coord-old", handoffMap, "zh");
+  assert.ok(mergedTree);
+  assert.equal(mergedTree.rootAgentId, "coord-new");
+  assert.equal(mergedTree.totalAgents, 4);
+  assert.equal(mergedTree.attentionCount, 0);
+  assert.equal(mergedTree.runningCount, 2);
+  assert.equal(mergedTree.layers[0].nodes.length, 2);
+  assert.equal(mergedTree.layers[0].nodes[0].handedOffTo, "coord-new");
+  assert.equal(mergedTree.layers[0].nodes[1].handedOffFrom, "coord-old");
+  assert.equal(mergedTree.layers[1].nodes[0].agentId, "dev-orig");
+  assert.equal(mergedTree.layers[2].nodes[0].agentId, "rev-new");
 
   // Regression: cross-workspace stale agentId must NEVER hijack another workspace's graph,
   // and concurrent running trees stay in stable createdAt order regardless of volatile updatedAt!
@@ -648,4 +792,256 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
     stableRunning.map((tr) => tr.rootAgentId),
     ["chat-b", "chat-a"],
   );
+});
+
+test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicing, and proactive pre-flight fallback", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-dyn-guide-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Quad",
+    teams: {
+      Quad: {
+        developer: {
+          model: "antigravity/gemini-4-neon",
+          fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+        },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            thinking: "high",
+            fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+          },
+          { model: "codex/gpt-6.2-astra", thinking: "high" },
+          { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+          { model: "claude/claude-opus-5-5", thinking: "high" },
+        ],
+        separatePlanReviewers: false,
+        planReviewers: [
+          { model: "claude/claude-opus-5-5", thinking: "high" },
+          { model: "codex/gpt-6.2-astra", thinking: "high" },
+          { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+          { model: "claude/claude-opus-5-5", thinking: "high" },
+        ],
+        complexMode: "simple",
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+      maxHandoffs: 3,
+    },
+  });
+
+  const baseMock = makeMockPaseo([]);
+  // Inject listUsage where claude 5h is exhausted (100%)!
+  (
+    baseMock.paseo as unknown as {
+      providers: { listUsage?: () => Promise<unknown> };
+    }
+  ).providers.listUsage = async () => ({
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        fetchedAt: new Date().toISOString(),
+        windows: [{ id: "five_hour", label: "5h", usedPct: 100 }],
+      },
+      {
+        providerId: "antigravity",
+        status: "available",
+        fetchedAt: new Date().toISOString(),
+        windows: [{ id: "5h", label: "5h", usedPct: 10 }],
+      },
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: new Date().toISOString(),
+        windows: [{ id: "5h", label: "5h", usedPct: 15 }],
+      },
+    ],
+  });
+
+  // Default runs ALL 4 reviewers; Reviewer #1 proactively switches claude -> antigravity backup!
+  const allRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
+    lang: "zh",
+  });
+  assert.match(allRes.guide, /Code Reviewer #1/);
+  assert.match(allRes.guide, /Code Reviewer #4/);
+  assert.match(allRes.guide, /"paseo-team\.slot":"0"/);
+  assert.doesNotMatch(allRes.guide, /paseo-team\.perspective/);
+  assert.match(
+    allRes.guide,
+    /Code Reviewer #1 \(独立全量代码审查\): provider="antigravity\/gemini-4-neon"/,
+  );
+  assert.match(allRes.guide, /已自动预切备用/);
+
+  // Explicit count=2 takes only first 2 reviewers (and omits #3 and #4)
+  const twoRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
+    codeReviewerCount: 2,
+    lang: "zh",
+  });
+  assert.match(twoRes.guide, /Code Reviewer #1/);
+  assert.match(twoRes.guide, /Code Reviewer #2/);
+  assert.doesNotMatch(twoRes.guide, /Code Reviewer #3/);
+  assert.doesNotMatch(twoRes.guide, /Code Reviewer #4/);
+
+  // Over-limit count clamps cleanly to available 4
+  const clampedRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
+    codeReviewerCount: 10,
+    providerCooldowns: new Map([["antigravity", Date.now() + 60_000]]),
+    lang: "en",
+  });
+  assert.match(clampedRes.guide, /Code Reviewer #4/);
+  // Developer proactively switched from cooled-down antigravity -> codex backup!
+  assert.match(clampedRes.guide, /Developer: provider="codex\/gpt-6\.2-astra"/);
+});
+
+test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent handoff chains adjacent, and surfaces subagent recovery", () => {
+  const map = new Map<string, LiveAgentRecord>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "w-par",
+        parentAgentId: null,
+        title: "并行拆分前后端模块",
+        cwd: "/repo",
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: "high",
+        labels: {},
+        isTeamEnabled: true,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T02:00:00Z",
+        updatedAt: "2026-11-28T02:05:00Z",
+      },
+    ],
+    [
+      "dev-auth-old",
+      {
+        id: "dev-auth-old",
+        workspaceId: "w-par",
+        parentAgentId: "coord-1",
+        title: "Developer: Auth API",
+        cwd: "/repo",
+        status: "error",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: "high",
+        labels: {
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+          [TEAM_SCOPE_LABEL_KEY]: "auth-api",
+          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+        },
+        scopeLabel: "auth-api",
+        waveId: "wave-1",
+        handoffGroup: "dev-auth-old",
+        handoffTo: "dev-auth-bak",
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T02:01:00Z",
+        updatedAt: "2026-11-28T02:02:00Z",
+      },
+    ],
+    [
+      "dev-ui",
+      {
+        id: "dev-ui",
+        workspaceId: "w-par",
+        parentAgentId: "coord-1",
+        title: "Developer: Settings UI",
+        cwd: "/repo",
+        status: "running",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinkingOptionId: "xhigh",
+        labels: {
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+          [TEAM_SCOPE_LABEL_KEY]: "settings-ui",
+          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+        },
+        scopeLabel: "settings-ui",
+        waveId: "wave-1",
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T02:01:05Z",
+        updatedAt: "2026-11-28T02:04:00Z",
+      },
+    ],
+    [
+      "dev-auth-bak",
+      {
+        id: "dev-auth-bak",
+        workspaceId: "w-par",
+        parentAgentId: "coord-1",
+        title: "Developer: Auth API",
+        cwd: "/repo",
+        status: "running",
+        provider: "codex",
+        model: "gpt-6.2-astra",
+        thinkingOptionId: "high",
+        labels: {
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+          [TEAM_SCOPE_LABEL_KEY]: "auth-api",
+          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+        },
+        scopeLabel: "auth-api",
+        waveId: "wave-1",
+        handoffGroup: "dev-auth-old",
+        handoffFrom: "dev-auth-old",
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-28T02:02:30Z",
+        updatedAt: "2026-11-28T02:05:00Z",
+      },
+    ],
+  ]);
+
+  const recoveryStates = new Map([
+    [
+      "dev-ui",
+      {
+        agentId: "dev-ui",
+        role: "developer" as const,
+        phase: "waiting_reset" as const,
+        strategy: "wait_reset" as const,
+        reason: "5h limit",
+        updatedAt: "2026-11-28T02:05:00Z",
+      },
+    ],
+  ]);
+
+  const tree = buildAgentTree("coord-1", map, "zh", recoveryStates);
+  assert.ok(tree);
+  assert.equal(tree.layers.length, 2);
+  // Logical parallel count is 2 (superseded dev-auth-old is not double-counted as a 3rd parallel dev!)
+  assert.equal(tree.layers[1].title, "开发实现 · 2 路并行");
+  // dev-auth-old and dev-auth-bak are placed adjacent in the same wave
+  assert.deepEqual(
+    tree.layers[1].nodes.map((n) => n.agentId),
+    ["dev-auth-old", "dev-auth-bak", "dev-ui"],
+  );
+  assert.equal(tree.layers[1].nodes[1].scopeLabel, "auth-api");
+  assert.equal(tree.layers[1].nodes[2].scopeLabel, "settings-ui");
+  // Superseded dev-auth-old error must NOT inflate attentionCount!
+  assert.equal(tree.attentionCount, 0);
+  // Subagent recovery state surfaces on the tree
+  assert.equal(tree.recovery?.agentId, "dev-ui");
+  assert.equal(tree.recovery?.role, "developer");
 });

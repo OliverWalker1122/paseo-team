@@ -1,18 +1,23 @@
 import type { PaseoApi } from "@getpaseo/client";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
+  handoffCoordinatorRpc,
   hasTeamSlashPrefix,
   saveConfigRpc,
   startTeamTaskRpc,
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
-  TEAM_PERSPECTIVE_LABEL_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
 import { detectPromptLanguage } from "./shared/i18n.ts";
-import { saveConfig } from "./server/config-store.ts";
+import { type ComplexMode, saveConfig } from "./server/config-store.ts";
+import { CoordinatorFailoverManager } from "./server/failover.ts";
 import {
   buildConfigBundle,
   buildConversationGraphFromMap,
@@ -33,8 +38,8 @@ import {
   buildDeveloperPrompt,
   buildExpertPrompt,
   buildReviewerPrompt,
+  buildSupersededCoordinatorNotice,
   COORDINATOR_ROSTER_HINT,
-  type ReviewerPerspective,
 } from "./server/prompts.ts";
 
 export function extractToolName(req: unknown): string | null {
@@ -63,11 +68,6 @@ export function isAutoAllowedTeamPermission(options: {
   return /(?:^|__|_|\/|:|\.)(?:create_agent|send_agent_prompt|list_providers|list_models|list_profiles|inspect_provider|get_agent_status|get_agent_activity|list_agents|list_hosts|list_workspaces|list_pending_permissions)$/.test(
     options.toolName,
   );
-}
-
-function parsePerspective(raw: string | undefined): ReviewerPerspective {
-  if (raw === "spec-boundary" || raw === "arch-simplicity") return raw;
-  return "comprehensive";
 }
 
 type LiveMapListener = (liveMap: Map<string, LiveAgentRecord>) => void;
@@ -369,6 +369,11 @@ export default function contribute(server: PluginServerContext) {
   const liveAgentHubs = createLiveAgentHubManager();
   cleanups.push(() => liveAgentHubs.disposeAll());
 
+  const failover = new CoordinatorFailoverManager({
+    onStateChange: () => notifyConfigChanges(),
+  });
+  cleanups.push(() => failover.dispose());
+
   server.handle(getConfigBundleRpc, async ({ cwd }, { paseo }) => {
     return buildConfigBundle(paseo, cwd);
   });
@@ -380,7 +385,18 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(startTeamTaskRpc, async (input, { paseo }) => {
-    return startTeamTask(paseo, input);
+    return startTeamTask(paseo, {
+      ...input,
+      providerCooldowns: failover.getProviderCooldowns(),
+    });
+  });
+
+  server.handle(handoffCoordinatorRpc, async (input, { paseo }) => {
+    return failover.manualHandoff(paseo, input);
+  });
+
+  server.handle(controlCoordinatorRecoveryRpc, async (input, { paseo }) => {
+    return failover.controlRecovery(paseo, input);
   });
 
   server.handle(
@@ -400,7 +416,11 @@ export default function contribute(server: PluginServerContext) {
         let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
         try {
           while (currentMap && !signal.aborted) {
-            const payload = buildConversationGraphFromMap(currentMap, input);
+            const payload = buildConversationGraphFromMap(
+              currentMap,
+              input,
+              failover.getAllRecoveryStates(),
+            );
             const serialized = JSON.stringify(payload);
             if (serialized !== lastSerialized) {
               lastSerialized = serialized;
@@ -442,7 +462,10 @@ export default function contribute(server: PluginServerContext) {
         let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
         try {
           while (currentMap && !signal.aborted) {
-            const trees = listActiveTreesFromMap(currentMap, input);
+            const trees = listActiveTreesFromMap(currentMap, {
+              ...input,
+              recoveryStates: failover.getAllRecoveryStates(),
+            });
             const serialized = JSON.stringify(trees);
             if (serialized !== lastSerialized) {
               lastSerialized = serialized;
@@ -477,11 +500,71 @@ export default function contribute(server: PluginServerContext) {
         const labels = request.labels ?? {};
         const parentAgentId = labels["paseo.parent-agent-id"];
 
+        // 0. Superseded agents (coordinator OR subagent left visible in place
+        //    after handoff) get a strict read-only notice to prevent split-brain.
+        const handedOffTo = failover.getHandedOffTarget(
+          request.agentId,
+          request.metadata as Record<string, unknown> | undefined,
+        );
+        if (handedOffTo) {
+          const lang = detectPromptLanguage(request.title ?? "", "en");
+          const notice = buildSupersededCoordinatorNotice(handedOffTo, lang);
+          const existingPrompts = request.appendSystemPrompt ?? [];
+          if (existingPrompts.includes(notice)) return undefined;
+          return {
+            ...request,
+            appendSystemPrompt: [...existingPrompts, notice],
+          };
+        }
+
         // 1. Team subagents get their concise role guide and ZERO custom plugin tools.
-        const roleFromLabels = inferTeamRole({ labels });
-        const subagentRole =
-          roleFromLabels ??
-          (parentAgentId ? inferTeamRole({ title: request.title }) : null);
+        //    Explicit `paseo-team.role` labels always match directly; title-prefix fallback
+        //    applies ONLY when the parent session is an active Team chat so ordinary
+        //    non-team subagents or other Paseo skills are never hijacked.
+        let parentSnapCache:
+          | {
+              workspaceId?: string;
+              title?: string;
+              metadata?: Record<string, unknown>;
+            }
+          | null
+          | undefined;
+        const loadParentSnap = async () => {
+          if (parentSnapCache !== undefined) return parentSnapCache;
+          if (!parentAgentId) {
+            parentSnapCache = null;
+            return null;
+          }
+          const fetched = await paseo.agents
+            .ref(parentAgentId)
+            .refresh()
+            .catch(() => null);
+          parentSnapCache =
+            (fetched?.agent as
+              | {
+                  workspaceId?: string;
+                  title?: string;
+                  metadata?: Record<string, unknown>;
+                }
+              | undefined) ?? null;
+          return parentSnapCache;
+        };
+
+        let subagentRole = inferTeamRole({ labels });
+        if (!subagentRole && parentAgentId) {
+          const titleRole = inferTeamRole({ title: request.title });
+          if (titleRole) {
+            const parentSnap = await loadParentSnap();
+            const parentIsTeam = Boolean(
+              parentSnap?.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
+              parentSnap?.metadata?.[TEAM_HANDOFF_GROUP_METADATA_KEY] ||
+              hasTeamSlashPrefix(parentSnap?.title ?? ""),
+            );
+            if (parentIsTeam) {
+              subagentRole = titleRole;
+            }
+          }
+        }
         if (subagentRole) {
           // Non-blocking tag (never await setMetadata inside agent.open.before) so the
           // subagent composer hides the Team toggle without delaying session open.
@@ -501,9 +584,6 @@ export default function contribute(server: PluginServerContext) {
                 ? buildExpertPrompt(lang)
                 : buildReviewerPrompt({
                     stage: subagentRole === "plan-reviewer" ? "plan" : "code",
-                    perspective: parsePerspective(
-                      labels[TEAM_PERSPECTIVE_LABEL_KEY],
-                    ),
                     lang,
                   });
           return {
@@ -515,20 +595,15 @@ export default function contribute(server: PluginServerContext) {
         // 2. Same-workspace non-team subagents stay untouched; cross-workspace root spawns
         //    (e.g. a new worktree coordinator) proceed like top-level chats.
         if (parentAgentId) {
-          const parentSnap = await paseo.agents
-            .ref(parentAgentId)
-            .refresh()
-            .catch(() => null);
-          const parentWs = (
-            parentSnap?.agent as { workspaceId?: string } | undefined
-          )?.workspaceId;
+          const parentSnap = await loadParentSnap();
+          const parentWs = parentSnap?.workspaceId;
           if (!parentWs || parentWs === request.workspaceId) {
             return undefined;
           }
         }
 
         // 3. Top-level / cross-workspace interactive chats:
-        //    - When Team mode is ON (composer toggle or `/paseo-team` initial prompt),
+        //    - When Team mode is ON (composer toggle, `/paseo-team`, or backup handoff),
         //      directly inject the complete protocol + resolved role model roster (zero extra turns!).
         //    - Otherwise inject only the 1-line hint + read-only `paseo_team_roster` fallback tool.
         const teamEnabled =
@@ -551,17 +626,67 @@ export default function contribute(server: PluginServerContext) {
             }
           }
           const parsed = parseInlineTaskDirectives(request.title ?? "");
+          const rawSavedDir = request.metadata?.[TEAM_DIRECTIVES_METADATA_KEY];
+          const savedDir =
+            rawSavedDir &&
+            typeof rawSavedDir === "object" &&
+            !Array.isArray(rawSavedDir)
+              ? (rawSavedDir as Record<string, unknown>)
+              : {};
+          const teamOverride =
+            parsed.teamOverride ??
+            (typeof savedDir.teamOverride === "string"
+              ? savedDir.teamOverride
+              : undefined);
+          const complexModeOverride: ComplexMode | undefined =
+            parsed.complexModeOverride ??
+            (savedDir.complexModeOverride === "expert" ||
+            savedDir.complexModeOverride === "simple"
+              ? savedDir.complexModeOverride
+              : undefined);
+          const requireReview =
+            parsed.requireReview ??
+            (savedDir.requireReview === true ? true : undefined);
+          const requirePlanReview =
+            parsed.requirePlanReview ??
+            (savedDir.requirePlanReview === true ? true : undefined);
+          const skipReview =
+            parsed.skipReview ??
+            (savedDir.skipReview === true ? true : undefined);
+          const codeReviewerCount =
+            parsed.codeReviewerCount ??
+            (savedDir.codeReviewerCount === "all" ||
+            typeof savedDir.codeReviewerCount === "number"
+              ? savedDir.codeReviewerCount
+              : undefined);
+          const planReviewerCount =
+            parsed.planReviewerCount ??
+            (savedDir.planReviewerCount === "all" ||
+            typeof savedDir.planReviewerCount === "number"
+              ? savedDir.planReviewerCount
+              : undefined);
+          const parallelDevelopers =
+            parsed.parallelDevelopers ??
+            (typeof savedDir.parallelDevelopers === "boolean" ||
+            typeof savedDir.parallelDevelopers === "number"
+              ? savedDir.parallelDevelopers
+              : undefined);
+
           const lang = detectPromptLanguage(
             parsed.goal || request.title || "",
             "en",
           );
           try {
             const resolved = await resolveTeamGuideForCwd(paseo, request.cwd, {
-              teamOverride: parsed.teamOverride,
-              complexModeOverride: parsed.complexModeOverride,
-              requireReview: parsed.requireReview,
-              requirePlanReview: parsed.requirePlanReview,
-              skipReview: parsed.skipReview,
+              teamOverride,
+              complexModeOverride,
+              requireReview,
+              requirePlanReview,
+              skipReview,
+              codeReviewerCount,
+              planReviewerCount,
+              parallelDevelopers,
+              providerCooldowns: failover.getProviderCooldowns(),
               lang,
             });
             if (!existingPrompts.includes(resolved.guide)) {
@@ -588,7 +713,14 @@ export default function contribute(server: PluginServerContext) {
             : {}),
           ...(hasRosterTool
             ? {}
-            : { tools: [...existingTools, createRosterTool()] }),
+            : {
+                tools: [
+                  ...existingTools,
+                  createRosterTool({
+                    getProviderCooldowns: () => failover.getProviderCooldowns(),
+                  }),
+                ],
+              }),
         };
       } catch (err) {
         console.error("[paseo-team] agent.open.before error:", err);
@@ -604,8 +736,40 @@ export default function contribute(server: PluginServerContext) {
         try {
           if (request.kind !== "tool" && request.kind !== "other") return;
           const toolName = extractToolName(request);
+
+          // Anti-split-brain guard: a superseded coordinator left visible in place
+          // must never auto-approve or run new tools after handoff.
+          const handedOffTo =
+            failover.getHandedOffTarget(
+              agent.id,
+              agent.metadata as Record<string, unknown> | undefined,
+            ) ??
+            (typeof agent.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] === "string"
+              ? (agent.metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string)
+              : null);
+          if (handedOffTo) {
+            const denyAction = Array.isArray(request.actions)
+              ? request.actions.find((a) => a.behavior === "deny")
+              : undefined;
+            await paseo.agents
+              .ref(agent.id)
+              .respondToPermission({
+                requestId: request.id,
+                response: {
+                  behavior: "deny",
+                  message: `Coordinator already handed off to ${handedOffTo}.`,
+                  ...(denyAction?.id
+                    ? { selectedActionId: denyAction.id }
+                    : {}),
+                },
+              })
+              .catch(() => {});
+            return;
+          }
+
           const isTeamSubagent = Boolean(
-            agent.parentAgentId && inferTeamRole({ title: agent.title }),
+            agent.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
+            (agent.parentAgentId && inferTeamRole({ title: agent.title })),
           );
           const isTeamCoordinator =
             agent.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
@@ -639,6 +803,34 @@ export default function contribute(server: PluginServerContext) {
         }
       },
     ),
+  );
+
+  cleanups.push(
+    server.addHook("agent.turn.before", async ({ agent }) => {
+      failover.onTurnStarted(agent.id);
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.turn.after", async (event, { paseo }) => {
+      try {
+        await failover.onTurnEnded(event, paseo);
+      } catch (err) {
+        console.error("[paseo-team] agent.turn.after error:", err);
+      }
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.close.after", async ({ agent }) => {
+      failover.onAgentClosedOrArchived(agent.id);
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.archive.after", async ({ agent }) => {
+      failover.onAgentClosedOrArchived(agent.id);
+    }),
   );
 
   return () => {

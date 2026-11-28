@@ -25,7 +25,7 @@ Run `paseo plugin reload paseo-team` after each change, and `paseo plugin logs p
 Tests are organized into three tiers:
 
 1. **L1 Unit, prompt & UI contracts (`npm run test:unit`)**: pure offline tests covering config migration and per-role permission specs, prompt templates, live Paseo tree projection, composer pills/toggles, setup UI, and DAG rendering.
-2. **L2 Server hook & live subscription integration (`npm run test:integration`)**: boots `contribute()` against an in-memory Paseo harness (`tests/hooks.integration.test.ts`) to verify both server hooks (`agent.open.before`, `agent.permission.before`), config/start RPCs, and the shared `agents.list({ subscribe: {} })` live update hub.
+2. **L2 Server hook & live subscription integration (`npm run test:integration`)**: boots `contribute()` against an in-memory Paseo harness (`tests/hooks.integration.test.ts`) to verify server hooks (`agent.open.before`, `agent.permission.before`, `agent.turn.*`, `agent.close.after`, `agent.archive.after`), config/start/handoff RPCs, and the shared `agents.list({ subscribe: {} })` live update hub.
 3. **L3 Live Paseo E2E (`npm run test:e2e`)**: real acceptance smoke test (`tests/e2e/live-paseo.test.mjs`) against a running Paseo daemon and real providers (`PASEO_E2E_LIVE=1 PASEO_E2E_CWD=/path/to/test-repo`). Opt-in only; skipped during normal `npm test` and CI.
 
 ## Pull requests
@@ -41,7 +41,7 @@ Tests are organized into three tiers:
 - **Cross-platform client.** Code in `client/` and `shared/` uses React Native primitives and host UI components only: no DOM elements, no `window` or `document`, no `node:` imports.
 - **Shared contracts.** Every RPC and subscription is a Zod contract in `shared/contracts.ts`, validated on both sides.
 - **Both languages.** Every user-facing string lives in `shared/i18n.ts` with English and Chinese versions.
-- **No secrets.** Never read `.env` files or print environment variables, including in tests. Tests run with `SKIP_DOTENV=true` and `DOTENV_CONFIG_PATH=/dev/null`.
+- **No secrets.** Never read `.env` files, print environment variables, or hardcode private local paths in source or tests.
 - **Stay in scope.** The plugin coordinates agents. Workspaces, worktrees, commits and merges belong to Paseo and the user.
 
 ## License

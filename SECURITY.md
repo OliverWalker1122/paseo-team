@@ -20,5 +20,6 @@ You can expect an acknowledgement within 7 days. Once a fix is ready, we will pu
 
 Of particular interest:
 
-- credentials, `.env` contents or command arguments leaking into logs, task records or prompts
-- task record paths escaping the plugin's state directory
+- credentials, tokens, or `.env` contents leaking into cross-provider handoff transcripts or logs
+- config loading or saving escaping the intended config path (for example via symlinks)
+- permission hook bypasses allowing unintended auto-approval of non-orchestration tools or superseded sessions

@@ -9,22 +9,31 @@ import {
   type AgentTreeSnapshotDto,
   type ConfigBundleDto,
   type ConversationGraphPayloadDto,
+  type CoordinatorRecoveryStateDto,
   type GraphLayerDto,
   type GraphNodeDto,
+  hasTeamSlashPrefix,
   type LiveAgentStatusDto,
   type ProviderCatalogItemDto,
   type ProviderModelOptionDto,
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
-  TEAM_PERSPECTIVE_LABEL_KEY,
+  TEAM_HANDOFF_FROM_METADATA_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
+  TEAM_SCOPE_LABEL_KEY,
+  TEAM_SLOT_LABEL_KEY,
+  TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 import {
   detectPromptLanguage,
-  PERSPECTIVE_LABELS,
   type UiLanguage,
+  UI_TEXT,
 } from "../shared/i18n.ts";
 import {
   AUTO_MODEL,
+  type BaseRoleModelSpec,
   type ComplexMode,
   loadConfig,
   resolveEffectiveTeam,
@@ -32,13 +41,8 @@ import {
   saveConfig,
   type TeamPreset,
 } from "./config-store.ts";
-import {
-  assignReviewerPerspective,
-  buildCoordinatorTeamGuide,
-  buildKickoffPrompt,
-  type ReviewerPerspective,
-  reviewerPerspectiveLabel,
-} from "./prompts.ts";
+import { buildCoordinatorTeamGuide, buildKickoffPrompt } from "./prompts.ts";
+import { isFallbackProviderEligible } from "./quota.ts";
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -219,14 +223,43 @@ export async function buildConfigBundle(
   };
 }
 
-export function parseInlineTaskDirectives(rawArgs: string): {
+const ZH_SMALL_NUM: Record<string, number> = {
+  一: 1,
+  二: 2,
+  两: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
+};
+
+function parseCountToken(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (ZH_SMALL_NUM[trimmed] !== undefined) return ZH_SMALL_NUM[trimmed];
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(20, n) : undefined;
+}
+
+export interface ParsedTaskDirectives {
   goal: string;
   teamOverride?: string;
   complexModeOverride?: ComplexMode;
   requireReview?: boolean;
   requirePlanReview?: boolean;
   skipReview?: boolean;
-} {
+  codeReviewerCount?: number | "all";
+  planReviewerCount?: number | "all";
+  parallelDevelopers?: number | boolean;
+}
+
+export function parseInlineTaskDirectives(
+  rawArgs: string,
+): ParsedTaskDirectives {
   let text = rawArgs
     .trim()
     .replace(/^\/paseo-team(?:\s+|$)/i, "")
@@ -236,6 +269,9 @@ export function parseInlineTaskDirectives(rawArgs: string): {
   let requireReview: boolean | undefined;
   let requirePlanReview: boolean | undefined;
   let skipReview: boolean | undefined;
+  let codeReviewerCount: number | "all" | undefined;
+  let planReviewerCount: number | "all" | undefined;
+  let parallelDevelopers: number | boolean | undefined;
 
   const zhTeamMatch =
     /(?:^|[，,；;。\s])用\s*([^\s，,；;。]+?)\s*(?:组合|预设)(?:[，,；;。\s]|$)/.exec(
@@ -253,6 +289,88 @@ export function parseInlineTaskDirectives(rawArgs: string): {
     complexModeOverride = "simple";
   } else if (/用专家(?:模式)?|\bexpert\s+mode\b/i.test(text)) {
     complexModeOverride = "expert";
+  }
+
+  // Parse plan reviewer count first so "方案评审" never bleeds into code reviewer count
+  const zhPlanAll = /(?:用)?(?:全部|所有|全员)\s*方案(?:审查|评审)(?:员)?/.test(
+    text,
+  );
+  const enPlanAll = /\ball\s+plan\s+reviewers?\b/i.test(text);
+  const zhPlanNum =
+    /(?:只?用|派|启用|要)?\s*(\d+|一|二|两|三|四|五|六|七|八|九|十)\s*(?:个|位|名)?\s*方案(?:审查|评审)(?:员)?/.exec(
+      text,
+    );
+  const enPlanNum = /\b(?:use\s+|with\s+)?(\d+)\s+plan\s+reviewers?\b/i.exec(
+    text,
+  );
+  if (zhPlanAll || enPlanAll) {
+    planReviewerCount = "all";
+    requirePlanReview = true;
+    requireReview = true;
+  } else {
+    const n = parseCountToken(zhPlanNum?.[1] ?? enPlanNum?.[1]);
+    if (n !== undefined) {
+      planReviewerCount = n;
+      requirePlanReview = true;
+      requireReview = true;
+    }
+  }
+
+  // Parse code reviewer count (excluding "方案审查/评审")
+  const textWithoutPlanRev = text
+    .replace(
+      /(?:(?:只?用|派|启用|要)?\s*(?:\d+|一|二|两|三|四|五|六|七|八|九|十|全部|所有|全员)\s*(?:个|位|名)?)?\s*方案(?:审查|评审)(?:员)?/g,
+      " ",
+    )
+    .replace(/\b(?:(?:use|with)\s+)?(?:\d+|all)\s+plan\s+reviewers?\b/gi, " ");
+
+  const zhCodeAll =
+    /(?:用)?(?:全部|所有|全员)\s*(?:代码)?(?:审查|评审)(?:员)?|全员评审|全审/.test(
+      textWithoutPlanRev,
+    );
+  const enCodeAll = /\ball\s+(?:code\s+)?reviewers?\b/i.test(
+    textWithoutPlanRev,
+  );
+  const zhCodeNum =
+    /(?:只?用|只要|只有|派|启用|用|要)?\s*(\d+|一|二|两|三|四|五|六|七|八|九|十)\s*(?:个|位|名)?\s*(?:代码)?(?:审查|评审)(?:员)?|(?:^|[，,；;。\s])(\d+|一|二|两|三|四|五|六|七|八)审(?:[，,；;。\s]|$)/.exec(
+      textWithoutPlanRev,
+    );
+  const enCodeNum =
+    /\b(?:use\s+|with\s+|only\s+)?(\d+)\s+(?:code\s+)?reviewers?\b/i.exec(
+      textWithoutPlanRev,
+    );
+  if (zhCodeAll || enCodeAll) {
+    codeReviewerCount = "all";
+    requireReview = true;
+  } else {
+    const n = parseCountToken(
+      zhCodeNum?.[1] ?? zhCodeNum?.[2] ?? enCodeNum?.[1],
+    );
+    if (n !== undefined) {
+      codeReviewerCount = n;
+      requireReview = true;
+    }
+  }
+
+  // Parse parallel developer directive
+  if (
+    /(?:不要|禁止|关闭|不)并行开发|单开发|\b(?:no\s+parallel|single)\s+developer\b/i.test(
+      text,
+    )
+  ) {
+    parallelDevelopers = false;
+  } else {
+    const zhParNum =
+      /(?:拆成|分成|用|开)?\s*(\d+|二|两|三|四|五|六)\s*(?:个|路|名)?\s*并行开发/.exec(
+        text,
+      );
+    const enParNum = /\b(\d+)\s+parallel\s+developers?\b/i.exec(text);
+    const parN = parseCountToken(zhParNum?.[1] ?? enParNum?.[1]);
+    if (parN !== undefined && parN >= 2) {
+      parallelDevelopers = parN;
+    } else if (/并行开发|\bparallel\s+developers?\b/i.test(text)) {
+      parallelDevelopers = true;
+    }
   }
 
   if (
@@ -280,6 +398,9 @@ export function parseInlineTaskDirectives(rawArgs: string): {
     ...(requireReview ? { requireReview } : {}),
     ...(requirePlanReview ? { requirePlanReview } : {}),
     ...(skipReview ? { skipReview } : {}),
+    ...(codeReviewerCount !== undefined ? { codeReviewerCount } : {}),
+    ...(planReviewerCount !== undefined ? { planReviewerCount } : {}),
+    ...(parallelDevelopers !== undefined ? { parallelDevelopers } : {}),
   };
 }
 
@@ -307,27 +428,86 @@ export function unsetRoles(
   ].filter(Boolean);
 }
 
+function pickActiveRoleSpec(options: {
+  spec: RoleModelSpec;
+  catalog: ProviderCatalogItemDto[];
+  usageResponse?: unknown;
+  providerCooldowns?: ReadonlyMap<string, number>;
+  nowMs?: number;
+}): { chosen: BaseRoleModelSpec; switchedFrom?: string } {
+  const {
+    spec,
+    catalog,
+    usageResponse,
+    providerCooldowns,
+    nowMs = Date.now(),
+  } = options;
+  const primaryProvider = spec.model.split("/")[0] ?? spec.model;
+  const primaryReady =
+    catalog.length === 0 ||
+    catalog.some((c) => c.provider === primaryProvider && c.ready);
+  const primaryEligibility = isFallbackProviderEligible({
+    providerId: primaryProvider,
+    usageResponse,
+    cooldownUntilMs: providerCooldowns?.get(primaryProvider),
+    nowMs,
+  });
+
+  if (primaryReady && primaryEligibility.eligible) {
+    return { chosen: spec };
+  }
+
+  for (const fb of spec.fallbacks ?? []) {
+    const fbProv = fb.model.split("/")[0] ?? "";
+    if (!fbProv || fbProv === primaryProvider) continue;
+    const fbReady =
+      catalog.length === 0 ||
+      catalog.some((c) => c.provider === fbProv && c.ready);
+    if (!fbReady) continue;
+    const fbEligibility = isFallbackProviderEligible({
+      providerId: fbProv,
+      usageResponse,
+      cooldownUntilMs: providerCooldowns?.get(fbProv),
+      nowMs,
+    });
+    if (fbEligibility.eligible) {
+      return { chosen: fb, switchedFrom: spec.model };
+    }
+  }
+
+  return { chosen: spec };
+}
+
 function resolveRoleLaunchSpec(options: {
   role: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
   spec: RoleModelSpec;
   catalog: ProviderCatalogItemDto[];
+  usageResponse?: unknown;
+  providerCooldowns?: ReadonlyMap<string, number>;
 }): {
   providerArg: string;
   modeId?: string;
   thinkingOptionId?: string;
+  switchedFrom?: string;
 } {
-  const { spec, catalog } = options;
+  const { spec, catalog, usageResponse, providerCooldowns } = options;
   if (!spec.model || spec.model === AUTO_MODEL) {
     throw new Error(`No model is set for the ${options.role} role.`);
   }
-  const fullId = spec.model;
-  const providerId = spec.model.split("/")[0] ?? spec.model;
+  const { chosen, switchedFrom } = pickActiveRoleSpec({
+    spec,
+    catalog,
+    usageResponse,
+    providerCooldowns,
+  });
+  const fullId = chosen.model;
+  const providerId = chosen.model.split("/")[0] ?? chosen.model;
 
   const catEntry = catalog.find((c) => c.provider === providerId);
   const availableModes = catEntry?.modes ?? [];
 
   let modeId: string | undefined;
-  const configuredMode = spec.mode?.trim();
+  const configuredMode = chosen.mode?.trim();
   if (
     configuredMode &&
     configuredMode !== "auto_default" &&
@@ -348,7 +528,7 @@ function resolveRoleLaunchSpec(options: {
   }
 
   let thinkingOptionId =
-    spec.thinking && spec.thinking !== "auto" ? spec.thinking : undefined;
+    chosen.thinking && chosen.thinking !== "auto" ? chosen.thinking : undefined;
   if (thinkingOptionId && catEntry && catEntry.models.length > 0) {
     const modelEntry = catEntry.models.find((m) => m.fullId === fullId);
     if (
@@ -364,7 +544,19 @@ function resolveRoleLaunchSpec(options: {
     providerArg: fullId,
     ...(modeId ? { modeId } : {}),
     ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    ...(switchedFrom ? { switchedFrom } : {}),
   };
+}
+
+function selectActiveReviewers(
+  configured: RoleModelSpec[],
+  requested: number | "all" | undefined,
+): RoleModelSpec[] {
+  if (requested === undefined || requested === "all") {
+    return configured;
+  }
+  const count = Math.max(1, Math.min(configured.length, Math.round(requested)));
+  return configured.slice(0, count);
 }
 
 function formatRosterLines(options: {
@@ -372,16 +564,35 @@ function formatRosterLines(options: {
   providers: ProviderCatalogItemDto[];
   lang: UiLanguage;
   skipReview?: boolean;
+  codeReviewerCount?: number | "all";
+  planReviewerCount?: number | "all";
+  usageResponse?: unknown;
+  providerCooldowns?: ReadonlyMap<string, number>;
 }): string[] {
-  const { preset, providers, lang, skipReview } = options;
+  const {
+    preset,
+    providers,
+    lang,
+    skipReview,
+    codeReviewerCount,
+    planReviewerCount,
+    usageResponse,
+    providerCooldowns,
+  } = options;
   const zh = lang === "zh";
 
   const formatLine = (
     role: "developer" | "expert" | "plan-reviewer" | "code-reviewer",
     spec: RoleModelSpec,
-    perspective?: ReviewerPerspective,
+    slotIndex?: number,
   ) => {
-    const launch = resolveRoleLaunchSpec({ role, spec, catalog: providers });
+    const launch = resolveRoleLaunchSpec({
+      role,
+      spec,
+      catalog: providers,
+      usageResponse,
+      providerCooldowns,
+    });
     const settingsObj: Record<string, unknown> = {};
     if (launch.modeId) settingsObj.modeId = launch.modeId;
     if (launch.thinkingOptionId) {
@@ -392,8 +603,15 @@ function formatRosterLines(options: {
         ? ` settings=${JSON.stringify(settingsObj)}`
         : "";
     const labelsObj: Record<string, string> = { [TEAM_ROLE_LABEL_KEY]: role };
-    if (perspective) labelsObj[TEAM_PERSPECTIVE_LABEL_KEY] = perspective;
-    return `provider="${launch.providerArg}"${settingsPart} labels=${JSON.stringify(labelsObj)}`;
+    if (slotIndex !== undefined) {
+      labelsObj[TEAM_SLOT_LABEL_KEY] = String(slotIndex);
+    }
+    const switchNote = launch.switchedFrom
+      ? zh
+        ? ` （主模型 ${launch.switchedFrom} 限额中，已自动预切备用）`
+        : ` (auto-switched from ${launch.switchedFrom} due to quota)`
+      : "";
+    return `provider="${launch.providerArg}"${settingsPart} labels=${JSON.stringify(labelsObj)}${switchNote}`;
   };
 
   const lines: string[] = [
@@ -419,17 +637,23 @@ function formatRosterLines(options: {
     return lines;
   }
 
-  preset.planReviewers.forEach((spec, idx) => {
-    const persp = assignReviewerPerspective(idx, preset.planReviewers.length);
+  const activePlanReviewers = selectActiveReviewers(
+    preset.planReviewers,
+    planReviewerCount,
+  );
+  activePlanReviewers.forEach((spec, idx) => {
     lines.push(
-      `- Plan Reviewer #${idx + 1} (${reviewerPerspectiveLabel(persp, lang)}): ${formatLine("plan-reviewer", spec, persp)}`,
+      `- Plan Reviewer #${idx + 1} (${zh ? "独立全量方案审查" : "Independent full-scope plan review"}): ${formatLine("plan-reviewer", spec, idx)}`,
     );
   });
 
-  preset.codeReviewers.forEach((spec, idx) => {
-    const persp = assignReviewerPerspective(idx, preset.codeReviewers.length);
+  const activeCodeReviewers = selectActiveReviewers(
+    preset.codeReviewers,
+    codeReviewerCount,
+  );
+  activeCodeReviewers.forEach((spec, idx) => {
     lines.push(
-      `- Code Reviewer #${idx + 1} (${reviewerPerspectiveLabel(persp, lang)}): ${formatLine("code-reviewer", spec, persp)}`,
+      `- Code Reviewer #${idx + 1} (${zh ? "独立全量代码审查" : "Independent full-scope code review"}): ${formatLine("code-reviewer", spec, idx)}`,
     );
   });
 
@@ -445,6 +669,10 @@ export async function resolveTeamGuideForCwd(
     requireReview?: boolean;
     requirePlanReview?: boolean;
     skipReview?: boolean;
+    codeReviewerCount?: number | "all";
+    planReviewerCount?: number | "all";
+    parallelDevelopers?: number | boolean;
+    providerCooldowns?: ReadonlyMap<string, number>;
     lang?: UiLanguage;
   },
 ): Promise<{
@@ -487,6 +715,54 @@ export async function resolveTeamGuideForCwd(
         : "- User explicitly waived review for this task.",
     );
   }
+  if (!options?.skipReview && options?.codeReviewerCount !== undefined) {
+    const total = eff.preset.codeReviewers.length;
+    const used =
+      options.codeReviewerCount === "all"
+        ? total
+        : Math.max(1, Math.min(total, options.codeReviewerCount));
+    userConstraints.push(
+      zh
+        ? `- 本轮代码审查人数：启用前 **${used}** 位审查员（预设共配置 ${total} 位）。`
+        : `- Code reviewers for this round: dispatch the first **${used}** reviewer(s) (of ${total} configured).`,
+    );
+  }
+  if (!options?.skipReview && options?.planReviewerCount !== undefined) {
+    const total = eff.preset.planReviewers.length;
+    const used =
+      options.planReviewerCount === "all"
+        ? total
+        : Math.max(1, Math.min(total, options.planReviewerCount));
+    userConstraints.push(
+      zh
+        ? `- 本轮方案审查人数：启用前 **${used}** 位方案审查员（预设共配置 ${total} 位）。`
+        : `- Plan reviewers for this round: dispatch the first **${used}** plan reviewer(s) (of ${total} configured).`,
+    );
+  }
+  if (options?.parallelDevelopers === false) {
+    userConstraints.push(
+      zh
+        ? "- 用户要求本轮使用**单 Developer**（不拆分并行开发）。"
+        : "- User requested a **single Developer** (do not split into parallel developers).",
+    );
+  } else if (typeof options?.parallelDevelopers === "number") {
+    userConstraints.push(
+      zh
+        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在 labels 中注明各自 \`paseo-team.scope\` 与共享 \`paseo-team.wave\`）。`
+        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and tag each with \`paseo-team.scope\` + shared \`paseo-team.wave\`).`,
+    );
+  } else if (options?.parallelDevelopers === true) {
+    userConstraints.push(
+      zh
+        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在 labels 中标注 `paseo-team.scope` 与 `paseo-team.wave`）。"
+        : "- User requested **parallel Developers** along disjoint module file boundaries (tag each with `paseo-team.scope` and `paseo-team.wave`).",
+    );
+  }
+
+  let usageResponse: unknown = null;
+  if (unset.length === 0 && typeof paseo.providers?.listUsage === "function") {
+    usageResponse = await paseo.providers.listUsage().catch(() => null);
+  }
 
   const rosterLines =
     unset.length === 0
@@ -495,6 +771,10 @@ export async function resolveTeamGuideForCwd(
           providers,
           lang,
           skipReview: options?.skipReview,
+          codeReviewerCount: options?.codeReviewerCount,
+          planReviewerCount: options?.planReviewerCount,
+          usageResponse,
+          providerCooldowns: options?.providerCooldowns,
         })
       : [];
 
@@ -525,6 +805,7 @@ export async function startTeamTask(
     agentId: string;
     rawArgs: string;
     language?: UiLanguage;
+    providerCooldowns?: ReadonlyMap<string, number>;
   },
 ): Promise<{
   coordinatorAgentId: string;
@@ -554,13 +835,17 @@ export async function startTeamTask(
     requireReview: parsed.requireReview,
     requirePlanReview: parsed.requirePlanReview,
     skipReview: parsed.skipReview,
+    codeReviewerCount: parsed.codeReviewerCount,
+    planReviewerCount: parsed.planReviewerCount,
+    parallelDevelopers: parsed.parallelDevelopers,
+    providerCooldowns: input.providerCooldowns,
     lang: promptLang,
   });
 
   if (resolved.unset.length > 0) {
     throw new Error(
       zh
-        ? `预设「${resolved.teamName}」还有角色没选模型：${resolved.unset.join("、")}。请在团队配置里为它们选择模型（第 2 位审查员也可以设为“关闭”）。`
+        ? `预设「${resolved.teamName}」还有角色没选模型：${resolved.unset.join("、")}。请在团队配置里为它们选择模型。`
         : `Preset "${resolved.teamName}" has roles without a model: ${resolved.unset.join(", ")}. Pick a model for each in Team settings.`,
     );
   }
@@ -586,8 +871,31 @@ export async function startTeamTask(
   });
 
   if (typeof coordHandle.setMetadata === "function") {
+    const directivesPatch: Record<string, string | number | boolean> = {};
+    if (parsed.teamOverride) directivesPatch.teamOverride = parsed.teamOverride;
+    if (parsed.complexModeOverride) {
+      directivesPatch.complexModeOverride = parsed.complexModeOverride;
+    }
+    if (parsed.requireReview) directivesPatch.requireReview = true;
+    if (parsed.requirePlanReview) directivesPatch.requirePlanReview = true;
+    if (parsed.skipReview) directivesPatch.skipReview = true;
+    if (parsed.codeReviewerCount !== undefined) {
+      directivesPatch.codeReviewerCount = parsed.codeReviewerCount;
+    }
+    if (parsed.planReviewerCount !== undefined) {
+      directivesPatch.planReviewerCount = parsed.planReviewerCount;
+    }
+    if (parsed.parallelDevelopers !== undefined) {
+      directivesPatch.parallelDevelopers = parsed.parallelDevelopers;
+    }
+
     await coordHandle
-      .setMetadata({ [TEAM_ENABLED_METADATA_KEY]: true })
+      .setMetadata({
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        ...(Object.keys(directivesPatch).length > 0
+          ? { [TEAM_DIRECTIVES_METADATA_KEY]: directivesPatch }
+          : {}),
+      })
       .catch(() => {});
   }
 
@@ -607,12 +915,14 @@ export async function startTeamTask(
  * and team protocol as plain text (never writes disk state, never locks anything,
  * and omits `structuredContent` so Paseo's MCP bridge preserves the full text).
  */
-export function createRosterTool(): AgentToolDefinition {
+export function createRosterTool(options?: {
+  getProviderCooldowns?: () => ReadonlyMap<string, number>;
+}): AgentToolDefinition {
   return defineAgentTool({
     name: "paseo_team_roster",
     title: "Paseo Team Roster",
     description:
-      "Read-only lookup for the user's configured Paseo Team role models (Developer, Expert, Plan/Code Reviewers) and workflow protocol. Call when `/paseo-team` is invoked directly or when switching presets.",
+      "Read-only lookup for the user's configured Paseo Team role models (Developer, Expert, Plan/Code Reviewers) and workflow protocol. Call when `/paseo-team` is invoked directly, when switching presets, or when the user changes reviewer counts mid-task.",
     input: z.object({
       preset: z
         .string()
@@ -624,7 +934,7 @@ export function createRosterTool(): AgentToolDefinition {
         .min(1)
         .optional()
         .describe(
-          "Optional raw task goal/directives to parse language and flags.",
+          "Optional raw task goal/directives to parse language, reviewer counts, and flags.",
         ),
     }),
     async execute(args, context) {
@@ -650,6 +960,10 @@ export function createRosterTool(): AgentToolDefinition {
           requireReview: parsed?.requireReview,
           requirePlanReview: parsed?.requirePlanReview,
           skipReview: parsed?.skipReview,
+          codeReviewerCount: parsed?.codeReviewerCount,
+          planReviewerCount: parsed?.planReviewerCount,
+          parallelDevelopers: parsed?.parallelDevelopers,
+          providerCooldowns: options?.getProviderCooldowns?.(),
           lang,
         });
         const agentId = context?.agent?.id?.trim();
@@ -703,7 +1017,7 @@ export function inferTeamRole(options: {
   if (!title) return null;
   if (
     new RegExp(
-      `^(?:\\[(?:Developer|Handoff|开发(?:者|成员)?)${ROLE_SLOT_SUFFIX}\\]|(?:Developer|Handoff|开发(?:者|成员)?)${ROLE_SLOT_SUFFIX}${UNBRACKETED_ROLE_DELIM})`,
+      `^(?:\\[(?:Developer|开发(?:者|成员)?)${ROLE_SLOT_SUFFIX}\\]|(?:Developer|开发(?:者|成员)?)${ROLE_SLOT_SUFFIX}${UNBRACKETED_ROLE_DELIM})`,
       "i",
     ).test(title)
   ) {
@@ -727,7 +1041,7 @@ export function inferTeamRole(options: {
   }
   if (
     new RegExp(
-      `^(?:\\[(?:Code\\s*Review(?:er)?|Reviewer|Advisor|(?:代码)?(?:审查|评审)(?:员)?)${ROLE_SLOT_SUFFIX}\\]|(?:Code\\s*Review(?:er)?|Reviewer|Advisor|(?:代码)?(?:审查|评审)(?:员)?)${ROLE_SLOT_SUFFIX}${UNBRACKETED_ROLE_DELIM})`,
+      `^(?:\\[(?:Code\\s*Review(?:er)?|Reviewer|(?:代码)?(?:审查|评审)(?:员)?)${ROLE_SLOT_SUFFIX}\\]|(?:Code\\s*Review(?:er)?|Reviewer|(?:代码)?(?:审查|评审)(?:员)?)${ROLE_SLOT_SUFFIX}${UNBRACKETED_ROLE_DELIM})`,
       "i",
     ).test(title)
   ) {
@@ -748,6 +1062,11 @@ export interface LiveAgentRecord {
   thinkingOptionId: string | null;
   labels: Record<string, string>;
   isTeamEnabled: boolean;
+  handoffGroup?: string | null;
+  handoffFrom?: string | null;
+  handoffTo?: string | null;
+  scopeLabel?: string | null;
+  waveId?: string | null;
   background: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -790,16 +1109,33 @@ export function toLiveAgentRecord(
     (typeof labels["paseo.parent-agent-id"] === "string" &&
       labels["paseo.parent-agent-id"]) ||
     null;
+  const handoffGroup =
+    typeof metadata[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
+    (metadata[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+      ? (metadata[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+      : null;
+  const handoffFrom =
+    typeof metadata[TEAM_HANDOFF_FROM_METADATA_KEY] === "string" &&
+    (metadata[TEAM_HANDOFF_FROM_METADATA_KEY] as string).trim()
+      ? (metadata[TEAM_HANDOFF_FROM_METADATA_KEY] as string).trim()
+      : null;
+  const handoffTo =
+    typeof metadata[TEAM_HANDOFF_TO_METADATA_KEY] === "string" &&
+    (metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string).trim()
+      ? (metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string).trim()
+      : null;
   const createdAt =
     typeof a.createdAt === "string" && a.createdAt ? a.createdAt : nowIso;
   const updatedAt =
     typeof a.updatedAt === "string" && a.updatedAt ? a.updatedAt : createdAt;
 
+  const title = typeof a.title === "string" ? a.title.trim() : "";
+
   return {
     id,
     workspaceId: typeof a.workspaceId === "string" ? a.workspaceId : null,
     parentAgentId,
-    title: typeof a.title === "string" ? a.title.trim() : "",
+    title,
     cwd: typeof a.cwd === "string" ? a.cwd : "",
     status,
     provider: typeof a.provider === "string" ? a.provider : "agent",
@@ -807,7 +1143,21 @@ export function toLiveAgentRecord(
     thinkingOptionId:
       typeof a.thinkingOptionId === "string" ? a.thinkingOptionId : null,
     labels,
-    isTeamEnabled: metadata[TEAM_ENABLED_METADATA_KEY] === true,
+    isTeamEnabled:
+      metadata[TEAM_ENABLED_METADATA_KEY] === true || hasTeamSlashPrefix(title),
+    handoffGroup,
+    handoffFrom,
+    handoffTo,
+    scopeLabel:
+      typeof labels[TEAM_SCOPE_LABEL_KEY] === "string" &&
+      labels[TEAM_SCOPE_LABEL_KEY].trim()
+        ? labels[TEAM_SCOPE_LABEL_KEY].trim()
+        : null,
+    waveId:
+      typeof labels[TEAM_WAVE_LABEL_KEY] === "string" &&
+      labels[TEAM_WAVE_LABEL_KEY].trim()
+        ? labels[TEAM_WAVE_LABEL_KEY].trim()
+        : null,
     background: Boolean(a.background),
     archivedAt: typeof a.archivedAt === "string" ? a.archivedAt : null,
     createdAt,
@@ -860,6 +1210,72 @@ function resolveRootAgentId(
   return current;
 }
 
+function collectCoordinatorLineage(
+  rootId: string,
+  liveMap: Map<string, LiveAgentRecord>,
+): LiveAgentRecord[] {
+  const start = liveMap.get(rootId);
+  if (!start) return [];
+  const ids = new Set<string>([start.id]);
+  const queue: LiveAgentRecord[] = [start];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const neighbors: Array<string | null | undefined> = [
+      cur.handoffFrom,
+      cur.handoffTo,
+    ];
+    if (cur.handoffGroup) {
+      for (const candidate of liveMap.values()) {
+        if (
+          !candidate.background &&
+          !candidate.parentAgentId &&
+          candidate.handoffGroup === cur.handoffGroup
+        ) {
+          neighbors.push(candidate.id);
+        }
+      }
+    }
+    for (const candidate of liveMap.values()) {
+      if (candidate.background || candidate.parentAgentId) continue;
+      if (candidate.handoffTo === cur.id || candidate.handoffFrom === cur.id) {
+        neighbors.push(candidate.id);
+      }
+    }
+    for (const nextId of neighbors) {
+      if (!nextId || ids.has(nextId)) continue;
+      const next = liveMap.get(nextId);
+      if (next && !next.background) {
+        ids.add(next.id);
+        queue.push(next);
+      }
+    }
+  }
+
+  return [...ids]
+    .map((id) => liveMap.get(id)!)
+    .sort((a, b) => {
+      const byTime = a.createdAt.localeCompare(b.createdAt);
+      if (byTime !== 0) return byTime;
+      if (a.handoffTo === b.id || b.handoffFrom === a.id) return -1;
+      if (b.handoffTo === a.id || a.handoffFrom === b.id) return 1;
+      return a.id.localeCompare(b.id);
+    });
+}
+
+function resolveCanonicalRootId(
+  agentId: string,
+  liveMap: Map<string, LiveAgentRecord>,
+): string {
+  const baseRoot = resolveRootAgentId(agentId, liveMap);
+  const lineage = collectCoordinatorLineage(baseRoot, liveMap);
+  if (lineage.length === 0) return baseRoot;
+  const terminal =
+    lineage.find((c) => !c.handoffTo || !liveMap.has(c.handoffTo)) ??
+    lineage[lineage.length - 1];
+  return terminal.id;
+}
+
 function roleDisplayLabel(
   role: AgentRoleDto,
   slotIndex: number,
@@ -870,7 +1286,7 @@ function roleDisplayLabel(
   const suffix = groupSize > 1 ? ` #${slotIndex + 1}` : "";
   switch (role) {
     case "coordinator":
-      return zh ? "主控" : "Coordinator";
+      return (zh ? "主控" : "Coordinator") + suffix;
     case "expert":
       return (zh ? "专家" : "Expert") + suffix;
     case "plan-reviewer":
@@ -888,6 +1304,7 @@ function layerTitleForRole(
   role: AgentRoleDto,
   waveIndex: number,
   lang: UiLanguage,
+  parallelCount = 1,
 ): string {
   const zh = lang === "zh";
   const roundSuffix =
@@ -895,6 +1312,10 @@ function layerTitleForRole(
       ? zh
         ? ` · 第 ${waveIndex} 轮`
         : ` · Round ${waveIndex}`
+      : "";
+  const parallelSuffix =
+    role === "developer" && parallelCount > 1
+      ? UI_TEXT[lang].parallelLayerSuffix(parallelCount)
       : "";
   switch (role) {
     case "coordinator":
@@ -904,7 +1325,7 @@ function layerTitleForRole(
     case "plan-reviewer":
       return (zh ? "方案审查" : "Plan Review") + roundSuffix;
     case "developer":
-      return (zh ? "开发实现" : "Development") + roundSuffix;
+      return (zh ? "开发实现" : "Development") + roundSuffix + parallelSuffix;
     case "code-reviewer":
       return (zh ? "代码审查" : "Code Review") + roundSuffix;
     case "subagent":
@@ -920,15 +1341,17 @@ function formatModelBadge(agent: LiveAgentRecord): string {
 }
 
 function summarizeLayerStatus(nodes: GraphNodeDto[]): GraphLayerDto["status"] {
-  if (nodes.some((n) => n.status === "awaiting_permission")) {
+  const active = nodes.filter((n) => !n.handedOffTo);
+  const target = active.length > 0 ? active : nodes;
+  if (target.some((n) => n.status === "awaiting_permission")) {
     return "awaiting_permission";
   }
   if (
-    nodes.some((n) => n.status === "running" || n.status === "initializing")
+    target.some((n) => n.status === "running" || n.status === "initializing")
   ) {
     return "running";
   }
-  if (nodes.some((n) => n.status === "error")) {
+  if (target.some((n) => n.status === "error")) {
     return "error";
   }
   return "idle";
@@ -941,13 +1364,8 @@ function toGraphNode(
   groupSize: number,
   lang: UiLanguage,
 ): GraphNodeDto {
-  const rawPersp = agent.labels[TEAM_PERSPECTIVE_LABEL_KEY];
-  const perspectiveLabel =
-    rawPersp === "spec-boundary" ||
-    rawPersp === "arch-simplicity" ||
-    rawPersp === "comprehensive"
-      ? PERSPECTIVE_LABELS[lang][rawPersp]
-      : undefined;
+  const scopeLabel =
+    agent.scopeLabel || agent.labels[TEAM_SCOPE_LABEL_KEY]?.trim() || undefined;
 
   return {
     agentId: agent.id,
@@ -957,8 +1375,10 @@ function toGraphNode(
     label: roleDisplayLabel(role, slotIndex, groupSize, lang),
     title: agent.title || roleDisplayLabel(role, slotIndex, groupSize, lang),
     modelBadge: formatModelBadge(agent),
-    ...(perspectiveLabel ? { perspectiveLabel } : {}),
+    ...(scopeLabel ? { scopeLabel } : {}),
     status: agent.status,
+    ...(agent.handoffTo ? { handedOffTo: agent.handoffTo } : {}),
+    ...(agent.handoffFrom ? { handedOffFrom: agent.handoffFrom } : {}),
     createdAt: agent.createdAt,
     updatedAt: agent.updatedAt,
   };
@@ -968,9 +1388,16 @@ export function buildAgentTree(
   rootId: string,
   liveMap: Map<string, LiveAgentRecord>,
   lang: UiLanguage,
+  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>,
 ): AgentTreeSnapshotDto | null {
-  const root = liveMap.get(rootId);
-  if (!root || root.background) return null;
+  const rawRoot = liveMap.get(rootId);
+  if (!rawRoot || rawRoot.background) return null;
+
+  const lineage = collectCoordinatorLineage(rootId, liveMap);
+  const activeRoot =
+    lineage.find((c) => !c.handoffTo || !liveMap.has(c.handoffTo)) ??
+    lineage[lineage.length - 1] ??
+    rawRoot;
 
   const childrenByParent = new Map<string, LiveAgentRecord[]>();
   for (const agent of liveMap.values()) {
@@ -983,48 +1410,109 @@ export function buildAgentTree(
     list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
 
-  const directKids = childrenByParent.get(rootId) ?? [];
-  const isTeamChat =
-    root.isTeamEnabled ||
-    directKids.some(
-      (k) => inferTeamRole({ labels: k.labels, title: k.title }) !== null,
-    );
+  // Merge all subagents dispatched by any coordinator generation in the handoff chain.
+  const rawDirectKids: LiveAgentRecord[] = [];
+  for (const coord of lineage) {
+    rawDirectKids.push(...(childrenByParent.get(coord.id) ?? []));
+  }
+  rawDirectKids.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
-  const rootNode = toGraphNode(root, "coordinator", 0, 1, lang);
+  // Keep subagent handoff chains (oldSub -> backupSub) adjacent at the original slot's position.
+  const directKidIds = new Set(rawDirectKids.map((k) => k.id));
+  const orderedDirectKids: LiveAgentRecord[] = [];
+  const placedKidIds = new Set<string>();
+  for (const kid of rawDirectKids) {
+    if (placedKidIds.has(kid.id)) continue;
+    if (kid.handoffFrom && directKidIds.has(kid.handoffFrom)) continue;
+    let cur: LiveAgentRecord | undefined = kid;
+    while (cur && !placedKidIds.has(cur.id)) {
+      placedKidIds.add(cur.id);
+      orderedDirectKids.push(cur);
+      const nextId: string | null | undefined = cur.handoffTo;
+      cur =
+        nextId && directKidIds.has(nextId) ? liveMap.get(nextId) : undefined;
+    }
+  }
+  for (const kid of rawDirectKids) {
+    if (!placedKidIds.has(kid.id)) {
+      placedKidIds.add(kid.id);
+      orderedDirectKids.push(kid);
+    }
+  }
+
+  const isTeamChat =
+    lineage.some((c) => c.isTeamEnabled || Boolean(c.handoffGroup)) ||
+    orderedDirectKids.some((k) => inferTeamRole({ labels: k.labels }) !== null);
+
+  const coordNodes = lineage.map((coord, idx) =>
+    toGraphNode(coord, "coordinator", idx, lineage.length, lang),
+  );
+  const activeCoordNodes = coordNodes.filter(
+    (n) => !n.handedOffTo || !liveMap.has(n.handedOffTo),
+  );
   const layers: GraphLayerDto[] = [
     {
       layerId: "coordinator",
       title: layerTitleForRole("coordinator", 1, lang),
-      status: summarizeLayerStatus([rootNode]),
-      nodes: [rootNode],
+      status: summarizeLayerStatus(
+        activeCoordNodes.length > 0 ? activeCoordNodes : coordNodes,
+      ),
+      nodes: coordNodes,
     },
   ];
 
-  // Group direct children into consecutive same-role parallel waves in real chronological order.
+  // Group direct children into parallel waves:
+  // - If explicit `paseo-team.wave` matches an existing wave of the same role, join it;
+  // - Otherwise consecutive same-role children merge into the same parallel wave.
   const roleWaveCounts = new Map<AgentRoleDto, number>();
-  const waves: Array<{ role: AgentRoleDto; members: LiveAgentRecord[] }> = [];
-  for (const child of directKids) {
+  const waves: Array<{
+    role: AgentRoleDto;
+    waveId?: string;
+    members: LiveAgentRecord[];
+  }> = [];
+  const waveByKey = new Map<
+    string,
+    { role: AgentRoleDto; waveId?: string; members: LiveAgentRecord[] }
+  >();
+
+  for (const child of orderedDirectKids) {
     const role: AgentRoleDto =
       inferTeamRole({ labels: child.labels, title: child.title }) ?? "subagent";
+    const waveId = child.waveId || child.labels[TEAM_WAVE_LABEL_KEY]?.trim();
+    if (waveId) {
+      const key = `${role}:${waveId}`;
+      const existing = waveByKey.get(key);
+      if (existing) {
+        existing.members.push(child);
+        continue;
+      }
+      const created = { role, waveId, members: [child] };
+      waves.push(created);
+      waveByKey.set(key, created);
+      continue;
+    }
     const prev = waves[waves.length - 1];
-    if (prev && prev.role === role) {
+    if (prev && prev.role === role && !prev.waveId) {
       prev.members.push(child);
     } else {
       waves.push({ role, members: [child] });
     }
   }
 
-  const allTreeAgents: LiveAgentRecord[] = [root];
+  const allTreeAgents: LiveAgentRecord[] = [...lineage];
   for (const wave of waves) {
     const waveNum = (roleWaveCounts.get(wave.role) ?? 0) + 1;
     roleWaveCounts.set(wave.role, waveNum);
+    const activeSlotCount = wave.members.filter(
+      (m) => !m.handoffTo || !liveMap.has(m.handoffTo),
+    ).length;
     const nodes = wave.members.map((agent, idx) => {
       allTreeAgents.push(agent);
       return toGraphNode(agent, wave.role, idx, wave.members.length, lang);
     });
     layers.push({
       layerId: `${wave.role}-${waveNum}`,
-      title: layerTitleForRole(wave.role, waveNum, lang),
+      title: layerTitleForRole(wave.role, waveNum, lang, activeSlotCount),
       status: summarizeLayerStatus(nodes),
       nodes,
     });
@@ -1054,13 +1542,17 @@ export function buildAgentTree(
 
   let runningCount = 0;
   let attentionCount = 0;
-  let latestUpdated = root.updatedAt;
+  let latestUpdated = activeRoot.updatedAt;
+  const earliestCreated = lineage[0]?.createdAt ?? activeRoot.createdAt;
   for (const agent of allTreeAgents) {
+    const isSuperseded = Boolean(
+      agent.handoffTo && liveMap.has(agent.handoffTo),
+    );
     if (agent.status === "running" || agent.status === "initializing") {
       runningCount += 1;
     } else if (
-      agent.status === "awaiting_permission" ||
-      agent.status === "error"
+      !isSuperseded &&
+      (agent.status === "awaiting_permission" || agent.status === "error")
     ) {
       attentionCount += 1;
     }
@@ -1069,19 +1561,41 @@ export function buildAgentTree(
     }
   }
 
+  let recovery: CoordinatorRecoveryStateDto | null = null;
+  if (recoveryStates) {
+    const activeCoordState = recoveryStates.get(activeRoot.id) ?? null;
+    if (activeCoordState && activeCoordState.phase !== "handed_off") {
+      recovery = activeCoordState;
+    } else {
+      for (const agent of allTreeAgents) {
+        if (agent.handoffTo && liveMap.has(agent.handoffTo)) continue;
+        const st = recoveryStates.get(agent.id);
+        if (st && st.phase !== "handed_off") {
+          recovery = st;
+          break;
+        }
+      }
+    }
+  }
+  if (recovery?.phase === "cooldown_exhausted" && attentionCount === 0) {
+    attentionCount += 1;
+  }
+
   return {
-    rootAgentId: root.id,
-    workspaceId: root.workspaceId,
+    rootAgentId: activeRoot.id,
+    workspaceId: activeRoot.workspaceId,
     title:
-      root.title ||
+      activeRoot.title ||
+      lineage[0]?.title ||
       (lang === "zh" ? "团队协作对话" : "Team Collaboration Session"),
-    cwd: root.cwd,
+    cwd: activeRoot.cwd,
     isTeamChat,
     totalAgents: allTreeAgents.length,
     runningCount,
     attentionCount,
     layers,
-    createdAt: root.createdAt,
+    ...(recovery ? { recovery } : {}),
+    createdAt: earliestCreated,
     updatedAt: latestUpdated,
   };
 }
@@ -1093,12 +1607,13 @@ export function buildConversationGraphFromMap(
     workspaceId?: string;
     language?: UiLanguage;
   },
+  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>,
 ): ConversationGraphPayloadDto {
   const lang = input.language ?? "en";
 
   let rootId: string | null = null;
   if (input.agentId && liveMap.has(input.agentId)) {
-    const candidateRootId = resolveRootAgentId(input.agentId, liveMap);
+    const candidateRootId = resolveCanonicalRootId(input.agentId, liveMap);
     const focusedAgent = liveMap.get(input.agentId);
     const candidateRoot = liveMap.get(candidateRootId);
     if (
@@ -1110,6 +1625,7 @@ export function buildConversationGraphFromMap(
     }
   }
   if (!rootId && input.workspaceId) {
+    const seenRoots = new Set<string>();
     const candidates = [...liveMap.values()]
       .filter(
         (a) =>
@@ -1118,13 +1634,19 @@ export function buildConversationGraphFromMap(
           a.workspaceId === input.workspaceId &&
           (!a.parentAgentId || !liveMap.has(a.parentAgentId)),
       )
-      .map((a) => buildAgentTree(a.id, liveMap, lang))
-      .filter((t): t is AgentTreeSnapshotDto =>
-        Boolean(t && (t.isTeamChat || t.totalAgents > 1)),
-      )
+      .map((a) => resolveCanonicalRootId(a.id, liveMap))
+      .filter((id) => {
+        if (seenRoots.has(id)) return false;
+        seenRoots.add(id);
+        return true;
+      })
+      .map((id) => buildAgentTree(id, liveMap, lang, recoveryStates))
+      .filter((t): t is AgentTreeSnapshotDto => Boolean(t && t.isTeamChat))
       .sort((a, b) => {
-        const aLive = a.runningCount + a.attentionCount > 0 ? 1 : 0;
-        const bLive = b.runningCount + b.attentionCount > 0 ? 1 : 0;
+        const aLive =
+          a.runningCount + a.attentionCount > 0 || Boolean(a.recovery) ? 1 : 0;
+        const bLive =
+          b.runningCount + b.attentionCount > 0 || Boolean(b.recovery) ? 1 : 0;
         if (aLive !== bLive) return bLive - aLive;
         return b.updatedAt.localeCompare(a.updatedAt);
       });
@@ -1140,8 +1662,8 @@ export function buildConversationGraphFromMap(
     };
   }
 
-  const tree = buildAgentTree(rootId, liveMap, lang);
-  if (!tree || (!tree.isTeamChat && tree.totalAgents <= 1)) {
+  const tree = buildAgentTree(rootId, liveMap, lang, recoveryStates);
+  if (!tree || !tree.isTeamChat) {
     return {
       workspaceId: tree?.workspaceId ?? input.workspaceId ?? null,
       viewerAgentId: input.agentId ?? null,
@@ -1153,7 +1675,7 @@ export function buildConversationGraphFromMap(
   return {
     workspaceId: tree.workspaceId ?? input.workspaceId ?? null,
     viewerAgentId: input.agentId ?? null,
-    rootAgentId: rootId,
+    rootAgentId: tree.rootAgentId,
     tree,
   };
 }
@@ -1165,31 +1687,46 @@ export async function buildConversationGraph(
     workspaceId?: string;
     language?: UiLanguage;
   },
+  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>,
 ): Promise<ConversationGraphPayloadDto> {
   const liveMap = await fetchLiveAgentMap(paseo);
-  return buildConversationGraphFromMap(liveMap, input);
+  return buildConversationGraphFromMap(liveMap, input, recoveryStates);
 }
 
 export function listActiveTreesFromMap(
   liveMap: Map<string, LiveAgentRecord>,
-  options?: { language?: UiLanguage },
+  options?: {
+    language?: UiLanguage;
+    recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>;
+  },
 ): AgentTreeSnapshotDto[] {
   const lang = options?.language ?? "en";
   const trees: AgentTreeSnapshotDto[] = [];
+  const seenCanonicalRoots = new Set<string>();
 
   for (const agent of liveMap.values()) {
     if (agent.background || agent.archivedAt) continue;
     if (agent.parentAgentId && liveMap.has(agent.parentAgentId)) continue;
-    const tree = buildAgentTree(agent.id, liveMap, lang);
+    const canonicalRootId = resolveCanonicalRootId(agent.id, liveMap);
+    if (seenCanonicalRoots.has(canonicalRootId)) continue;
+    seenCanonicalRoots.add(canonicalRootId);
+    const tree = buildAgentTree(
+      canonicalRootId,
+      liveMap,
+      lang,
+      options?.recoveryStates,
+    );
     if (!tree) continue;
-    if (tree.isTeamChat || tree.totalAgents > 1) {
+    if (tree.isTeamChat) {
       trees.push(tree);
     }
   }
 
   trees.sort((a, b) => {
-    const aLive = a.runningCount + a.attentionCount > 0 ? 1 : 0;
-    const bLive = b.runningCount + b.attentionCount > 0 ? 1 : 0;
+    const aLive =
+      a.runningCount + a.attentionCount > 0 || Boolean(a.recovery) ? 1 : 0;
+    const bLive =
+      b.runningCount + b.attentionCount > 0 || Boolean(b.recovery) ? 1 : 0;
     if (aLive !== bLive) return bLive - aLive;
     if (aLive === 1) {
       // Keep running sessions in a stable order so frequent stream updates
@@ -1206,7 +1743,10 @@ export function listActiveTreesFromMap(
 
 export async function listActiveTrees(
   paseo: PaseoApi,
-  options?: { language?: UiLanguage },
+  options?: {
+    language?: UiLanguage;
+    recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>;
+  },
 ): Promise<AgentTreeSnapshotDto[]> {
   const liveMap = await fetchLiveAgentMap(paseo);
   return listActiveTreesFromMap(liveMap, options);

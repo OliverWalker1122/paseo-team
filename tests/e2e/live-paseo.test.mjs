@@ -111,14 +111,17 @@ test(
     const probeFile = path.join(cwd, `.paseo-team-l3-${Date.now()}.txt`);
     writeFileSync(probeFile, "before=v7\n", "utf8");
 
+    const e2eProvider = process.env.PASEO_E2E_PROVIDER?.trim() || "claude";
+    const e2eModel = process.env.PASEO_E2E_MODEL?.trim();
+
     let coordId = null;
     const spawnedIds = [];
     try {
       const created = await client.createAgent({
         workspaceId,
         config: {
-          provider: "claude",
-          model: "claude-opus-5-5",
+          provider: e2eProvider,
+          ...(e2eModel ? { model: e2eModel } : {}),
           cwd,
           modeId: "auto",
           thinkingOptionId: "high",

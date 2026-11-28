@@ -9,6 +9,11 @@ import { useMemo, useState } from "react";
 import { TeamComposerToggle } from "./client/composer-item.tsx";
 import { registerTeamComposerPills } from "./client/composer-pill.tsx";
 import {
+  COORDINATOR_HANDOFF_TIMELINE_KIND,
+  CoordinatorHandoffTimelineDataSchema,
+  createCoordinatorHandoffCard,
+} from "./client/HandoffTimelineItem.tsx";
+import {
   KICKOFF_TIMELINE_KIND,
   kickoffTimelineDataSchema,
   parseKickoffMessage,
@@ -18,12 +23,14 @@ import { hostTitles as titles, useUiLanguage } from "./client/locale.ts";
 import { SettingsTeamConfigSurface } from "./client/TeamConfigScreen.tsx";
 import {
   AgentConversationGraphPanel,
+  ConversationTeamScreen,
   focusWorkspaceGraphAgent,
   GlobalTeamGraphScreen,
   WorkspaceConversationGraphPanel,
 } from "./client/TeamGraphPanel.tsx";
 import {
   type AgentTreeSnapshotDto,
+  handoffCoordinatorRpc,
   startTeamTaskRpc,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
@@ -57,6 +64,15 @@ function TeamWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   if (!tree) return null;
   const t = UI_TEXT[lang];
 
+  if (tree.recovery?.phase === "waiting_reset") {
+    return (
+      <WorkspaceRowBadge
+        icon="Clock"
+        label={t.statusWaitingReset}
+        tone="warning"
+      />
+    );
+  }
   if (tree.attentionCount > 0) {
     return (
       <WorkspaceRowBadge
@@ -86,6 +102,14 @@ export default function contribute(client: PluginClientContext) {
       id: "team-center",
       title: titles.message("team"),
       Component: GlobalTeamGraphScreen,
+    }),
+  );
+
+  cleanups.push(
+    client.addScreen({
+      id: "team-conversation",
+      title: titles.message("teamGraph"),
+      Component: ConversationTeamScreen,
     }),
   );
 
@@ -179,6 +203,33 @@ export default function contribute(client: PluginClientContext) {
         Component: TeamKickoffBubble,
       }),
     );
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
+        version: 1,
+        schema: CoordinatorHandoffTimelineDataSchema,
+        Component: createCoordinatorHandoffCard({
+          onOpenTeamGraph(workspaceId, targetAgentId) {
+            if (typeof client.openScreen === "function") {
+              client.openScreen({
+                screenId: "team-conversation",
+                params: { workspaceId, agentId: targetAgentId },
+              });
+              return;
+            }
+            if (supportsAgentPanel) {
+              client.openPanel("team-agent-graph", {
+                workspaceId,
+                agentId: targetAgentId,
+              });
+            } else {
+              focusWorkspaceGraphAgent(workspaceId, targetAgentId);
+              client.openPanel("team-graph", { workspaceId });
+            }
+          },
+        }),
+      }),
+    );
   }
 
   cleanups.push(
@@ -188,13 +239,37 @@ export default function contribute(client: PluginClientContext) {
       icon: "Users",
       keywords: ["team", "graph", "pipeline", "agents", "subagents", "状态图"],
       context: "agent",
-      onSelect({ workspace, agent, openPanel }) {
-        if (supportsAgentPanel) {
-          openPanel("team-agent-graph");
-        } else {
-          focusWorkspaceGraphAgent(workspace.id, agent.id);
-          openPanel("team-graph");
-        }
+      onSelect({ workspace, agent, openScreen }) {
+        openScreen({
+          screenId: "team-conversation",
+          params: { workspaceId: workspace.id, agentId: agent.id },
+        });
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "handoff-team-coordinator",
+      title: titles.message("handoffCoordinator"),
+      icon: "ArrowRightLeft",
+      keywords: [
+        "team",
+        "handoff",
+        "switch",
+        "coordinator",
+        "fallback",
+        "quota",
+        "切换主控",
+        "交接",
+      ],
+      context: "agent",
+      async onSelect({ workspace, agent, rpc, openScreen }) {
+        const res = await rpc(handoffCoordinatorRpc, { agentId: agent.id });
+        openScreen({
+          screenId: "team-conversation",
+          params: { workspaceId: workspace.id, agentId: res.toAgentId },
+        });
       },
     }),
   );
@@ -216,10 +291,10 @@ export default function contribute(client: PluginClientContext) {
     client.addSlashCommand({
       name: "paseo-team",
       description:
-        "Start a team session with this chat as coordinator, or open setup (setup) / the team graph (status)",
-      argumentHint: '[setup | status | task goal (e.g. "with review")]',
+        "Start a team session with this chat as coordinator, switch coordinator (handoff), or open setup / team graph",
+      argumentHint: "[setup | status | handoff [provider/model] | task goal]",
       context: "agent",
-      async onSubmit({ args, workspace, agent, rpc, openPanel, openScreen }) {
+      async onSubmit({ args, workspace, agent, rpc, openScreen }) {
         const trimmed = args.trim();
         if (trimmed === "setup" || trimmed === "config") {
           openScreen({
@@ -229,12 +304,22 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
         if (!trimmed || trimmed === "status" || trimmed === "graph") {
-          if (supportsAgentPanel) {
-            openPanel("team-agent-graph");
-          } else {
-            focusWorkspaceGraphAgent(workspace.id, agent.id);
-            openPanel("team-graph");
-          }
+          openScreen({
+            screenId: "team-conversation",
+            params: { workspaceId: workspace.id, agentId: agent.id },
+          });
+          return;
+        }
+        const handoffMatch = /^handoff(?:\s+(\S+))?$/i.exec(trimmed);
+        if (handoffMatch) {
+          const res = await rpc(handoffCoordinatorRpc, {
+            agentId: agent.id,
+            ...(handoffMatch[1] ? { targetModel: handoffMatch[1] } : {}),
+          });
+          openScreen({
+            screenId: "team-conversation",
+            params: { workspaceId: workspace.id, agentId: res.toAgentId },
+          });
           return;
         }
         await rpc(startTeamTaskRpc, {
@@ -243,9 +328,6 @@ export default function contribute(client: PluginClientContext) {
           agentId: agent.id,
           rawArgs: trimmed,
         });
-        if (!supportsAgentPanel) {
-          focusWorkspaceGraphAgent(workspace.id, agent.id);
-        }
       },
     }),
   );

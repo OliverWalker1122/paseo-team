@@ -10,11 +10,14 @@ import contribute, {
 import { saveConfig } from "../server/config-store.ts";
 import { COORDINATOR_ROSTER_HINT } from "../server/prompts.ts";
 import {
+  controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
+  handoffCoordinatorRpc,
   saveConfigRpc,
   startTeamTaskRpc,
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
-  TEAM_PERSPECTIVE_LABEL_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
   watchActiveTreesSubscription,
@@ -63,7 +66,11 @@ function createServerHarness(t: test.TestContext) {
   const hooks = new Map<string, HookHandler>();
   const rpcs = new Map<string, RpcHandler>();
   const sentMessages: Array<{ agentId: string; text: string }> = [];
-  const permissionResponses: Array<{ agentId: string; requestId: string }> = [];
+  const permissionResponses: Array<{
+    agentId: string;
+    requestId: string;
+    behavior?: string;
+  }> = [];
   const agentDirectory = new Map<string, Record<string, unknown>>();
   const subCallbacks: Array<() => void> = [];
   let streamReleased = 0;
@@ -180,8 +187,17 @@ function createServerHarness(t: test.TestContext) {
           async send(text: string) {
             sentMessages.push({ agentId, text });
           },
-          async respondToPermission(opts: { requestId: string }) {
-            permissionResponses.push({ agentId, requestId: opts.requestId });
+          async respondToPermission(opts: {
+            requestId: string;
+            response?: { behavior?: string };
+          }) {
+            permissionResponses.push({
+              agentId,
+              requestId: opts.requestId,
+              ...(opts.response?.behavior
+                ? { behavior: opts.response.behavior }
+                : {}),
+            });
           },
         };
       },
@@ -240,12 +256,18 @@ function createServerHarness(t: test.TestContext) {
   };
 }
 
-test("v7 server registers only 2 minimal hooks (zero state-machine observers)", (t) => {
+test("v7 server registers coordinator & failover lifecycle hooks and RPCs", (t) => {
   const h = createServerHarness(t);
   assert.deepEqual([...h.hooks.keys()].sort(), [
+    "agent.archive.after",
+    "agent.close.after",
     "agent.open.before",
     "agent.permission.before",
+    "agent.turn.after",
+    "agent.turn.before",
   ]);
+  assert.ok(h.rpcs.has(handoffCoordinatorRpc.name));
+  assert.ok(h.rpcs.has(controlCoordinatorRecoveryRpc.name));
   assert.equal(
     extractToolName({ toolName: "paseo_team_roster" }),
     "paseo_team_roster",
@@ -320,12 +342,19 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   );
 
   // 3. New Workspace chat with composer Team toggle ON gets FULL protocol + exact role models immediately on Turn 1!
+  h.agentDirectory.set("nw-team-1", {
+    id: "nw-team-1",
+    workspaceId: "wks_main",
+    cwd: h.workspaceDir,
+    title: "实现用户偏好设置",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
   const toggleOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
       agentId: "nw-team-1",
       provider: "claude",
-      title: "设置里可以改变组件的透明度",
+      title: "实现用户偏好设置",
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
@@ -334,11 +363,14 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   assert.match(toggleOut.appendSystemPrompt[0], /claude\/claude-opus-5-5/);
   assert.match(toggleOut.appendSystemPrompt[0], /codex\/gpt-6\.2-astra/);
 
-  // 4. Same-workspace non-team subagent gets undefined; cross-workspace root spawn gets roster tool!
+  // 4. Same-workspace non-team subagents stay untouched (even if titled "Developer:" or "Advisor:"!),
+  //    while cross-workspace root spawns get the roster tool.
   h.agentDirectory.set("normal-1", {
     id: "normal-1",
     workspaceId: "wks_main",
     cwd: h.workspaceDir,
+    title: "普通问题",
+    metadata: {},
   });
   assert.equal(
     await h.invokeHook("agent.open.before", {
@@ -352,13 +384,37 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
     }),
     undefined,
   );
+  assert.equal(
+    await h.invokeHook("agent.open.before", {
+      request: {
+        ...baseReq,
+        agentId: "non-team-dev-title",
+        provider: "claude",
+        title: "Developer: unrelated helper",
+        labels: { "paseo.parent-agent-id": "normal-1" },
+      },
+    }),
+    undefined,
+  );
+  assert.equal(
+    await h.invokeHook("agent.open.before", {
+      request: {
+        ...baseReq,
+        agentId: "non-team-advisor",
+        provider: "codex",
+        title: "Advisor: second opinion",
+        labels: { "paseo.parent-agent-id": "normal-1" },
+      },
+    }),
+    undefined,
+  );
   const crossWsOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
       agentId: "worktree-coord",
       workspaceId: "wks_worktree_new",
       provider: "claude",
-      title: "团队协调：自定义透明度",
+      title: "团队协调：用户偏好设置",
       labels: { "paseo.parent-agent-id": "normal-1" },
     },
   })) as { tools: Array<{ name: string }> };
@@ -376,7 +432,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       ...baseReq,
       agentId: "sub-dev",
       provider: "antigravity",
-      title: "实现透明度滑块",
+      title: "实现用户偏好设置",
       labels: {
         "paseo.parent-agent-id": "nw-team-1",
         [TEAM_ROLE_LABEL_KEY]: "developer",
@@ -392,20 +448,32 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
     true,
   );
 
+  // Title-prefix fallback STILL works when the parent session IS an active Team chat
+  h.agentDirectory.set("sub-title-dev", { id: "sub-title-dev", metadata: {} });
+  const titleDevOut = (await h.invokeHook("agent.open.before", {
+    request: {
+      ...baseReq,
+      agentId: "sub-title-dev",
+      provider: "antigravity",
+      title: "Developer: fallback title match",
+      labels: { "paseo.parent-agent-id": "nw-team-1" },
+    },
+  })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
+  assert.match(titleDevOut.appendSystemPrompt[0], /Developer Guide/);
+
   const revOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
       agentId: "sub-rev",
       provider: "codex",
-      title: "Review opacity slider",
+      title: "Review preference persistence",
       labels: {
         "paseo.parent-agent-id": "nw-team-1",
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-        [TEAM_PERSPECTIVE_LABEL_KEY]: "arch-simplicity",
       },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(revOut.appendSystemPrompt[0], /Architecture & Simplicity/);
+  assert.match(revOut.appendSystemPrompt[0], /independent full-scope/i);
   assert.deepEqual(revOut.tools, []);
 });
 
@@ -449,7 +517,7 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
     agent: {
       id: "coord-1",
       parentAgentId: null,
-      title: "透明度",
+      title: "用户偏好设置",
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
     request: {
@@ -463,7 +531,7 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
     agent: {
       id: "coord-1",
       parentAgentId: null,
-      title: "透明度",
+      title: "用户偏好设置",
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
     request: {
@@ -474,8 +542,146 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
     },
   });
   assert.deepEqual(h.permissionResponses, [
-    { agentId: "coord-1", requestId: "perm-1" },
+    { agentId: "coord-1", requestId: "perm-1", behavior: "allow" },
   ]);
+
+  // Superseded coordinator (left visible in place after handoff) is actively denied tool permissions
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-old",
+      parentAgentId: null,
+      title: "用户偏好设置",
+      metadata: {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_HANDOFF_TO_METADATA_KEY]: "coord-new",
+      },
+    },
+    request: {
+      id: "perm-old-create",
+      kind: "tool",
+      toolName: "mcp__paseo__create_agent",
+      actions: [{ id: "deny-once", behavior: "deny" }],
+    },
+  });
+  assert.deepEqual(h.permissionResponses.at(-1), {
+    agentId: "coord-old",
+    requestId: "perm-old-create",
+    behavior: "deny",
+  });
+
+  // Superseded coordinator also receives read-only notice on reopen; backup coordinator restores saved directives
+  saveConfig({
+    schemaVersion: 5,
+    default: "标准",
+    teams: { 标准: samplePreset },
+    projects: {},
+  });
+  const supersededOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "coord-old",
+      workspaceId: "wks_main",
+      cwd: h.workspaceDir,
+      provider: "claude",
+      reason: "resume",
+      purpose: "interactive",
+      title: "用户偏好设置",
+      background: false,
+      labels: {},
+      metadata: {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_HANDOFF_TO_METADATA_KEY]: "coord-new",
+      },
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+      mcpServers: {},
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(supersededOpen.appendSystemPrompt[0], /coord-new/);
+
+  const backupOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "coord-new",
+      workspaceId: "wks_main",
+      cwd: h.workspaceDir,
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      title: "用户偏好设置",
+      background: false,
+      labels: {},
+      metadata: {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_DIRECTIVES_METADATA_KEY]: { skipReview: true },
+      },
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+      mcpServers: {},
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(backupOpen.appendSystemPrompt[0], /免审/);
+
+  const backupDirectivesOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "coord-new-2",
+      workspaceId: "wks_main",
+      cwd: h.workspaceDir,
+      provider: "codex",
+      reason: "create",
+      purpose: "interactive",
+      title: "用户偏好设置",
+      background: false,
+      labels: {},
+      metadata: {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_DIRECTIVES_METADATA_KEY]: {
+          codeReviewerCount: 1,
+          parallelDevelopers: 2,
+        },
+      },
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+      mcpServers: {},
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(backupDirectivesOpen.appendSystemPrompt[0], /Code Reviewer #1/);
+  assert.doesNotMatch(
+    backupDirectivesOpen.appendSystemPrompt[0],
+    /Code Reviewer #2/,
+  );
+  assert.match(
+    backupDirectivesOpen.appendSystemPrompt[0],
+    /2 路并行 Developer/,
+  );
+
+  // Superseded subagent left visible in place ALSO receives read-only notice on reopen
+  const supersededSubOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "dev-old",
+      workspaceId: "wks_main",
+      cwd: h.workspaceDir,
+      provider: "claude",
+      reason: "resume",
+      purpose: "interactive",
+      title: "Developer: 用户偏好设置",
+      background: false,
+      labels: {
+        "paseo.parent-agent-id": "coord-new",
+        [TEAM_ROLE_LABEL_KEY]: "developer",
+      },
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_HANDOFF_TO_METADATA_KEY]: "dev-backup",
+      },
+      appendSystemPrompt: [],
+      tools: [],
+      env: {},
+      mcpServers: {},
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(supersededSubOpen.appendSystemPrompt[0], /dev-backup/);
 });
 
 test("config RPCs, startTeamTaskRpc, and live Paseo graph subscriptions work end-to-end", async (t) => {
@@ -511,7 +717,7 @@ test("config RPCs, startTeamTaskRpc, and live Paseo graph subscriptions work end
     cwd: h.workspaceDir,
     workspaceId: "wks_1",
     agentId: "chat-1",
-    rawArgs: "实现透明度滑块",
+    rawArgs: "实现用户偏好设置",
     language: "zh",
   });
   assert.equal(h.sentMessages.length, 1);

@@ -8,7 +8,9 @@ Slim single-source-of-truth rewrite backed directly by Paseo's native agent tree
 
 ### Added
 
-- **Composer Team mode toggle**: one-click `Users` toggle across New Workspace, draft chats, and existing chats (replaces the earlier `Workflow` icon so it never collides with Ultracode).
+- **Composer Team mode toggle**: one-click `Users` toggle across New Workspace, draft chats, and existing chats.
+- **Unlimited independent full-scope Reviewers & parallel Developers**: dynamically add/remove Code and Plan Reviewers with per-task count overrides, and split disjoint modules across parallel Developers sharing one model spec (`paseo-team.scope` / `paseo-team.wave`).
+- **Cross-provider quota failover & session-preserving handoff**: per-role collapsible backup models (Coordinator, Developer, Expert, Reviewers), optional wait-for-reset auto-resume, in-flight subagent callback bridging, and read-only superseded tabs preserved in place without archiving.
 - **Per-role permission mode configuration**: choose provider-specific permission modes (`auto`, `full-access`, `bypassPermissions`, etc.) alongside model and reasoning effort for every role in **Team → Setup**.
 - **Running / History split views**: sidebar **Team** screen defaults to **Running** sessions (with a top horizontal switcher when multiple teams run) and lists idle sessions under **History** with click-to-expand inline DAGs.
 - **Terminal DAG node & subagent completion badges**: finished subagents display **Done** (`已完成`), and completed rounds end with a clickable **Round complete** (`本轮已收口`) node linking straight back to the Coordinator chat.
@@ -17,7 +19,7 @@ Slim single-source-of-truth rewrite backed directly by Paseo's native agent tree
 
 ### Changed
 
-- **Slim 2-hook server architecture**: reduced server hooks to `agent.open.before` (Turn-1 direct roster + protocol injection when Team mode is enabled, concise subagent guides with zero custom tools, read-only `paseo_team_roster` fallback) and `agent.permission.before`.
+- **Strict Team session isolation & clean prompt boundaries**: Team hooks, graph views, badges, and composer pills scope strictly to Team sessions without touching non-team chats or independent Paseo skills; prompts stay focused on multi-agent collaboration protocols (while allowing temporary `/tmp` verification scripts by Coordinator, Expert, and Reviewers without modifying repo source files).
 - **Redesigned Team UI & pure localized labels**: unified tab/button naming to **Team** (`团队`), widened high-contrast DAG node cards, added a dedicated top toolbar with clear **Back to main chat** / **Setup** buttons, expanded **Complex tasks** permanently in setup, and removed mixed English/Chinese labels in Chinese UI.
 - **Coordinator token & context discipline**: preserved Coordinator's architecture and root-cause role in `simple` mode while guiding parallel read-only lookups, avoiding redundant `get_agent_activity` / huge full `git diff` dumps, and avoiding legacy state paths.
 
