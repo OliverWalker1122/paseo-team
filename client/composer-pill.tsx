@@ -108,8 +108,11 @@ export function registerTeamComposerPills(
   };
 
   const syncAllPills = () => {
-    for (const [agentId, info] of agents.entries()) {
-      if (info.background || !info.workspaceId) continue;
+    // Use Map.prototype.forEach (per-call function scope) instead of `for (const ... of ...)`
+    // because Paseo evaluates plugin client bundles directly on Hermes (Android/iOS), where
+    // `for..of` const bindings are shared across iterations and corrupt deferred `onPress` closures.
+    agents.forEach((info, agentId) => {
+      if (info.background || !info.workspaceId) return;
       const label = computeLabelForAgent(agentId);
       const existing = pills.get(agentId);
       if (!label) {
@@ -117,17 +120,19 @@ export function registerTeamComposerPills(
           existing.remove();
           pills.delete(agentId);
         }
-        continue;
+        return;
       }
       if (existing) {
         existing.update({ label, title: label });
       } else {
+        const pillAgentId = agentId;
+        const fallbackWorkspaceId = info.workspaceId;
         pills.set(
-          agentId,
+          pillAgentId,
           client.addComposerPill({
             id: "paseo-team-flow",
-            workspaceId: info.workspaceId,
-            agentId,
+            workspaceId: fallbackWorkspaceId,
+            agentId: pillAgentId,
             button: {
               title: label,
               icon: "Users",
@@ -136,13 +141,13 @@ export function registerTeamComposerPills(
                 kind: "action",
                 onPress() {
                   const targetWsId =
-                    agents.get(agentId)?.workspaceId ?? info.workspaceId;
+                    agents.get(pillAgentId)?.workspaceId ?? fallbackWorkspaceId;
                   if (typeof client.openScreen === "function") {
                     client.openScreen({
                       screenId: "team-conversation",
                       params: {
                         workspaceId: targetWsId,
-                        agentId,
+                        agentId: pillAgentId,
                       },
                     });
                     return;
@@ -150,10 +155,10 @@ export function registerTeamComposerPills(
                   if (useAgentPanel) {
                     client.openPanel("team-agent-graph", {
                       workspaceId: targetWsId,
-                      agentId,
+                      agentId: pillAgentId,
                     });
                   } else {
-                    focusWorkspaceGraphAgent(targetWsId, agentId);
+                    focusWorkspaceGraphAgent(targetWsId, pillAgentId);
                     client.openPanel("team-graph", {
                       workspaceId: targetWsId,
                     });
@@ -164,7 +169,7 @@ export function registerTeamComposerPills(
           }),
         );
       }
-    }
+    });
   };
 
   const removeAll = () => {

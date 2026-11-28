@@ -757,6 +757,47 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     agentId: "team-root",
   });
 
+  // Hermes (Android/iOS) shares `for..of` const bindings across iterations in eval'd
+  // plugin bundles; ensure trailing non-team agents in a snapshot never corrupt an
+  // earlier team agent's composer pill onPress target, and guard syncAllPills statically.
+  mock.pushAgentSnapshot([
+    {
+      id: "team-root",
+      workspaceId: "wks_demo",
+      title: "主任务",
+      status: "idle",
+      metadata: { "paseo-team.enabled": true },
+    },
+    {
+      id: "team-dev",
+      workspaceId: "wks_demo",
+      labels: {
+        "paseo.parent-agent-id": "team-root",
+        "paseo-team.role": "developer",
+      },
+      status: "running",
+      metadata: { "paseo-team.subagent": true },
+    },
+    {
+      id: "tail-non-team",
+      workspaceId: "wks_tail",
+      title: "普通历史对话",
+      status: "idle",
+      metadata: {},
+    },
+  ]);
+  mock.pills.get("team-root")!.onPress();
+  assert.deepEqual(mock.openedScreens.at(-1)?.params, {
+    workspaceId: "wks_demo",
+    agentId: "team-root",
+  });
+  const pillSrc = readFileSync(
+    fileURLToPath(new URL("../client/composer-pill.tsx", import.meta.url)),
+    "utf8",
+  );
+  assert.match(pillSrc, /agents\.forEach\(\(info,\s*agentId\)\s*=>/);
+  assert.doesNotMatch(pillSrc, /for\s*\(\s*const\s*\[\s*agentId/);
+
   mock.pushAgentRemove("team-dev");
   assert.equal(mock.pills.get("team-root")?.label, "团队");
 
