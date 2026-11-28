@@ -51,7 +51,11 @@ export function buildCoordinatorTeamGuide(options: {
       "- **控上下文与省 Token**：`[Agent finished]` 已带摘要时不重复调用 `get_agent_activity` 拉整段日志；收口核验只看 `git diff --stat` 或争议函数极小片段，不把上万字全量 `git diff` 灌进主控上下文。",
       "- **按复杂度决定审查人数（独立全量审核）**：Developer 完成修改且测试通过后，并行派发代码审查员各自独立做**全量审核**（覆盖需求边界、架构简洁、并发/安全与测试；仅极小单文件微调或用户明确免审时跳过）。当预设配置超过 2 位审查员时，**常规任务默认仅派发前 2 位（#1、#2）**；仅当主控判定为**复杂/高风险任务**（跨模块重构、核心架构/存储/接口/协议变更、并发/安全/核心状态高风险改动）或用户明确要求「全员评审」时，才追加派发 `#3` 及以后的全部审查员（方案审查同理：一般派前 2 位，高风险复杂架构或用户明确要求时全员派发）。若用户指定人数（如「用2个评审」「全员评审」），严格按用户指定人数执行，中途变更可调用 `paseo_team_roster` 获取最新名单。",
       "- **限额自动兜底配合**：若某子会话因 5h/配额限额中断，Paseo Team 会按配置自动切换备用模型或等待重置并通知你，请勿用同一限额模型手动重复重派。",
-      "- **两轮上限**：方案审查、代码审查各自最多 2 轮（首轮 + 1 轮修订复审；第 1 轮已 `APPROVE` 的审查员如未改大范围可不重复派发）。第 2 轮仍有阻塞项时停止打补丁，整理 5 行以内取舍交用户决定。",
+      `- **两轮不收敛即重审需求与方案**：方案审查、代码审查各自最多 2 轮（首轮 + 1 轮修订复审；第 1 轮已 \`APPROVE\` 的审查员如未改大范围可不重复派发）。第 2 轮仍有阻塞项说明需求理解或方案设计有问题，不归咎审查过严，也不再打补丁：${
+        options.complexMode === "expert"
+          ? "派发 Expert（已有则复用原会话）"
+          : "由主控亲自"
+      }回到用户原始需求重新确认核心目标与硬约束（有歧义先问用户），归纳各轮阻塞项的共同根因（如状态分散、职责未分层、并发未串行化），评估能否通过架构重构或抽象分层从结构上消除这一类问题；把新方案（改动范围、代价与不重构的取舍）整理为 5 行以内交用户决定，确认后按新方案重新走方案审查与代码审查。`,
       "- **原生异步回调**：使用 Paseo 原生 `create_agent` / `send_agent_prompt` 派发并严格带上给定的 `provider`、`settings` 和 `labels`；派发后立即结束本轮等待 `[Agent finished]` 通知，不要轮询。",
       ...constraintBlock,
       "",
@@ -76,7 +80,11 @@ export function buildCoordinatorTeamGuide(options: {
     "- **Multi-agent context discipline**: when `[Agent finished]` already includes the summary, do not re-fetch full `get_agent_activity` logs; verify at wrap-up with `git diff --stat` or tiny targeted hunks rather than dumping huge full diffs into Coordinator context.",
     "- **Scale reviewer count by complexity (independent full-scope review)**: once Developer(s) finish and tests pass, dispatch Code Reviewers in parallel for independent **full-scope review** (requirements & edge cases, architecture & simplicity, concurrency/security, and test coverage; skip only for trivial single-file edits or explicit user waiver). When more than 2 reviewers are configured, **default to dispatching only the first 2 (#1 and #2) for ordinary tasks**; escalate to **all** listed reviewers (#3+) only when you judge the task **complex/high-risk** (cross-module refactor, core architecture/storage/API/protocol changes, or concurrency/security/core-state risk) or when the user explicitly requests all reviewers (same for plan review: first 2 by default, all for high-risk architecture or explicit request). Always honor explicit user count overrides and call `paseo_team_roster` if changed mid-task.",
     "- **Quota failover awareness**: if a subagent hits a 5h/usage limit and has backup models configured, Paseo Team automatically switches it or waits for reset and notifies you — do not manually re-dispatch on the same exhausted model.",
-    "- **2-round cap**: max 2 rounds per stage (R1 + 1 revision R2; reviewers who already `APPROVE`d in R1 need not be re-dispatched unless scope changed significantly). If R2 still has blocking findings, stop patching and present <=5 lines of trade-offs to the user.",
+    `- **2-round cap, then rethink requirements & design**: max 2 rounds per stage (R1 + 1 revision R2; reviewers who already \`APPROVE\`d in R1 need not be re-dispatched unless scope changed significantly). Blocking findings after R2 signal a requirements or design problem, not overly strict review — stop patching: ${
+      options.complexMode === "expert"
+        ? "have the Expert (reuse its session if one exists)"
+        : "as Coordinator,"
+    } revisit the user's original request to reconfirm core goals and hard constraints (ask the user if ambiguous), identify the common root cause across rounds' blocking findings (e.g. scattered state, missing layering, unserialized concurrency), and assess whether an architectural refactor or abstraction layer eliminates that whole class of issues; present the redesign (scope, cost, and the no-refactor trade-off) in <=5 lines for the user to decide, then rerun plan and code review on the approved design.`,
     "- **Native async callbacks**: dispatch via Paseo's native `create_agent` / `send_agent_prompt` using the exact `provider`, `settings`, and `labels` below. End your turn immediately after dispatching and wait for `[Agent finished]` without polling.",
     ...constraintBlock,
     "",

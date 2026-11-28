@@ -90,6 +90,17 @@ test("coordinator guide and kickoff prompt use zero state-machine tools and embe
           ? /常规任务默认仅派发前 2 位/
           : /default to dispatching only the first 2/i,
       );
+      // Non-convergence after 2 rounds triggers requirement & design rethink, not more patching
+      assert.match(
+        guide,
+        lang === "zh"
+          ? /两轮不收敛即重审需求与方案[\s\S]*抽象分层/
+          : /rethink requirements & design[\s\S]*abstraction layer/,
+      );
+      assert.match(
+        guide,
+        complexMode === "expert" ? /Expert/ : /主控亲自|as Coordinator/,
+      );
       // Must NOT mention deleted v6 state-machine tools or actions.
       assert.doesNotMatch(guide, /set_route|task\.json|paseo_team\(/);
 
