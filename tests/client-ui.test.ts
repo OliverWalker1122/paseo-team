@@ -1288,6 +1288,31 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.match(emptyWsText, /当前对话还没有团队会话或子会话/);
   assert.doesNotMatch(emptyWsText, /返回主对话/);
 
+  // ConversationTeamScreen opened with only agentId (empty workspaceId on mobile route)
+  // MUST accept the server event whose workspaceId is resolved from the agent!
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: ConversationTeamScreen,
+    props: {
+      theme: THEME,
+      layout: { compact: true, platform: "android" },
+      params: { agentId: "coord-1" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_demo",
+    viewerAgentId: "coord-1",
+    rootAgentId: "coord-1",
+    tree: sampleTree(),
+  });
+  uiSandbox.renderer.rerender();
+  assert.match(collectText(uiSandbox.renderer.root), /实现用户偏好设置/);
+  assert.match(collectText(uiSandbox.renderer.root), /开发实现/);
+
   // 2. Global Team Screen: BOTH Running and History tabs use the same vertical click-to-expand list UI
   uiSandbox.renderer.unmount();
   uiSandbox.renderer.render({

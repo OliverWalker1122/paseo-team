@@ -22,7 +22,7 @@ import {
   buildConfigBundle,
   buildConversationGraphFromMap,
   createRosterTool,
-  fetchLiveAgentMap,
+  fetchLiveAgentMapOrNull,
   inferTeamRole,
   listActiveTreesFromMap,
   type LiveAgentRecord,
@@ -151,8 +151,8 @@ function createLiveAgentHubManager() {
     if (needsReconcile && !hub.reconcileTimer) {
       const timer = setInterval(() => {
         if (hub.disposed || hub.listeners.size === 0) return;
-        void fetchLiveAgentMap(paseo).then((fresh) => {
-          if (hub.disposed) return;
+        void fetchLiveAgentMapOrNull(paseo).then((fresh) => {
+          if (hub.disposed || !fresh) return;
           hub.liveMap = fresh;
           broadcastNow(paseo, hub);
         });
@@ -210,8 +210,8 @@ function createLiveAgentHubManager() {
     };
 
     const refreshViaFetch = () => {
-      void fetchLiveAgentMap(paseo).then((fresh) => {
-        if (hub.disposed) return;
+      void fetchLiveAgentMapOrNull(paseo).then((fresh) => {
+        if (hub.disposed || !fresh) return;
         hub.liveMap = fresh;
         broadcastNow(paseo, hub);
       });
@@ -356,6 +356,37 @@ function createLiveAgentHubManager() {
         { once: true },
       );
     },
+    async refreshForTarget(
+      paseo: PaseoApi,
+      agentId?: string,
+    ): Promise<Map<string, LiveAgentRecord> | null> {
+      const hub = hubs.get(paseo);
+      const fresh = await fetchLiveAgentMapOrNull(paseo);
+      let nextMap: Map<string, LiveAgentRecord> | null = fresh
+        ? new Map(fresh)
+        : hub?.liveMap
+          ? new Map(hub.liveMap)
+          : null;
+
+      const trimmedId = agentId?.trim();
+      if (trimmedId && (!nextMap || !nextMap.has(trimmedId))) {
+        const refreshed = await paseo.agents
+          .ref(trimmedId)
+          .refresh()
+          .catch(() => null);
+        const rec = toLiveAgentRecord(refreshed?.agent);
+        if (rec) {
+          if (!nextMap) nextMap = new Map();
+          nextMap.set(rec.id, rec);
+        }
+      }
+
+      if (hub && !hub.disposed && nextMap) {
+        hub.liveMap = nextMap;
+        broadcastNow(paseo, hub);
+      }
+      return nextMap;
+    },
     disposeAll(): void {
       for (const [paseo, hub] of [...hubs.entries()]) {
         teardownHub(paseo, hub);
@@ -405,6 +436,7 @@ export default function contribute(server: PluginServerContext) {
       let pushing = false;
       let pendingMap: Map<string, LiveAgentRecord> | null = null;
       let lastSerialized: string | null = null;
+      let didSelfHealRefresh = false;
 
       const deliver = async (initialMap: Map<string, LiveAgentRecord>) => {
         if (signal.aborted) return;
@@ -416,18 +448,54 @@ export default function contribute(server: PluginServerContext) {
         let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
         try {
           while (currentMap && !signal.aborted) {
-            const payload = buildConversationGraphFromMap(
+            let payload = buildConversationGraphFromMap(
               currentMap,
               input,
               failover.getAllRecoveryStates(),
             );
+            // Self-heal once per subscription if an explicitly requested agent
+            // is missing or unresolved in the cached hub map (e.g. relay/reconnect).
+            if (
+              !payload.tree &&
+              !didSelfHealRefresh &&
+              (input.agentId?.trim() || input.workspaceId?.trim())
+            ) {
+              didSelfHealRefresh = true;
+              const healed = await liveAgentHubs.refreshForTarget(
+                paseo,
+                input.agentId,
+              );
+              if (signal.aborted) return;
+              if (healed) {
+                currentMap = healed;
+                payload = buildConversationGraphFromMap(
+                  healed,
+                  input,
+                  failover.getAllRecoveryStates(),
+                );
+              }
+              if (!payload.tree && input.agentId?.trim()) {
+                const rec = currentMap.get(input.agentId.trim());
+                console.warn(
+                  "[paseo-team] conversation graph unresolved:",
+                  JSON.stringify({
+                    agentId: input.agentId,
+                    workspaceId: input.workspaceId ?? null,
+                    liveMapSize: currentMap.size,
+                    found: Boolean(rec),
+                    foundWs: rec?.workspaceId ?? null,
+                    isTeamEnabled: rec?.isTeamEnabled ?? null,
+                  }),
+                );
+              }
+            }
             const serialized = JSON.stringify(payload);
             if (serialized !== lastSerialized) {
-              lastSerialized = serialized;
               await push({
                 ...payload,
                 timestamp: new Date().toISOString(),
               });
+              lastSerialized = serialized;
             }
             currentMap = pendingMap;
             pendingMap = null;
@@ -468,11 +536,11 @@ export default function contribute(server: PluginServerContext) {
             });
             const serialized = JSON.stringify(trees);
             if (serialized !== lastSerialized) {
-              lastSerialized = serialized;
               await push({
                 trees,
                 timestamp: new Date().toISOString(),
               });
+              lastSerialized = serialized;
             }
             currentMap = pendingMap;
             pendingMap = null;
