@@ -83,6 +83,13 @@ test("coordinator guide and kickoff prompt use zero state-machine tools and embe
       // Coordinator may run small temporary verification scripts in /tmp without editing repo product code
       assert.match(guide, /\/tmp/);
       assert.match(guide, /git status/);
+      // Default to first 2 reviewers for normal tasks; escalate to all only for complex/high-risk or explicit request
+      assert.match(
+        guide,
+        lang === "zh"
+          ? /常规任务默认仅派发前 2 位/
+          : /default to dispatching only the first 2/i,
+      );
       // Must NOT mention deleted v6 state-machine tools or actions.
       assert.doesNotMatch(guide, /set_route|task\.json|paseo_team\(/);
 

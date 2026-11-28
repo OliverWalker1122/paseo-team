@@ -275,6 +275,7 @@ function NodeCard({
   lang,
   selected,
   compact,
+  siblingCount = 1,
   onSelect,
 }: {
   node: GraphNodeDto;
@@ -282,6 +283,7 @@ function NodeCard({
   lang: UiLanguage;
   selected: boolean;
   compact: boolean;
+  siblingCount?: number;
   onSelect: () => void;
 }) {
   const t = UI_TEXT[lang];
@@ -301,15 +303,16 @@ function NodeCard({
     (node.status === "running" ||
       node.status === "initializing" ||
       node.status === "awaiting_permission");
+  const isWideParallelRow = !compact && siblingCount >= 3;
 
   return (
     <Pressable
       accessibilityRole="button"
       onPress={onSelect}
       style={({ hovered }: HoverState) => ({
-        width: compact ? "100%" : 272,
-        maxWidth: compact ? 360 : 300,
-        paddingHorizontal: 16,
+        width: compact ? "100%" : 288,
+        maxWidth: compact ? 380 : 300,
+        paddingHorizontal: isWideParallelRow ? 14 : 16,
         paddingVertical: 14,
         borderRadius: 14,
         borderWidth: selected || isActive ? 1.5 : 1,
@@ -333,14 +336,14 @@ function NodeCard({
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 10,
+          gap: 8,
         }}
       >
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 10,
+            gap: 8,
             flex: 1,
             minWidth: 0,
           }}
@@ -706,7 +709,7 @@ function AgentTreeCanvas({
     <View
       style={{
         width: "100%",
-        maxWidth: 820,
+        maxWidth: 1080,
         alignSelf: "center",
         gap: 20,
       }}
@@ -844,7 +847,7 @@ function AgentTreeCanvas({
                   flexDirection: "row",
                   justifyContent: "center",
                   flexWrap: "wrap",
-                  gap: 14,
+                  gap: layer.nodes.length >= 3 ? 12 : 14,
                   width: "100%",
                 }}
               >
@@ -856,6 +859,7 @@ function AgentTreeCanvas({
                     lang={lang}
                     selected={selectedId === node.agentId}
                     compact={compact}
+                    siblingCount={layer.nodes.length}
                     onSelect={() =>
                       setSelectedId((prev) =>
                         prev === node.agentId ? null : node.agentId,
@@ -1391,7 +1395,7 @@ function CollapsibleTreeList({
       <View
         style={{
           width: "100%",
-          maxWidth: 860,
+          maxWidth: 1080,
           alignSelf: "center",
           gap: 10,
         }}

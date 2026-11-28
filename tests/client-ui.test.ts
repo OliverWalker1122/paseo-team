@@ -1354,6 +1354,80 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.match(collectText(uiSandbox.renderer.root), /实现用户偏好设置/);
   assert.match(collectText(uiSandbox.renderer.root), /开发实现/);
 
+  // Desktop 3-reviewer row fits 3 cards side-by-side (width=288, gap=12, canvas maxWidth=1080)
+  // without wrapping card #3 onto a second row or truncating English/Chinese titles.
+  const threeRevTree = sampleTree({
+    totalAgents: 5,
+    layers: [
+      ...sampleTree().layers.slice(0, 2),
+      {
+        layerId: "code-reviewer-1",
+        title: "代码审查",
+        status: "idle",
+        nodes: [1, 2, 3].map((n) => ({
+          agentId: `rev-${n}`,
+          parentAgentId: "coord-1",
+          workspaceId: "wks_demo",
+          role: "code-reviewer" as const,
+          label: `代码审查 #${n}`,
+          title: `代码审查#${n}：每日名言`,
+          modelBadge: "claude/claude-opus-5-5 · high",
+          status: "closed" as const,
+          createdAt: `2026-11-28T00:03:0${n}.000Z`,
+          updatedAt: `2026-11-28T00:03:3${n}.000Z`,
+        })),
+      },
+    ],
+  });
+  uiSandbox.renderer.unmount();
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: ConversationTeamScreen,
+    props: {
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+      params: { workspaceId: "wks_demo", agentId: "coord-1" },
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    workspaceId: "wks_demo",
+    viewerAgentId: "coord-1",
+    rootAgentId: "coord-1",
+    tree: threeRevTree,
+  });
+  uiSandbox.renderer.rerender();
+  const revButtons = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && /代码审查 #[123]/.test(collectText(n)),
+  );
+  assert.equal(revButtons.length, 3);
+  for (const btn of revButtons) {
+    const resolvedStyle =
+      typeof btn.props.style === "function"
+        ? (
+            btn.props.style as (s: {
+              hovered: boolean;
+            }) => Record<string, unknown>
+          )({
+            hovered: false,
+          })
+        : (btn.props.style as Record<string, unknown>);
+    assert.equal(resolvedStyle.width, 288);
+  }
+  const canvasView = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "View" &&
+      (n.props.style as Record<string, unknown> | undefined)?.maxWidth === 1080,
+  )[0];
+  assert.ok(
+    canvasView,
+    "desktop graph canvas must widen to 1080px for 3-up parallel rows",
+  );
+
   // 2. Global Team Screen: BOTH Running and History tabs use the same vertical click-to-expand list UI
   uiSandbox.renderer.unmount();
   uiSandbox.renderer.render({
