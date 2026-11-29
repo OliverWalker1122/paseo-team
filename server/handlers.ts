@@ -34,7 +34,6 @@ import {
 import {
   AUTO_MODEL,
   type BaseRoleModelSpec,
-  type ComplexMode,
   loadConfig,
   resolveEffectiveTeam,
   type RoleModelSpec,
@@ -248,7 +247,7 @@ function parseCountToken(raw: string | undefined): number | undefined {
 export interface ParsedTaskDirectives {
   goal: string;
   teamOverride?: string;
-  complexModeOverride?: ComplexMode;
+  useExpert?: boolean;
   requireReview?: boolean;
   requirePlanReview?: boolean;
   skipReview?: boolean;
@@ -265,7 +264,7 @@ export function parseInlineTaskDirectives(
     .replace(/^\/paseo-team(?:\s+|$)/i, "")
     .trim();
   let teamOverride: string | undefined;
-  let complexModeOverride: ComplexMode | undefined;
+  let useExpert: boolean | undefined;
   let requireReview: boolean | undefined;
   let requirePlanReview: boolean | undefined;
   let skipReview: boolean | undefined;
@@ -285,10 +284,18 @@ export function parseInlineTaskDirectives(
     teamOverride = enTeamMatch[1].trim();
   }
 
-  if (/用简单模式|\bsimple\s+mode\b/i.test(text)) {
-    complexModeOverride = "simple";
-  } else if (/用专家(?:模式)?|\bexpert\s+mode\b/i.test(text)) {
-    complexModeOverride = "expert";
+  if (
+    /(?:不用|不需要|跳过|免除|免)专家(?:模式)?|直接开发|\b(?:no|skip|without)\s+expert(?:\s+mode)?\b|\bdirect(?:ly)?\s+(?:to\s+)?develop(?:er|ment)?\b/i.test(
+      text,
+    )
+  ) {
+    useExpert = false;
+  } else if (
+    /(?:用|启用|需要|派)专家(?:模式)?|先出方案|\b(?:use\s+|with\s+|require\s+)?expert(?:\s+mode)?\b|\bdraft\s+(?:a\s+)?plan\s+first\b/i.test(
+      text,
+    )
+  ) {
+    useExpert = true;
   }
 
   // Parse plan reviewer count first so "方案评审" never bleeds into code reviewer count
@@ -394,7 +401,7 @@ export function parseInlineTaskDirectives(
   return {
     goal: text || rawArgs.trim(),
     ...(teamOverride ? { teamOverride } : {}),
-    ...(complexModeOverride ? { complexModeOverride } : {}),
+    ...(useExpert !== undefined ? { useExpert } : {}),
     ...(requireReview ? { requireReview } : {}),
     ...(requirePlanReview ? { requirePlanReview } : {}),
     ...(skipReview ? { skipReview } : {}),
@@ -414,11 +421,7 @@ export function unsetRoles(
   const zh = lang === "zh";
   return [
     isUnsetSpec(preset.developer) ? (zh ? "开发者" : "Developer") : "",
-    preset.complexMode === "expert" && isUnsetSpec(preset.expert)
-      ? zh
-        ? "专家"
-        : "Expert"
-      : "",
+    isUnsetSpec(preset.expert) ? (zh ? "专家" : "Expert") : "",
     ...preset.codeReviewers.map((spec, i) =>
       isUnsetSpec(spec) ? `${zh ? "代码审查" : "Code Reviewer"} #${i + 1}` : "",
     ),
@@ -616,17 +619,8 @@ function formatRosterLines(options: {
 
   const lines: string[] = [
     `- Developer: ${formatLine("developer", preset.developer)}`,
+    `- Expert (${zh ? "按需启用：复杂架构契约 / 两轮未收敛升维破局" : "on-demand: complex architecture contracts / post-R2 rethink"}): ${formatLine("expert", preset.expert)}`,
   ];
-
-  if (preset.expert?.model && preset.expert.model !== AUTO_MODEL) {
-    const note =
-      preset.complexMode === "expert"
-        ? ""
-        : zh
-          ? "（可选，需独立起草方案时使用）"
-          : " (optional, for dedicated plan drafting)";
-    lines.push(`- Expert${note}: ${formatLine("expert", preset.expert)}`);
-  }
 
   if (skipReview) {
     lines.push(
@@ -681,7 +675,7 @@ export async function resolveTeamGuideForCwd(
   cwd: string,
   options?: {
     teamOverride?: string;
-    complexModeOverride?: ComplexMode;
+    useExpert?: boolean;
     requireReview?: boolean;
     requirePlanReview?: boolean;
     skipReview?: boolean;
@@ -693,7 +687,6 @@ export async function resolveTeamGuideForCwd(
   },
 ): Promise<{
   teamName: string;
-  complexMode: ComplexMode;
   rosterLines: string[];
   unset: string[];
   userConstraints: string[];
@@ -703,13 +696,25 @@ export async function resolveTeamGuideForCwd(
   const { config } = loadAndUpgradeConfig();
   const eff = resolveEffectiveTeam(config, cwd, {
     teamOverride: options?.teamOverride,
-    complexModeOverride: options?.complexModeOverride,
   });
 
   const lang = options?.lang ?? "en";
   const zh = lang === "zh";
   const unset = unsetRoles(eff.preset, lang);
   const userConstraints: string[] = [];
+  if (options?.useExpert === true) {
+    userConstraints.push(
+      zh
+        ? "- 用户已明确要求**启用专家（Expert）**：编码前必须先派发 Expert 深读源码并输出架构契约。"
+        : "- User explicitly requested **Expert**: dispatch Expert first to read the source and draft the architecture contract before coding.",
+    );
+  } else if (options?.useExpert === false) {
+    userConstraints.push(
+      zh
+        ? "- 用户已明确要求**跳过专家阶段**：本轮不派发 Expert 做事前方案，划定验收契约后直接派发 Developer。"
+        : "- User explicitly skipped the up-front **Expert** stage: define acceptance criteria and dispatch Developer directly.",
+    );
+  }
   if (options?.requirePlanReview) {
     userConstraints.push(
       zh
@@ -796,7 +801,6 @@ export async function resolveTeamGuideForCwd(
 
   const guide = buildCoordinatorTeamGuide({
     teamName: eff.teamName,
-    complexMode: eff.preset.complexMode,
     rosterLines,
     unsetRoles: unset,
     userConstraints,
@@ -805,7 +809,6 @@ export async function resolveTeamGuideForCwd(
 
   return {
     teamName: eff.teamName,
-    complexMode: eff.preset.complexMode,
     rosterLines,
     unset,
     userConstraints,
@@ -847,7 +850,7 @@ export async function startTeamTask(
 
   const resolved = await resolveTeamGuideForCwd(paseo, input.cwd, {
     teamOverride: parsed.teamOverride,
-    complexModeOverride: parsed.complexModeOverride,
+    useExpert: parsed.useExpert,
     requireReview: parsed.requireReview,
     requirePlanReview: parsed.requirePlanReview,
     skipReview: parsed.skipReview,
@@ -880,7 +883,6 @@ export async function startTeamTask(
   const kickoffPrompt = buildKickoffPrompt({
     goal: parsed.goal,
     teamName: resolved.teamName,
-    complexMode: resolved.complexMode,
     rosterLines: resolved.rosterLines,
     userConstraints: resolved.userConstraints,
     lang: promptLang,
@@ -889,8 +891,8 @@ export async function startTeamTask(
   if (typeof coordHandle.setMetadata === "function") {
     const directivesPatch: Record<string, string | number | boolean> = {};
     if (parsed.teamOverride) directivesPatch.teamOverride = parsed.teamOverride;
-    if (parsed.complexModeOverride) {
-      directivesPatch.complexModeOverride = parsed.complexModeOverride;
+    if (parsed.useExpert !== undefined) {
+      directivesPatch.useExpert = parsed.useExpert;
     }
     if (parsed.requireReview) directivesPatch.requireReview = true;
     if (parsed.requirePlanReview) directivesPatch.requirePlanReview = true;
@@ -972,7 +974,7 @@ export function createRosterTool(options?: {
       try {
         const resolved = await resolveTeamGuideForCwd(paseo, cwd, {
           teamOverride: args.preset ?? parsed?.teamOverride,
-          complexModeOverride: parsed?.complexModeOverride,
+          useExpert: parsed?.useExpert,
           requireReview: parsed?.requireReview,
           requirePlanReview: parsed?.requirePlanReview,
           skipReview: parsed?.skipReview,

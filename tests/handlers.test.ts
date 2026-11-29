@@ -41,7 +41,6 @@ const readyPreset = {
     { model: "codex/gpt-6.2-astra", thinking: "high" },
   ],
   expert: { model: "claude/claude-opus-5-5", thinking: "high" },
-  complexMode: "simple" as const,
 };
 
 function makeMockPaseo(agentsList: Array<Record<string, unknown>> = []) {
@@ -159,26 +158,33 @@ function makeMockPaseo(agentsList: Array<Record<string, unknown>> = []) {
   return { paseo: paseo as never, sent, metaPatches, byId };
 }
 
-test("parseInlineTaskDirectives parses Chinese & English presets, modes, and review directives", () => {
+test("parseInlineTaskDirectives parses Chinese & English presets, expert overrides, and review directives", () => {
   const zh = parseInlineTaskDirectives(
-    "/paseo-team 修复登录超时，用 标准 预设，用专家模式，方案审查",
+    "/paseo-team 修复登录超时，用 标准 预设，用专家，方案审查",
   );
   assert.equal(zh.teamOverride, "标准");
-  assert.equal(zh.complexModeOverride, "expert");
+  assert.equal(zh.useExpert, true);
   assert.equal(zh.requireReview, true);
   assert.equal(zh.requirePlanReview, true);
   assert.doesNotMatch(zh.goal, /^\/paseo-team/);
 
-  const waived = parseInlineTaskDirectives("微调文案 免审 用简单模式");
+  const waived = parseInlineTaskDirectives("微调文案 免审 不用专家");
   assert.equal(waived.skipReview, true);
-  assert.equal(waived.complexModeOverride, "simple");
+  assert.equal(waived.useExpert, false);
 
   const en = parseInlineTaskDirectives(
-    "start Refactor parser, use preset Fast, with review",
+    "start Refactor parser, use preset Fast, use expert, with review",
   );
   assert.equal(en.teamOverride, "Fast");
+  assert.equal(en.useExpert, true);
   assert.equal(en.requireReview, true);
   assert.doesNotMatch(en.goal, /^start\s/);
+
+  const enNoExpert = parseInlineTaskDirectives(
+    "Update button label no expert no review",
+  );
+  assert.equal(enNoExpert.useExpert, false);
+  assert.equal(enNoExpert.skipReview, true);
 
   // Dynamic reviewer counts & parallel Developer directives (ZH + EN)
   const zhCount = parseInlineTaskDirectives(
@@ -218,10 +224,9 @@ test("unsetRoles detects unset developer, expert, and reviewers", () => {
     unsetRoles(
       {
         developer: { model: "auto" },
+        expert: { model: "auto" },
         codeReviewers: [{ model: "auto" }],
         planReviewers: [{ model: "auto" }],
-        expert: { model: "auto" },
-        complexMode: "expert",
       },
       "en",
     ),
@@ -231,10 +236,9 @@ test("unsetRoles detects unset developer, expert, and reviewers", () => {
     unsetRoles(
       {
         developer: { model: "auto" },
+        expert: { model: "auto" },
         codeReviewers: [{ model: "auto" }],
         planReviewers: [{ model: "auto" }],
-        expert: { model: "auto" },
-        complexMode: "expert",
       },
       "zh",
     ),
@@ -842,7 +846,7 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
           { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
           { model: "claude/claude-opus-5-5", thinking: "high" },
         ],
-        complexMode: "simple",
+        expert: { model: "codex/gpt-6.2-astra", thinking: "high" },
       },
     },
     projects: {},

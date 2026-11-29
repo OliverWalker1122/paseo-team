@@ -53,7 +53,6 @@ const samplePreset = {
     { model: "codex/gpt-6.2-astra", thinking: "high" },
   ],
   expert: { model: "claude/claude-opus-5-5", thinking: "high" },
-  complexMode: "simple" as const,
 };
 
 function createServerHarness(t: test.TestContext) {
@@ -448,7 +447,8 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
     true,
   );
 
-  // Title-prefix fallback STILL works when the parent session IS an active Team chat
+  // Title-prefix fallback STILL works when the parent session IS an active Team chat,
+  // and inherits Chinese prompt language from the Chinese parent session even with an English subagent title!
   h.agentDirectory.set("sub-title-dev", { id: "sub-title-dev", metadata: {} });
   const titleDevOut = (await h.invokeHook("agent.open.before", {
     request: {
@@ -459,8 +459,15 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       labels: { "paseo.parent-agent-id": "nw-team-1" },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(titleDevOut.appendSystemPrompt[0], /Developer Guide/);
+  assert.match(titleDevOut.appendSystemPrompt[0], /Developer 指引/);
 
+  h.agentDirectory.set("en-team-1", {
+    id: "en-team-1",
+    workspaceId: "wks_main",
+    cwd: h.workspaceDir,
+    title: "Implement user preferences",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
   const revOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
@@ -468,7 +475,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       provider: "codex",
       title: "Review preference persistence",
       labels: {
-        "paseo.parent-agent-id": "nw-team-1",
+        "paseo.parent-agent-id": "en-team-1",
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
       },
     },
