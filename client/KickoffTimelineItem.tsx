@@ -11,7 +11,6 @@ export const KICKOFF_TIMELINE_KIND = "team-kickoff";
 export const kickoffTimelineDataSchema = z.object({
   goal: z.string(),
   teamName: z.string(),
-  complexMode: z.string(),
   rawText: z.string(),
 });
 
@@ -21,7 +20,7 @@ const ZH_HEADER = /^\[Team 任务启动\](?:\s+task_id=`[^`]+`)?\r?\n/;
 const EN_HEADER = /^\[Team Kickoff\](?:\s+task_id=`[^`]+`)?\r?\n/;
 
 /**
- * Recognizes plugin-generated `/paseo-team` kickoff user messages (both v7 and legacy v6)
+ * Recognizes plugin-generated `/paseo-team` kickoff user messages (including legacy headers)
  * so the timeline renders a compact goal bubble instead of the full prompt text.
  */
 export function parseKickoffMessage(text: string): KickoffTimelineData | null {
@@ -36,14 +35,13 @@ export function parseKickoffMessage(text: string): KickoffTimelineData | null {
   if (zhMatch) {
     const rest = text.slice(zhMatch[0].length);
     const body =
-      /^任务目标：([\s\S]*?)\r?\n生效预设：`([^`]+)`（模式：`([^`]+)`）/.exec(
+      /^任务目标：([\s\S]*?)\r?\n生效预设：`([^`]+)`(?:（模式：`[^`]+`）)?(?:\r?\n|$)/.exec(
         rest,
       );
     if (!body) return null;
     return {
       goal: body[1].trim(),
       teamName: body[2],
-      complexMode: body[3],
       rawText: text,
     };
   }
@@ -52,14 +50,13 @@ export function parseKickoffMessage(text: string): KickoffTimelineData | null {
   if (enMatch) {
     const rest = text.slice(enMatch[0].length);
     const body =
-      /^Goal:\s*([\s\S]*?)\r?\nActive Preset:\s*`([^`]+)`\s*\(mode:\s*`([^`]+)`\)/.exec(
+      /^Goal:\s*([\s\S]*?)\r?\nActive Preset:\s*`([^`]+)`(?:\s*\(mode:\s*`[^`]+`\))?(?:\r?\n|$)/.exec(
         rest,
       );
     if (!body) return null;
     return {
       goal: body[1].trim(),
       teamName: body[2],
-      complexMode: body[3],
       rawText: text,
     };
   }

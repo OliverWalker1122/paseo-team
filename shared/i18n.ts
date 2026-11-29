@@ -65,7 +65,7 @@ export const UI_TEXT = {
       "Automatically pick the provider's recommended non-interactive mode (e.g. auto-review / auto).",
     sectionReview: "Code review",
     sectionReviewInfo:
-      'Add as many independent full-scope reviewers as you want. All configured reviewers run by default; override per task with e.g. "use 2 reviewers" or "all reviewers".',
+      'Add as many independent full-scope reviewers as you want. Ordinary tasks dispatch the first 2 by default; override per task with e.g. "use 2 reviewers" or "all reviewers".',
     codeRevRoleTitle: (idx: number) => `Code Reviewer #${idx + 1}`,
     codeRevRoleHint: "Independent full-scope review",
     addCodeReviewerBtn: "Add reviewer",
@@ -75,13 +75,12 @@ export const UI_TEXT = {
     devRoleHint: "Writes code and runs checks (supports parallel modules)",
     sameModelHint: (model: string) =>
       `All reviewers use the Developer's model (${model}). Adding reviewers from other model families catches more blind spots.`,
-    sectionComplex: "Complex tasks",
-    sectionComplexInfo: "Only used for cross-module or architectural work.",
-    planAuthorLabel: "Who writes the plan",
-    planAuthorSimple: "This chat (lower cost)",
-    planAuthorExpert: "Dedicated expert session",
-    expertRoleTitle: "Expert model",
-    expertRoleHint: "Drafts the design and root-cause analysis",
+    sectionComplex: "Expert & plan review",
+    sectionComplexInfo:
+      "Dispatched on demand for cross-module architecture, post-R2 structural rethinks, or explicit prompt requests.",
+    expertRoleTitle: "Expert",
+    expertRoleHint:
+      "Reads source to draft architecture contracts and resolve non-converging reviews",
     separatePlanRevTitle: "Separate plan reviewers",
     separatePlanRevHint:
       "When off, plan review reuses the code reviewers above.",
@@ -245,7 +244,7 @@ export const UI_TEXT = {
     modeDefaultDesc: "自动选择该模型提供商推荐的权限模式。",
     sectionReview: "代码审查",
     sectionReviewInfo:
-      "可按需添加任意数量的独立全量审查员。默认全部启用；任务里可指定如「用2个评审」或「用全部评审」。",
+      "可按需添加任意数量的独立全量审查员。常规任务默认启用前 2 位；任务里可指定如「用2个评审」或「全员评审」。",
     codeRevRoleTitle: (idx: number) => `代码审查 #${idx + 1}`,
     codeRevRoleHint: "独立全量代码审查",
     addCodeReviewerBtn: "添加审查员",
@@ -255,13 +254,11 @@ export const UI_TEXT = {
     devRoleHint: "写代码并跑检查（支持独立模块多路并行）",
     sameModelHint: (model: string) =>
       `全部审查员都在用开发者的模型（${model}）。加入其他模型家族更容易发现盲点。`,
-    sectionComplex: "复杂任务",
-    sectionComplexInfo: "仅在跨模块或架构级任务中使用。",
-    planAuthorLabel: "由谁起草方案",
-    planAuthorSimple: "当前对话（省成本）",
-    planAuthorExpert: "独立专家会话",
-    expertRoleTitle: "专家模型",
-    expertRoleHint: "起草设计方案与根因分析",
+    sectionComplex: "专家与方案审查",
+    sectionComplexInfo:
+      "在跨模块架构任务、两轮未收敛自动升维破局或提示词明确指定时按需启用。",
+    expertRoleTitle: "专家",
+    expertRoleHint: "深读源码输出架构契约，并在审查未收敛时升维破局",
     separatePlanRevTitle: "单独设置方案审查",
     separatePlanRevHint: "关闭时，方案审查复用上面的代码审查模型。",
     planRevRoleTitle: (idx: number) => `方案审查 #${idx + 1}`,

@@ -11,7 +11,6 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-export type ComplexMode = "expert" | "simple";
 export type CoordinatorFailoverStrategy =
   "off" | "handoff" | "wait_reset" | "handoff_then_wait";
 
@@ -35,11 +34,10 @@ export interface CoordinatorFailoverConfig {
 
 export interface TeamPreset {
   developer: RoleModelSpec;
+  expert: RoleModelSpec;
   codeReviewers: RoleModelSpec[];
   separatePlanReviewers?: boolean;
   planReviewers: RoleModelSpec[];
-  expert?: RoleModelSpec;
-  complexMode: ComplexMode;
   description?: string;
 }
 
@@ -136,11 +134,6 @@ export function resolveProjectKey(cwd: string): string {
   } catch {
     return resolvedCwd;
   }
-}
-
-function normalizeMode(raw: unknown): ComplexMode {
-  if (raw === "expert") return "expert";
-  return "simple";
 }
 
 function normalizeBaseRoleSpec(raw: unknown): BaseRoleModelSpec {
@@ -242,19 +235,19 @@ export function createEmptyConfig(): PaseoTeamConfig {
     teams: {
       Standard: {
         developer: { model: AUTO_MODEL },
+        expert: { model: AUTO_MODEL },
         codeReviewers: [{ model: AUTO_MODEL }, { model: AUTO_MODEL }],
         separatePlanReviewers: false,
         planReviewers: [{ model: AUTO_MODEL }, { model: AUTO_MODEL }],
-        complexMode: "simple",
         description:
-          "One developer with adversarial cross review by two reviewers",
+          "Role-separated developer, on-demand expert, and two cross reviewers",
       },
       Fast: {
         developer: { model: AUTO_MODEL },
+        expert: { model: AUTO_MODEL },
         codeReviewers: [{ model: AUTO_MODEL }],
         separatePlanReviewers: false,
         planReviewers: [{ model: AUTO_MODEL }],
-        complexMode: "simple",
         description: "Lightweight single-reviewer preset for quick iterations",
       },
     },
@@ -286,6 +279,7 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
     }
     const e = entry as Record<string, unknown>;
     const developer = normalizeRoleSpec(e.developer);
+    const expert = normalizeRoleSpec(e.expert);
     const codeReviewers = normalizeRoleSpecList(e.codeReviewers);
     const rawPlan = Array.isArray(e.planReviewers)
       ? normalizeRoleSpecList(e.planReviewers)
@@ -295,10 +289,6 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
         ? e.separatePlanReviewers
         : !specsEqual(rawPlan, codeReviewers);
     const planReviewers = separatePlanReviewers ? rawPlan : [...codeReviewers];
-    const complexMode =
-      e.complexMode === "expert" ? "expert" : normalizeMode(e.complexMode);
-    const expert =
-      e.expert !== undefined ? normalizeRoleSpec(e.expert) : undefined;
     const description =
       typeof e.description === "string" && e.description.trim()
         ? e.description.trim()
@@ -306,11 +296,10 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
 
     teams[name.trim()] = {
       developer,
+      expert,
       codeReviewers,
       separatePlanReviewers,
       planReviewers,
-      ...(expert ? { expert } : {}),
-      complexMode,
       ...(description ? { description } : {}),
     };
   }
@@ -424,7 +413,6 @@ export function resolveEffectiveTeam(
   cwd: string,
   options?: {
     teamOverride?: string;
-    complexModeOverride?: ComplexMode;
   },
 ): EffectiveTeamResolution {
   const projectKey = resolveProjectKey(cwd);
@@ -465,9 +453,6 @@ export function resolveEffectiveTeam(
     ...base,
     codeReviewers: [...base.codeReviewers],
     planReviewers: effectivePlanReviewers,
-    ...(options?.complexModeOverride
-      ? { complexMode: options.complexModeOverride }
-      : {}),
   };
 
   return { projectKey, teamName, source, preset };

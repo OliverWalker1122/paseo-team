@@ -924,18 +924,16 @@ export function TeamConfigView({
       ? {
           ...activePreset,
           developer: cloneRoleSpec(activePreset.developer),
+          expert: cloneRoleSpec(activePreset.expert),
           codeReviewers: activePreset.codeReviewers.map(cloneRoleSpec),
           planReviewers: activePreset.planReviewers.map(cloneRoleSpec),
-          ...(activePreset.expert
-            ? { expert: cloneRoleSpec(activePreset.expert) }
-            : {}),
         }
       : {
           developer: { model: "auto" },
+          expert: { model: "auto" },
           codeReviewers: [{ model: "auto" }, { model: "auto" }],
           separatePlanReviewers: false,
           planReviewers: [{ model: "auto" }, { model: "auto" }],
-          complexMode: "simple",
         };
     setSelectedTeam(name);
     setNewTeamName("");
@@ -1461,48 +1459,29 @@ export function TeamConfigView({
               info={t.sectionComplexInfo}
             >
               <SettingsCard>
-                <SettingsSelect
-                  label={t.planAuthorLabel}
-                  value={activePreset.complexMode}
-                  options={[
-                    { value: "simple" as const, label: t.planAuthorSimple },
-                    { value: "expert" as const, label: t.planAuthorExpert },
-                  ]}
-                  onValueChange={(value) =>
+                <RoleModelRow
+                  theme={theme}
+                  compact={compact}
+                  lang={lang}
+                  title={t.expertRoleTitle}
+                  hint={t.expertRoleHint}
+                  spec={activePreset.expert}
+                  fallbacks={activePreset.expert.fallbacks}
+                  providers={bundle.providers}
+                  onChange={(next) => {
+                    if (next) updatePreset({ expert: next });
+                  }}
+                  onFallbacksChange={(nextFallbacks) =>
                     updatePreset({
-                      complexMode: value,
-                      ...(value === "expert" && !activePreset.expert
-                        ? { expert: { model: "auto" } }
-                        : {}),
+                      expert: {
+                        ...activePreset.expert,
+                        ...(nextFallbacks.length > 0
+                          ? { fallbacks: nextFallbacks }
+                          : { fallbacks: undefined }),
+                      },
                     })
                   }
                 />
-                {activePreset.complexMode === "expert" ? (
-                  <RoleModelRow
-                    theme={theme}
-                    compact={compact}
-                    lang={lang}
-                    title={t.expertRoleTitle}
-                    hint={t.expertRoleHint}
-                    spec={activePreset.expert ?? { model: "auto" }}
-                    fallbacks={activePreset.expert?.fallbacks}
-                    providers={bundle.providers}
-                    onChange={(next) => {
-                      if (next) updatePreset({ expert: next });
-                    }}
-                    onFallbacksChange={(nextFallbacks) => {
-                      const base = activePreset.expert ?? { model: "auto" };
-                      updatePreset({
-                        expert: {
-                          ...base,
-                          ...(nextFallbacks.length > 0
-                            ? { fallbacks: nextFallbacks }
-                            : { fallbacks: undefined }),
-                        },
-                      });
-                    }}
-                  />
-                ) : null}
                 <SettingsSwitch
                   label={t.separatePlanRevTitle}
                   hint={t.separatePlanRevHint}

@@ -30,7 +30,6 @@ export function stripTeamSlashPrefix(prompt: string): string {
 }
 
 export const UiLanguageSchema = z.enum(["en", "zh"]);
-export const ComplexModeSchema = z.enum(["expert", "simple"]);
 
 export const BaseRoleModelSpecSchema = z.object({
   model: z.string().min(1),
@@ -44,11 +43,10 @@ export const RoleModelSpecSchema = BaseRoleModelSpecSchema.extend({
 
 export const TeamPresetSchema = z.object({
   developer: RoleModelSpecSchema,
+  expert: RoleModelSpecSchema,
   codeReviewers: z.array(RoleModelSpecSchema),
   separatePlanReviewers: z.boolean().optional(),
   planReviewers: z.array(RoleModelSpecSchema),
-  expert: RoleModelSpecSchema.optional(),
-  complexMode: ComplexModeSchema,
   description: z.string().optional(),
 });
 

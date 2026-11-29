@@ -15,8 +15,8 @@ import {
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
-import { detectPromptLanguage } from "./shared/i18n.ts";
-import { type ComplexMode, saveConfig } from "./server/config-store.ts";
+import { detectPromptLanguage, type UiLanguage } from "./shared/i18n.ts";
+import { saveConfig } from "./server/config-store.ts";
 import { CoordinatorFailoverManager } from "./server/failover.ts";
 import {
   buildConfigBundle,
@@ -644,7 +644,16 @@ export default function contribute(server: PluginServerContext) {
                 .catch(() => {});
             }
           }
-          const lang = detectPromptLanguage(request.title ?? "", "en");
+          let lang: UiLanguage = detectPromptLanguage(
+            request.title ?? "",
+            "en",
+          );
+          if (lang !== "zh" && parentAgentId) {
+            const parentSnap = await loadParentSnap();
+            if (detectPromptLanguage(parentSnap?.title ?? "", "en") === "zh") {
+              lang = "zh";
+            }
+          }
           const prompt =
             subagentRole === "developer"
               ? buildDeveloperPrompt(lang)
@@ -706,11 +715,10 @@ export default function contribute(server: PluginServerContext) {
             (typeof savedDir.teamOverride === "string"
               ? savedDir.teamOverride
               : undefined);
-          const complexModeOverride: ComplexMode | undefined =
-            parsed.complexModeOverride ??
-            (savedDir.complexModeOverride === "expert" ||
-            savedDir.complexModeOverride === "simple"
-              ? savedDir.complexModeOverride
+          const useExpert: boolean | undefined =
+            parsed.useExpert ??
+            (typeof savedDir.useExpert === "boolean"
+              ? savedDir.useExpert
               : undefined);
           const requireReview =
             parsed.requireReview ??
@@ -747,7 +755,7 @@ export default function contribute(server: PluginServerContext) {
           try {
             const resolved = await resolveTeamGuideForCwd(paseo, request.cwd, {
               teamOverride,
-              complexModeOverride,
+              useExpert,
               requireReview,
               requirePlanReview,
               skipReview,

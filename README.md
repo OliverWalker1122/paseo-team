@@ -22,10 +22,10 @@ When one agent writes code and judges its own work, it often misses its own blin
 
 - **Composer Team toggle everywhere**: Click the **Users** (`Team mode`) toggle in the composer toolbar on **New Workspace**, **draft chats**, or **existing chats** — or run `/paseo-team <goal>` directly.
 - **Clear role separation & evidence-backed verification**:
-  - **Coordinator** owns architecture, scoping, dispatch, and adjudication without editing repository product code (may run read-only probes or clean temporary `/tmp` verification scripts during root-cause or plan validation).
-  - **Developer** is the only role that edits repository source files. One Developer model spec supports both single-Developer tasks and **parallel Developers** across disjoint module file allowlists (`paseo-team.scope` / `paseo-team.wave`), with rework reusing the matching session.
-  - **Unlimited independent full-scope Code & Plan Reviewers**: add as many reviewers as you want in **Team → Setup**; every reviewer independently inspects requirements, edge cases, architecture, security, and tests in full (and may run temporary `/tmp` verification scripts without editing repo source), with a 2-round cap — if still unconverged, the Coordinator / Expert escalates once per task through reconfirming requirements → feature trade-offs → abstraction & layering → architectural refactor instead of more patching. When more than 2 reviewers are configured, ordinary tasks default to the first 2 reviewers while complex/high-risk tasks (or explicit `all reviewers`) escalate to all configured reviewers, alongside per-task overrides (`use 2 reviewers`, `all reviewers`, `2 plan reviewers`).
-  - Optional **Expert** (`expert` mode) isolates deep cross-module research and design drafting from the Coordinator's context window.
+  - **Coordinator** owns contracts (`What`), wave slicing, dispatch, and adjudication without editing repository product code or micromanaging line-by-line implementation (`How`).
+  - **Developer** is the only role that edits repository source files, choosing the cleanest implementation against full source context. Supports both **parallel Developers** across disjoint module file allowlists (`paseo-team.scope` / `paseo-team.wave`) and **sequential small waves** when multiple features touch coupled files.
+  - **On-demand Expert** isolates deep source reading and architecture contract design for cross-module changes or unclear root causes (and can be explicitly triggered or skipped per prompt), and automatically steps in if a review fails to converge after 2 rounds.
+  - **Unlimited independent full-scope Code & Plan Reviewers**: add as many reviewers as you want in **Team → Setup**; reviewers enforce clear `blocking:` vs `advice:` severity boundaries and lock Round 2 to verifying R1 blocker fixes and regressions. If real blockers still remain after 2 rounds, **Expert** automatically performs a one-time structural rethink (reconfirming requirements → feature trade-offs → abstraction & layering → architectural refactor), applying internal abstraction/refactoring upgrades automatically without pushing architectural guesswork onto you. Ordinary tasks default to the first 2 reviewers while complex/high-risk tasks (or explicit `all reviewers`) escalate to all configured reviewers.
 - **Cross-provider quota protection & session-preserving handoff**:
   - Configure a shared 5h / usage-limit policy (**Switch to backup model**, **Wait for quota reset and continue**, **Switch first, wait if all exhausted**, or **Off**) plus per-role cross-provider **Backup** chains.
   - When the Coordinator hands off to a backup tab in the same workspace, existing Developer and Reviewer sessions are preserved intact, in-flight callbacks are automatically bridged to the new Coordinator, and superseded tabs remain visible in place (never archived) in read-only mode.
@@ -90,8 +90,8 @@ After editing a local clone, run `paseo plugin reload paseo-team`.
 | `2 plan reviewers`      | Dispatch the first 2 configured plan reviewers                |
 | `2 parallel developers` | Split disjoint modules across 2 parallel Developers           |
 | `single developer`      | Force a single Developer session                              |
-| `expert mode`           | Dispatch a dedicated Expert for planning                      |
-| `simple mode`           | Coordinator drafts the plan itself                            |
+| `use expert`            | Dispatch Expert first to draft the architecture contract      |
+| `no expert`             | Skip up-front Expert planning and dispatch Developer directly |
 | `use preset <name>`     | Use a preset other than the default                           |
 
 Chinese equivalents are supported too; see [README.zh-CN.md](./README.zh-CN.md).
@@ -134,13 +134,16 @@ Settings are saved to `~/.config/paseo-team/config.json` (or `$XDG_CONFIG_HOME/p
         "mode": "full-access",
         "fallbacks": [{ "model": "claude/claude-sonnet-4-5" }]
       },
+      "expert": {
+        "model": "claude/claude-opus-4-5",
+        "thinking": "high"
+      },
       "codeReviewers": [
         { "model": "claude/claude-opus-4-5", "thinking": "high" },
         { "model": "codex/gpt-5.4", "thinking": "high" }
       ],
       "separatePlanReviewers": false,
-      "planReviewers": [],
-      "complexMode": "simple"
+      "planReviewers": []
     }
   },
   "projects": {},

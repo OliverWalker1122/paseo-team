@@ -1042,7 +1042,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
             { model: "claude/claude-opus-5-5", thinking: "high" },
             { model: "codex/gpt-6.2-astra", thinking: "high" },
           ],
-          complexMode: "simple",
+          expert: { model: "claude/claude-opus-5-5", thinking: "high" },
         },
       },
       projects: {},
@@ -1211,7 +1211,8 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.match(cfgText, /返回团队/);
   assert.match(cfgText, /开发者/);
   assert.doesNotMatch(cfgText, /主控 Coordinator/);
-  assert.match(cfgText, /由谁起草方案/);
+  assert.match(cfgText, /专家与方案审查/);
+  assert.doesNotMatch(cfgText, /由谁起草方案/);
   assert.match(cfgText, /单独设置方案审查/);
   assert.doesNotMatch(cfgText, /展开/);
   assert.match(cfgText, /默认权限/);
@@ -1562,11 +1563,10 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.renderer.rerender();
   assert.match(collectText(uiSandbox.renderer.root), /已完成历史任务/);
 
-  // 3. Kickoff timeline bubble parses both v7 (no task_id) and legacy v6 (with task_id) messages
+  // 3. Kickoff timeline bubble parses current messages and legacy messages with mode/task_id
   const v7Prompt = buildKickoffPrompt({
     goal: "实现透明滑块",
     teamName: "标准",
-    complexMode: "simple",
     rosterLines: ['- Developer: provider="antigravity/gemini-4-neon"'],
     lang: "zh",
   });

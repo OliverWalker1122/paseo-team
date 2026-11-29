@@ -29,6 +29,7 @@ test("createEmptyConfig and normalizeRoleSpec handle valid and legacy inputs", (
   assert.equal(empty.schemaVersion, 5);
   assert.equal(empty.default, "Standard");
   assert.equal(empty.teams.Standard.developer.model, AUTO_MODEL);
+  assert.equal(empty.teams.Standard.expert.model, AUTO_MODEL);
   assert.equal(empty.coordinatorFailover?.strategy, "off");
   assert.deepEqual(empty.coordinatorFailover?.fallbacks, []);
   assert.equal(empty.coordinatorFailover?.maxHandoffs, 3);
@@ -84,7 +85,6 @@ test("migrateConfig upgrades v3/v4 schemas to v5 and resolves effective teams", 
         ],
         planReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
         expert: { model: "claude/claude-opus-5-5", thinking: "high" },
-        complexMode: "expert",
         description: "主力双审",
       },
       快速: {
@@ -104,7 +104,10 @@ test("migrateConfig upgrades v3/v4 schemas to v5 and resolves effective teams", 
 
   assert.equal(migrated.schemaVersion, 5);
   assert.equal(migrated.teams["标准"].developer.mode, "full-access");
+  assert.equal(migrated.teams["标准"].expert.model, "claude/claude-opus-5-5");
   assert.equal(migrated.teams["标准"].separatePlanReviewers, true);
+  assert.equal(migrated.teams["快速"].expert.model, AUTO_MODEL);
+  assert.equal(Object.hasOwn(migrated.teams["快速"], "complexMode"), false);
   assert.equal(migrated.teams["快速"].separatePlanReviewers, true);
   assert.equal(
     migrated.teams["快速"].planReviewers[0].mode,
@@ -118,11 +121,10 @@ test("migrateConfig upgrades v3/v4 schemas to v5 and resolves effective teams", 
 
   const byOverride = resolveEffectiveTeam(migrated, projDir, {
     teamOverride: "标准",
-    complexModeOverride: "simple",
   });
   assert.equal(byOverride.source, "override");
   assert.equal(byOverride.teamName, "标准");
-  assert.equal(byOverride.preset.complexMode, "simple");
+  assert.equal(byOverride.preset.expert.model, "claude/claude-opus-5-5");
 
   assert.throws(
     () => resolveEffectiveTeam(migrated, projDir, { teamOverride: "Missing" }),
@@ -166,9 +168,9 @@ test("migrateConfig normalizes and persists coordinatorFailover settings safely"
     teams: {
       Standard: {
         developer: { model: "antigravity/gemini-4-neon" },
+        expert: { model: "claude/claude-opus-5-5" },
         codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
         planReviewers: [{ model: "codex/gpt-6.2-astra" }],
-        complexMode: "simple",
       },
     },
     projects: {},
@@ -251,7 +253,7 @@ test("normalizeRoleSpec and migrateConfig preserve per-role 1-level fallbacks an
           { model: "codex/gpt-6.2-astra" },
           { model: "antigravity/gemini-4-neon" },
         ],
-        complexMode: "simple",
+        expert: { model: "claude/claude-opus-5-5" },
       },
     },
     projects: {},
