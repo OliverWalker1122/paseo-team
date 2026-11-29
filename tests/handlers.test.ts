@@ -8,9 +8,11 @@ import {
   buildAgentTree,
   buildConfigBundle,
   buildConversationGraph,
+  buildConversationGraphFromMap,
   createRosterTool,
   inferTeamRole,
   listActiveTrees,
+  listActiveTreesFromMap,
   type LiveAgentRecord,
   notifyConfigChanges,
   parseInlineTaskDirectives,
@@ -619,6 +621,87 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   assert.ok(nestedTree);
   assert.equal(nestedTree.layers.length, 3);
   assert.equal(nestedTree.layers[2].nodes[0].agentId, "c2");
+
+  // Cross-workspace Team coordinator spawned from a non-team parent chat resolves
+  // as its own independent Team tree in both workspace graph and global active trees!
+  const crossWsFromNormalMap = new Map<string, LiveAgentRecord>([
+    [
+      "normal-parent",
+      {
+        id: "normal-parent",
+        workspaceId: "ws-normal",
+        parentAgentId: null,
+        title: "Normal Chat",
+        cwd: "/other",
+        status: "running",
+        provider: "antigravity",
+        model: "gemini-4-carbon",
+        thinkingOptionId: "high",
+        labels: {},
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-29T11:50:00Z",
+        updatedAt: "2026-11-29T11:55:00Z",
+      },
+    ],
+    [
+      "wt-coord",
+      {
+        id: "wt-coord",
+        workspaceId: "ws-worktree",
+        parentAgentId: "normal-parent",
+        title: "/paseo-team 新增优先级",
+        cwd: "/worktree",
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: "high",
+        labels: { "paseo.parent-agent-id": "normal-parent" },
+        isTeamEnabled: true,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-29T11:54:00Z",
+        updatedAt: "2026-11-29T11:56:00Z",
+      },
+    ],
+    [
+      "wt-expert",
+      {
+        id: "wt-expert",
+        workspaceId: "ws-worktree",
+        parentAgentId: "wt-coord",
+        title: "Expert: 架构契约",
+        cwd: "/worktree",
+        status: "running",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: "high",
+        labels: {
+          "paseo.parent-agent-id": "wt-coord",
+          [TEAM_ROLE_LABEL_KEY]: "expert",
+        },
+        isTeamEnabled: false,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-11-29T11:54:30Z",
+        updatedAt: "2026-11-29T11:56:10Z",
+      },
+    ],
+  ]);
+  const crossWsGraph = buildConversationGraphFromMap(crossWsFromNormalMap, {
+    workspaceId: "ws-worktree",
+    agentId: "wt-coord",
+    language: "zh",
+  });
+  assert.equal(crossWsGraph.rootAgentId, "wt-coord");
+  assert.equal(crossWsGraph.tree?.layers.length, 2);
+  assert.equal(crossWsGraph.tree?.layers[1].nodes[0].role, "expert");
+  const crossWsTrees = listActiveTreesFromMap(crossWsFromNormalMap, {
+    language: "zh",
+  });
+  assert.equal(crossWsTrees.length, 1);
+  assert.equal(crossWsTrees[0].rootAgentId, "wt-coord");
 
   // Merged handoff lineage: superseded coordinator + backup coordinator share ONE tree,
   // preserving original Developer & Reviewer waves without inflating attentionCount from old error.

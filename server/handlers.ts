@@ -1219,6 +1219,32 @@ export async function fetchLiveAgentMap(
   return (await fetchLiveAgentMapOrNull(paseo)) ?? new Map();
 }
 
+function hasSameTreeParent(
+  info: LiveAgentRecord,
+  liveMap: Map<string, LiveAgentRecord>,
+): boolean {
+  if (!info.parentAgentId) return false;
+  const parent = liveMap.get(info.parentAgentId);
+  if (!parent) return false;
+  // Cross-workspace root spawns (e.g. launching a new worktree coordinator from
+  // another workspace chat) form their own independent Team tree, matching index.server.ts.
+  if (
+    info.workspaceId &&
+    parent.workspaceId &&
+    info.workspaceId !== parent.workspaceId
+  ) {
+    return false;
+  }
+  if (
+    info.isTeamEnabled &&
+    !inferTeamRole({ labels: info.labels }) &&
+    !parent.isTeamEnabled
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function resolveRootAgentId(
   agentId: string,
   liveMap: Map<string, LiveAgentRecord>,
@@ -1228,8 +1254,8 @@ function resolveRootAgentId(
   while (current && !visited.has(current)) {
     visited.add(current);
     const info = liveMap.get(current);
-    if (!info?.parentAgentId || !liveMap.has(info.parentAgentId)) break;
-    current = info.parentAgentId;
+    if (!info || !hasSameTreeParent(info, liveMap)) break;
+    current = info.parentAgentId!;
   }
   return current;
 }
@@ -1661,7 +1687,7 @@ export function buildConversationGraphFromMap(
           !a.background &&
           !a.archivedAt &&
           a.workspaceId === reqWorkspaceId &&
-          (!a.parentAgentId || !liveMap.has(a.parentAgentId)),
+          !hasSameTreeParent(a, liveMap),
       )
       .map((a) => resolveCanonicalRootId(a.id, liveMap))
       .filter((id) => {
@@ -1741,7 +1767,7 @@ export function listActiveTreesFromMap(
 
   for (const agent of liveMap.values()) {
     if (agent.background || agent.archivedAt) continue;
-    if (agent.parentAgentId && liveMap.has(agent.parentAgentId)) continue;
+    if (hasSameTreeParent(agent, liveMap)) continue;
     const canonicalRootId = resolveCanonicalRootId(agent.id, liveMap);
     if (seenCanonicalRoots.has(canonicalRootId)) continue;
     seenCanonicalRoots.add(canonicalRootId);
