@@ -326,6 +326,10 @@ function createFailoverEnv(t: test.TestContext) {
 
   const agents = new Map<string, Record<string, unknown>>();
   const timelines = new Map<string, Array<Record<string, unknown>>>();
+  const timelineRequests: Array<{
+    agentId: string;
+    options?: Record<string, unknown>;
+  }> = [];
   const appendedItems: Array<{
     agentId: string;
     item: Record<string, unknown>;
@@ -380,7 +384,7 @@ function createFailoverEnv(t: test.TestContext) {
               provider: "antigravity",
               label: "Antigravity",
               status: "ready",
-              modes: [{ id: "auto" }],
+              modes: [{ id: "auto" }, { id: "full-access" }],
               models: [
                 {
                   id: "gemini-4-neon",
@@ -486,7 +490,8 @@ function createFailoverEnv(t: test.TestContext) {
             archivedCount += 1;
           },
           timeline: {
-            async refetch() {
+            async refetch(options?: Record<string, unknown>) {
+              timelineRequests.push({ agentId, options });
               return { entries: timelines.get(agentId) ?? [] };
             },
             async append(item: Record<string, unknown>) {
@@ -503,6 +508,7 @@ function createFailoverEnv(t: test.TestContext) {
     cwd,
     agents,
     timelines,
+    timelineRequests,
     appendedItems,
     createdAgents,
     sentMessages,
@@ -1196,6 +1202,15 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   });
   env.timelines.set("r1", [
     { item: { type: "user_message", text: "Review src/pay.ts thoroughly." } },
+    { item: { type: "assistant_message", text: "APPROVE" } },
+    // Reused via send_agent_prompt for a second round.
+    { item: { type: "user_message", text: "Round 2: review src/refund.ts." } },
+    {
+      item: {
+        type: "assistant_message",
+        text: "[System Error] You've hit your 5-hour limit · resets 6:50pm",
+      },
+    },
   ]);
   env.setUsage({
     providers: [
@@ -1252,9 +1267,19 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   assert.equal(env.sentMessages.length, 0);
   assert.equal(env.getArchivedCount(), 0);
   assert.ok(manager.getProviderCooldowns().has("claude"));
+  // Backup gets the latest assignment, and the quota notice is not passed off as progress.
+  const r1Prompt = String(env.createdAgents[0].options.prompt);
+  assert.match(r1Prompt, /Round 2: review src\/refund\.ts\./);
+  assert.doesNotMatch(r1Prompt, /Review src\/pay\.ts/);
+  assert.doesNotMatch(r1Prompt, /5-hour limit · resets/);
+  assert.equal(
+    env.timelineRequests.find((r) => r.agentId === "r1")?.options?.wholeTurns,
+    true,
+  );
 
   // Step 2: Now C1 hits 5h limit -> hands off to C2 (antigravity), preserving R1_backup (NOT dead r1!)
   env.agents.get("c1")!.status = "error";
+  env.agents.get("c1")!.currentModeId = "bypassPermissions";
   await manager.onTurnEnded(
     {
       agent: {
@@ -1279,6 +1304,11 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   assert.equal(env.createdAgents.length, 2);
   const c2Create = env.createdAgents[1];
   assert.equal(c2Create.options.parent, undefined);
+  // C1 ran unattended, so C2 inherits the provider's unattended mode.
+  assert.equal(
+    (c2Create.options.config as { modeId?: string }).modeId,
+    "full-access",
+  );
   const c2Prompt = String(c2Create.options.prompt);
   assert.match(c2Prompt, /backup-coord-1/);
   assert.doesNotMatch(c2Prompt, /agent_id=`r1`/);
