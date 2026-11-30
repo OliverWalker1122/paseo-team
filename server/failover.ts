@@ -55,6 +55,8 @@ import {
   DEFAULT_PROVIDER_COOLDOWN_MS,
   FALLBACK_CHECK_INTERVAL_MS,
   isFallbackProviderEligible,
+  isOverloadFailureMessage,
+  isQuotaFailureMessage,
   redactSensitiveText,
   RESET_GRACE_MS,
   type TimelineEntryLike,
@@ -181,14 +183,15 @@ function extractLatestAssistantSummary(
   return "";
 }
 
-function extractFirstUserPrompt(
+// Latest, not first: reused subagents get new assignments via send_agent_prompt.
+function extractLatestUserPrompt(
   page: TimelinePageLike | null | undefined,
   fallbackTitle: string,
   maxChars = 3200,
 ): string {
   const entries = Array.isArray(page?.entries) ? page.entries : [];
-  for (const entry of entries) {
-    const item = entry?.item;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]?.item;
     if (
       item?.type === "user_message" &&
       typeof item.text === "string" &&
@@ -200,10 +203,14 @@ function extractFirstUserPrompt(
   return truncateClean(fallbackTitle || "Continue assigned task", maxChars);
 }
 
+// Mode ids that skip every permission prompt (claude / codex / antigravity).
+const UNATTENDED_MODE_IDS = new Set(["bypassPermissions", "full-access"]);
+
 function resolveCoordinatorLaunchConfig(options: {
   spec: BaseRoleModelSpecDto;
   catalog: ProviderCatalogItemDto[];
   role?: AgentRoleDto;
+  inheritUnattended?: boolean;
 }): {
   provider: string;
   modeId?: string;
@@ -216,7 +223,12 @@ function resolveCoordinatorLaunchConfig(options: {
 
   let modeId: string | undefined;
   const configuredMode = spec.mode?.trim();
-  if (
+  const unattendedMode = options.inheritUnattended
+    ? availableModes.find((m) => UNATTENDED_MODE_IDS.has(m))
+    : undefined;
+  if (unattendedMode) {
+    modeId = unattendedMode;
+  } else if (
     configuredMode &&
     configuredMode !== "auto_default" &&
     (availableModes.length === 0 || availableModes.includes(configuredMode))
@@ -1248,17 +1260,25 @@ export class CoordinatorFailoverManager {
 
       this.clearWaitTimer(agentId, false);
       const handle = paseo.agents.ref(agentId);
+      // wholeTurns pulls the latest turn back to its user prompt even after 30+ tool calls.
       const page = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 30 })
+        ?.refetch?.({ direction: "tail", limit: 30, wholeTurns: true })
         .catch(() => null)) as TimelinePageLike | null;
-      const originalPrompt = extractFirstUserPrompt(
+      const originalPrompt = extractLatestUserPrompt(
         page,
         oldAgent.title ?? subRole,
       );
-      const partialProgress = extractLatestAssistantSummary(
+      const lastSummary = extractLatestAssistantSummary(
         page,
         MAX_SUBAGENT_SUMMARY_CHARS,
       );
+      // A one-line quota/overload notice is the error that triggered this handoff, not progress.
+      const partialProgress =
+        !lastSummary.includes("\n") &&
+        (isQuotaFailureMessage(lastSummary) ||
+          isOverloadFailureMessage(lastSummary))
+          ? ""
+          : lastSummary;
       const scopeLabel = labels[TEAM_SCOPE_LABEL_KEY]?.trim() || undefined;
       const fromModel = formatModelLabel(oldAgent);
       const launch = resolveCoordinatorLaunchConfig({
@@ -1690,6 +1710,7 @@ export class CoordinatorFailoverManager {
             archivedAt?: string | null;
             labels?: Record<string, string> | null;
             metadata?: Record<string, unknown>;
+            currentModeId?: string | null;
           }
         | undefined;
       if (!oldAgent || !oldAgent.cwd) {
@@ -1881,6 +1902,10 @@ export class CoordinatorFailoverManager {
       const launch = resolveCoordinatorLaunchConfig({
         spec: selectedSpec,
         catalog: providers,
+        // Keep the permission level the user granted the old coordinator.
+        inheritUnattended: UNATTENDED_MODE_IDS.has(
+          oldAgent.currentModeId ?? "",
+        ),
       });
 
       const handoffPrompt = buildCoordinatorHandoffPrompt({
