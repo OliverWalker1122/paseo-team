@@ -70,6 +70,7 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
       lang,
     });
 
+    assert.match(guide, /paseo_team_dispatch/);
     assert.match(guide, /create_agent/);
     assert.match(guide, /send_agent_prompt/);
     assert.match(guide, /\.worktrees/);
@@ -104,8 +105,8 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
     assert.match(
       guide,
       lang === "zh"
-        ? /不要用 `send_agent_prompt` 排队/
-        : /do not queue a new task onto it via `send_agent_prompt`/,
+        ? /不要对正在运行的 `agentId` 调用 `paseo_team_dispatch` 排队/
+        : /do not queue a new task onto its `agentId` via `paseo_team_dispatch`/,
     );
     // 5. Coordinator relies on Developer's reported checks instead of re-running test suites
     assert.match(

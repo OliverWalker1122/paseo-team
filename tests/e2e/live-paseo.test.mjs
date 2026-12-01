@@ -5,7 +5,7 @@
  * creates a brand-new chat with `metadata: { "paseo-team.enabled": true }`,
  * sends a plain natural-language prompt (NO `/paseo-team` prefix, ZERO `ToolSearch`
  * for plugin state tools!), and verifies the coordinator dispatches real Developer
- * and Code Reviewer subagents via Paseo's native `create_agent`.
+ * and Code Reviewer subagents via `paseo_team_dispatch`.
  *
  * Usage:
  *   PASEO_E2E_LIVE=1 PASEO_E2E_CWD=/path/to/test-repo npm run test:e2e
