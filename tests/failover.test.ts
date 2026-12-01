@@ -312,7 +312,10 @@ test("assessProviderUsage is fail-closed across multi-window reports and redacts
   assert.match(clean, /\[REDACTED\]/);
 });
 
-function createFailoverEnv(t: test.TestContext) {
+function createFailoverEnv(
+  t: test.TestContext,
+  fault?: "stop-refused" | "reply-lost" | "start-failed",
+) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-failover-"));
   const prevXdg = process.env.XDG_CONFIG_HOME;
   const cwd = path.join(tmp, "repo");
@@ -343,6 +346,23 @@ function createFailoverEnv(t: test.TestContext) {
     text: string;
     options?: unknown;
   }> = [];
+  const coordinatorStarts = new Map<string, string>();
+  function createdHandle(id: string) {
+    return {
+      id,
+      async send(prompt: string) {
+        const from = agents.get(id)?.metadata as Record<string, string>;
+        const previous = agents.get(from[TEAM_HANDOFF_FROM_METADATA_KEY]);
+        const previousMeta = previous?.metadata as Record<string, unknown>;
+        assert.equal(previousMeta[TEAM_HANDOFF_TO_METADATA_KEY], id);
+        if (fault === "start-failed") throw new Error("start failed");
+        coordinatorStarts.set(id, prompt);
+      },
+      async archive() {
+        archivedCount += 1;
+      },
+    };
+  }
   let archivedCount = 0;
   let createSeq = 0;
   let usageResponse: unknown = { providers: [] };
@@ -437,7 +457,7 @@ function createFailoverEnv(t: test.TestContext) {
                   Date.now() + createSeq * 1000,
                 ).toISOString(),
               });
-              return { id };
+              return createdHandle(id);
             },
           },
         };
@@ -462,7 +482,7 @@ function createFailoverEnv(t: test.TestContext) {
           },
           labels: {},
         });
-        return { id };
+        return createdHandle(id);
       },
       ref(agentId: string) {
         return {
@@ -471,6 +491,7 @@ function createFailoverEnv(t: test.TestContext) {
             return agent ? { agent } : null;
           },
           async setMetadata(patch: Record<string, unknown>) {
+            if (fault === "stop-refused") throw new Error("stop refused");
             const existing = agents.get(agentId);
             if (existing) {
               const next = {
@@ -481,6 +502,10 @@ function createFailoverEnv(t: test.TestContext) {
                 else next[k] = v;
               }
               existing.metadata = next;
+              if (fault === "reply-lost") {
+                fault = undefined;
+                throw new Error("reply lost");
+              }
             }
           },
           async send(text: string, options?: unknown) {
@@ -510,6 +535,7 @@ function createFailoverEnv(t: test.TestContext) {
     timelines,
     timelineRequests,
     appendedItems,
+    coordinatorStarts,
     createdAgents,
     sentMessages,
     paseo: paseo as never,
@@ -704,7 +730,8 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(createdConfig.modeId, "auto");
 
   // 2. Handoff prompt preserves Developer/Reviewer IDs, redacts secrets, and notes in-flight rev-1
-  const handoffPrompt = String(env.createdAgents[0].options.prompt);
+  assert.equal(env.createdAgents[0].options.prompt, undefined);
+  const handoffPrompt = String(env.coordinatorStarts.get("backup-coord-1"));
   assert.match(handoffPrompt, /dev-1/);
   assert.match(handoffPrompt, /rev-1/);
   assert.match(handoffPrompt, /send_agent_prompt/);
@@ -728,6 +755,14 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.deepEqual(newMeta[TEAM_DIRECTIVES_METADATA_KEY], {
     requireReview: true,
   });
+
+  const resume = await manager.controlRecovery(env.paseo, {
+    agentId: "coord-a",
+    action: "resume_now",
+  });
+  assert.equal(resume.ok, false);
+  assert.match(resume.message, /backup-coord-1/);
+  assert.equal(env.sentMessages.length, 0);
 
   // 4. Inline transition card appended to old coordinator timeline
   assert.equal(env.appendedItems.length, 1);
@@ -807,6 +842,36 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   );
   assert.equal(env.createdAgents.length, 1);
 });
+
+for (const fault of ["stop-refused", "reply-lost", "start-failed"] as const) {
+  test(`Coordinator handoff handles ${fault} without starting two coordinators`, async (t) => {
+    const env = createFailoverEnv(t, fault);
+    env.agents.set("old", {
+      id: "old",
+      cwd: env.cwd,
+      provider: "claude",
+      status: "idle",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    });
+    const manager = new CoordinatorFailoverManager();
+    t.after(() => manager.dispose());
+    const handoff = manager.manualHandoff(env.paseo, {
+      agentId: "old",
+      targetModel: "codex/gpt-6.2-astra",
+    });
+    if (fault === "reply-lost") {
+      assert.equal((await handoff).toAgentId, "backup-coord-1");
+    } else {
+      await assert.rejects(
+        handoff,
+        fault === "stop-refused" ? /stop refused/ : /startup was not confirmed/,
+      );
+    }
+    assert.equal(env.coordinatorStarts.size, fault === "reply-lost" ? 1 : 0);
+    assert.equal(env.getArchivedCount(), fault === "stop-refused" ? 1 : 0);
+    assert.equal(manager.isHandedOff("old"), fault !== "stop-refused");
+  });
+}
 
 test("CoordinatorFailoverManager supports wait_reset fail-closed scheduling, handoff_then_wait fallback, and manual recovery controls", async (t) => {
   const env = createFailoverEnv(t);
@@ -1309,7 +1374,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     (c2Create.options.config as { modeId?: string }).modeId,
     "full-access",
   );
-  const c2Prompt = String(c2Create.options.prompt);
+  const c2Prompt = String(env.coordinatorStarts.get("backup-coord-2"));
   assert.match(c2Prompt, /backup-coord-1/);
   assert.doesNotMatch(c2Prompt, /agent_id=`r1`/);
 

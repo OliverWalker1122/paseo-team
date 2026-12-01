@@ -158,6 +158,17 @@ Settings are saved to `~/.config/paseo-team/config.json` (or `$XDG_CONFIG_HOME/p
 
 When `mode` is omitted for a role, Paseo Team automatically picks the provider's recommended non-interactive mode (`auto-review` → `auto` → `acceptEdits` for Developer → provider default).
 
+### Coordinator handoff on Paseo 0.18.2
+
+Preventing a superseded coordinator from restarting requires the matching [daemon patch](patches/paseo-server-0.18.2.patch) and this plugin version. From the root of the daemon's `@getpaseo/server` 0.18.2 package, run the following during maintenance, then restart the daemon with the updated plugin. Reinstalling the server package replaces the patched files.
+
+```sh
+git apply --check /path/to/paseo-team/patches/paseo-server-0.18.2.patch
+git apply /path/to/paseo-team/patches/paseo-server-0.18.2.patch
+```
+
+The plugin prepares the successor with no initial prompt. The daemon stops the old coordinator's active turn and rejects later turns and native tool calls using its existing handoff metadata. The successor starts once the daemon acknowledges retirement.
+
 ## Security and privacy
 
 - Everything stays local on your machine. The plugin has no telemetry and makes no external network calls.
