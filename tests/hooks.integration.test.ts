@@ -6,6 +6,7 @@ import test from "node:test";
 import contribute, {
   extractToolName,
   isAutoAllowedTeamPermission,
+  isNativeAgentDispatchTool,
 } from "../index.server.ts";
 import { saveConfig } from "../server/config-store.ts";
 import { COORDINATOR_ROSTER_HINT } from "../server/prompts.ts";
@@ -16,6 +17,7 @@ import {
   saveConfigRpc,
   startTeamTaskRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
@@ -255,11 +257,12 @@ function createServerHarness(t: test.TestContext) {
   };
 }
 
-test("v7 server registers coordinator & failover lifecycle hooks and RPCs", (t) => {
+test("v7 server registers coordinator & failover lifecycle hooks and RPCs", async (t) => {
   const h = createServerHarness(t);
   assert.deepEqual([...h.hooks.keys()].sort(), [
     "agent.archive.after",
     "agent.close.after",
+    "agent.create.before",
     "agent.open.before",
     "agent.permission.before",
     "agent.turn.after",
@@ -276,6 +279,23 @@ test("v7 server registers coordinator & failover lifecycle hooks and RPCs", (t) 
     "create_agent",
   );
   assert.equal(extractToolName(null), null);
+  assert.equal(isNativeAgentDispatchTool("mcp__paseo__create_agent"), true);
+  assert.equal(isNativeAgentDispatchTool("paseo_team_dispatch"), false);
+
+  // Claude Team coordinators automatically hide native create_agent / send_agent_prompt at creation
+  const createdClaude = (await h.invokeHook("agent.create.before", {
+    request: {
+      workspaceId: "wks_1",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      config: { provider: "claude", title: "Team Coordinator" },
+    },
+  })) as {
+    config: { providerOptions: { disallowedTools: string[] } };
+  };
+  assert.deepEqual(createdClaude.config.providerOptions.disallowedTools, [
+    "mcp__paseo__create_agent",
+    "mcp__paseo__send_agent_prompt",
+  ]);
 });
 
 test("agent.open.before directly injects full team roster on Turn 1 when Team toggle or /paseo-team is active, and handles subagents & cross-worktree spawns", async (t) => {
@@ -325,7 +345,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
     undefined,
   );
 
-  // 2. Normal top-level chat gets tiny 1-line hint + read-only `paseo_team_roster` fallback
+  // 2. Normal top-level chat gets tiny 1-line hint + `paseo_team_roster` & `paseo_team_dispatch`
   const normalOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
@@ -337,7 +357,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   assert.deepEqual(normalOut.appendSystemPrompt, [COORDINATOR_ROSTER_HINT]);
   assert.deepEqual(
     normalOut.tools.map((x) => x.name),
-    ["paseo_team_roster"],
+    ["paseo_team_roster", "paseo_team_dispatch"],
   );
 
   // 3. New Workspace chat with composer Team toggle ON gets FULL protocol + exact role models immediately on Turn 1!
@@ -420,11 +440,31 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   assert.ok(crossWsOut);
   assert.deepEqual(
     crossWsOut.tools.map((x) => x.name),
-    ["paseo_team_roster"],
+    ["paseo_team_roster", "paseo_team_dispatch"],
   );
 
-  // 5. Team subagents (Developer, Expert, Plan/Code Reviewer) get concise role guides, ZERO custom tools,
-  //    and non-blocking `paseo-team.subagent: true` metadata.
+  // 5a. Native `create_agent` bypass from a Team coordinator (missing `paseo-team.dispatchedByPlugin`)
+  //     is synchronously rejected BEFORE Paseo can register a finishSubscription!
+  await assert.rejects(
+    async () =>
+      h.invokeHook("agent.open.before", {
+        request: {
+          ...baseReq,
+          agentId: "sub-native-bypass",
+          provider: "antigravity",
+          title: "Bypass Developer",
+          labels: {
+            "paseo.parent-agent-id": "nw-team-1",
+            [TEAM_ROLE_LABEL_KEY]: "developer",
+          },
+          metadata: {},
+        },
+      }),
+    /paseo_team_dispatch/,
+  );
+
+  // 5b. Plugin-dispatched Team subagents get concise role guides, ZERO custom tools,
+  //     and non-blocking `paseo-team.subagent: true` metadata.
   h.agentDirectory.set("sub-dev", { id: "sub-dev", metadata: {} });
   const devOut = (await h.invokeHook("agent.open.before", {
     request: {
@@ -436,6 +476,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
         "paseo.parent-agent-id": "nw-team-1",
         [TEAM_ROLE_LABEL_KEY]: "developer",
       },
+      metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
   assert.match(devOut.appendSystemPrompt[0], /Developer 指引/);
@@ -457,6 +498,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       provider: "antigravity",
       title: "Developer: fallback title match",
       labels: { "paseo.parent-agent-id": "nw-team-1" },
+      metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
   assert.match(titleDevOut.appendSystemPrompt[0], /Developer 指引/);
@@ -478,13 +520,14 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
         "paseo.parent-agent-id": "en-team-1",
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
       },
+      metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
   assert.match(revOut.appendSystemPrompt[0], /independent full-scope/i);
   assert.deepEqual(revOut.tools, []);
 });
 
-test("agent.permission.before auto-allows roster and native coordinator tools without opening dangerous permissions", async (t) => {
+test("agent.permission.before auto-allows plugin dispatch/roster & read-only tools while denying native coordinator dispatch", async (t) => {
   const h = createServerHarness(t);
 
   assert.equal(
@@ -497,7 +540,15 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
   );
   assert.equal(
     isAutoAllowedTeamPermission({
-      toolName: "mcp__paseo__create_agent",
+      toolName: "mcp__paseo__paseo_team_dispatch",
+      isTeamCoordinator: true,
+      isTeamSubagent: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isAutoAllowedTeamPermission({
+      toolName: "mcp__paseo__get_agent_status",
       isTeamCoordinator: true,
       isTeamSubagent: false,
     }),
@@ -506,7 +557,7 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
   assert.equal(
     isAutoAllowedTeamPermission({
       toolName: "mcp__paseo__create_agent",
-      isTeamCoordinator: false,
+      isTeamCoordinator: true,
       isTeamSubagent: false,
     }),
     false,
@@ -528,10 +579,24 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
     request: {
-      id: "perm-1",
+      id: "perm-dispatch",
+      kind: "tool",
+      toolName: "mcp__paseo__paseo_team_dispatch",
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-1",
+      parentAgentId: null,
+      title: "用户偏好设置",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-native-create",
       kind: "tool",
       toolName: "mcp__paseo__create_agent",
-      actions: [{ id: "allow-once", behavior: "allow" }],
+      actions: [{ id: "deny-once", behavior: "deny" }],
     },
   });
   await h.invokeHook("agent.permission.before", {
@@ -549,7 +614,8 @@ test("agent.permission.before auto-allows roster and native coordinator tools wi
     },
   });
   assert.deepEqual(h.permissionResponses, [
-    { agentId: "coord-1", requestId: "perm-1", behavior: "allow" },
+    { agentId: "coord-1", requestId: "perm-dispatch", behavior: "allow" },
+    { agentId: "coord-1", requestId: "perm-native-create", behavior: "deny" },
   ]);
 
   // Superseded coordinator (left visible in place after handoff) is actively denied tool permissions

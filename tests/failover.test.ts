@@ -20,6 +20,7 @@ import {
 import {
   COORDINATOR_HANDOFF_TIMELINE_KIND,
   TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_COUNT_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
@@ -735,7 +736,7 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   const handoffPrompt = String(env.coordinatorStarts.get("backup-coord-1"));
   assert.match(handoffPrompt, /dev-1/);
   assert.match(handoffPrompt, /rev-1/);
-  assert.match(handoffPrompt, /send_agent_prompt/);
+  assert.match(handoffPrompt, /paseo_team_dispatch/);
   assert.match(handoffPrompt, /\[REDACTED\]/);
   assert.doesNotMatch(handoffPrompt, /supersecretvalue/);
 
@@ -2011,4 +2012,131 @@ test("Boundary 5 (wait_reset child-first wake-up): coordinator defers while same
   await new Promise((r) => setTimeout(r, 140));
   assert.ok(env.sentMessages.length >= 1);
   assert.equal(env.sentMessages[0].agentId, "rw");
+});
+
+test("plugin-dispatched subagents route every completed turn to the sole active coordinator (before & after handoff) without waking superseded coordinators", async (t) => {
+  const env = createFailoverEnv(t);
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        expert: { model: "claude/claude-opus-5-5" },
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+    },
+  });
+
+  env.agents.set("coord-a", {
+    id: "coord-a",
+    workspaceId: "wks_1",
+    parentAgentId: null,
+    cwd: env.cwd,
+    status: "idle",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "修复主控脑裂",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-11-28T09:40:00.000Z",
+    updatedAt: "2026-11-28T09:50:00.000Z",
+  });
+  env.agents.set("dev-p", {
+    id: "dev-p",
+    workspaceId: "wks_1",
+    parentAgentId: "coord-a",
+    cwd: env.cwd,
+    status: "idle",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Developer",
+    labels: {
+      "paseo.parent-agent-id": "coord-a",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+    createdAt: "2026-11-28T09:41:00.000Z",
+    updatedAt: "2026-11-28T09:51:00.000Z",
+  });
+  env.timelines.set("dev-p", [
+    {
+      turnId: "t1",
+      item: { type: "assistant_message", text: "Wave 1 checks passed." },
+    },
+  ]);
+
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  // 1. Before handoff: plugin-dispatched subagent delivers directly to coord-a
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-p",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-a",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-a");
+  assert.match(env.sentMessages[0].text, /Wave 1 checks passed/);
+
+  // 2. Manual handoff while coord-a is running -> commits handoffTo and routes future turns ONLY to backup
+  env.agents.get("coord-a")!.status = "running";
+  const handoffRes = await manager.manualHandoff(env.paseo, {
+    agentId: "coord-a",
+  });
+  const backupId = handoffRes.toAgentId;
+  assert.ok(backupId);
+
+  const supersededCheck = await manager.runInCoordinatorLock(
+    env.paseo,
+    { id: "coord-a" },
+    () => manager.resolveSupersededTarget(env.paseo, "coord-a"),
+  );
+  assert.equal(supersededCheck, backupId);
+
+  // 3. Rework turn on dev-p finishes AFTER handoff -> delivered ONLY to backupId (coord-a receives 0 new messages!)
+  env.timelines.set("dev-p", [
+    {
+      turnId: "t2",
+      item: { type: "assistant_message", text: "Wave 2 rework verified." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-p",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-a",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.equal(env.sentMessages[1].agentId, backupId);
+  assert.match(env.sentMessages[1].text, /Wave 2 rework verified/);
 });

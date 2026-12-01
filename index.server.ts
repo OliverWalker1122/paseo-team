@@ -8,6 +8,7 @@ import {
   saveConfigRpc,
   startTeamTaskRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
@@ -22,6 +23,7 @@ import {
   buildConfigBundle,
   buildConversationGraphFromMap,
   createRosterTool,
+  createTeamDispatchTool,
   fetchLiveAgentMapOrNull,
   inferTeamRole,
   listActiveTreesFromMap,
@@ -55,17 +57,33 @@ export function extractToolName(req: unknown): string | null {
   return null;
 }
 
+class NativeTeamCreateBlockedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NativeTeamCreateBlockedError";
+  }
+}
+
+export function isNativeAgentDispatchTool(toolName: string | null): boolean {
+  if (!toolName) return false;
+  return /(?:^|__|_|\/|:|\.)(?:create_agent|send_agent_prompt)$/.test(toolName);
+}
+
 export function isAutoAllowedTeamPermission(options: {
   toolName: string | null;
   isTeamCoordinator: boolean;
   isTeamSubagent: boolean;
 }): boolean {
   if (!options.toolName || options.isTeamSubagent) return false;
-  if (/(?:^|__|_|\/|:|\.)paseo_team_roster$/.test(options.toolName)) {
+  if (
+    /(?:^|__|_|\/|:|\.)(?:paseo_team_roster|paseo_team_dispatch)$/.test(
+      options.toolName,
+    )
+  ) {
     return true;
   }
   if (!options.isTeamCoordinator) return false;
-  return /(?:^|__|_|\/|:|\.)(?:create_agent|send_agent_prompt|list_providers|list_models|list_profiles|inspect_provider|get_agent_status|get_agent_activity|list_agents|list_hosts|list_workspaces|list_pending_permissions)$/.test(
+  return /(?:^|__|_|\/|:|\.)(?:list_providers|list_models|list_profiles|inspect_provider|get_agent_status|get_agent_activity|list_agents|list_hosts|list_workspaces|list_pending_permissions)$/.test(
     options.toolName,
   );
 }
@@ -558,6 +576,56 @@ export default function contribute(server: PluginServerContext) {
     },
   );
 
+  const rosterTool = createRosterTool({
+    getProviderCooldowns: () => failover.getProviderCooldowns(),
+  });
+  const dispatchTool = createTeamDispatchTool({
+    getProviderCooldowns: () => failover.getProviderCooldowns(),
+    runInCoordinatorLock: (paseo, agent, task) =>
+      failover.runInCoordinatorLock(paseo, agent, task),
+    resolveSupersededTarget: (paseo, agentId, metaHint) =>
+      failover.resolveSupersededTarget(paseo, agentId, metaHint),
+    resolveCurrentSubagentId: (paseo, subagentId) =>
+      failover.resolveCurrentCoordinatorId(paseo, subagentId),
+  });
+
+  cleanups.push(
+    server.addHook("agent.create.before", async ({ request }) => {
+      const isTeamCoord =
+        request.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
+        hasTeamSlashPrefix(request.config?.title ?? "");
+      if (!isTeamCoord || request.config?.provider !== "claude") {
+        return undefined;
+      }
+      const prevOpts = (request.config.providerOptions ?? {}) as Record<
+        string,
+        unknown
+      >;
+      const prevDisallowed = Array.isArray(prevOpts.disallowedTools)
+        ? prevOpts.disallowedTools.filter(
+            (t): t is string => typeof t === "string",
+          )
+        : [];
+      const disallowedTools = [
+        ...new Set([
+          ...prevDisallowed,
+          "mcp__paseo__create_agent",
+          "mcp__paseo__send_agent_prompt",
+        ]),
+      ];
+      return {
+        ...request,
+        config: {
+          ...request.config,
+          providerOptions: {
+            ...prevOpts,
+            disallowedTools,
+          },
+        },
+      };
+    }),
+  );
+
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       try {
@@ -569,7 +637,7 @@ export default function contribute(server: PluginServerContext) {
         const parentAgentId = labels["paseo.parent-agent-id"];
 
         // 0. Superseded agents (coordinator OR subagent left visible in place
-        //    after handoff) get a strict read-only notice to prevent split-brain.
+        //    after handoff) get a strict read-only notice and ZERO plugin tools.
         const handedOffTo = failover.getHandedOffTarget(
           request.agentId,
           request.metadata as Record<string, unknown> | undefined,
@@ -578,17 +646,22 @@ export default function contribute(server: PluginServerContext) {
           const lang = detectPromptLanguage(request.title ?? "", "en");
           const notice = buildSupersededCoordinatorNotice(handedOffTo, lang);
           const existingPrompts = request.appendSystemPrompt ?? [];
-          if (existingPrompts.includes(notice)) return undefined;
+          const hasTools = (request.tools ?? []).length > 0;
+          if (existingPrompts.includes(notice) && !hasTools) {
+            return undefined;
+          }
           return {
             ...request,
-            appendSystemPrompt: [...existingPrompts, notice],
+            tools: [],
+            appendSystemPrompt: existingPrompts.includes(notice)
+              ? existingPrompts
+              : [...existingPrompts, notice],
           };
         }
 
         // 1. Team subagents get their concise role guide and ZERO custom plugin tools.
-        //    Explicit `paseo-team.role` labels always match directly; title-prefix fallback
-        //    applies ONLY when the parent session is an active Team chat so ordinary
-        //    non-team subagents or other Paseo skills are never hijacked.
+        //    Also block any native `create_agent` call from a Team coordinator (active or
+        //    superseded) synchronously BEFORE Paseo registers a host finishSubscription.
         let parentSnapCache:
           | {
               workspaceId?: string;
@@ -617,6 +690,31 @@ export default function contribute(server: PluginServerContext) {
               | undefined) ?? null;
           return parentSnapCache;
         };
+
+        if (
+          request.reason === "create" &&
+          parentAgentId &&
+          request.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true
+        ) {
+          const parentSnap = await loadParentSnap();
+          const parentWs = parentSnap?.workspaceId;
+          const sameWorkspace = !parentWs || parentWs === request.workspaceId;
+          const parentIsTeamOrSuperseded = Boolean(
+            parentSnap?.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
+            parentSnap?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] ||
+            parentSnap?.metadata?.[TEAM_HANDOFF_GROUP_METADATA_KEY] ||
+            failover.isHandedOff(
+              parentAgentId,
+              parentSnap?.metadata as Record<string, unknown> | undefined,
+            ) ||
+            hasTeamSlashPrefix(parentSnap?.title ?? ""),
+          );
+          if (sameWorkspace && parentIsTeamOrSuperseded) {
+            throw new NativeTeamCreateBlockedError(
+              "In Paseo Team mode, dispatch subagents via `paseo_team_dispatch` instead of native `create_agent`.",
+            );
+          }
+        }
 
         let subagentRole = inferTeamRole({ labels });
         if (!subagentRole && parentAgentId) {
@@ -665,6 +763,7 @@ export default function contribute(server: PluginServerContext) {
                   });
           return {
             ...request,
+            tools: [],
             appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
           };
         }
@@ -682,13 +781,17 @@ export default function contribute(server: PluginServerContext) {
         // 3. Top-level / cross-workspace interactive chats:
         //    - When Team mode is ON (composer toggle, `/paseo-team`, or backup handoff),
         //      directly inject the complete protocol + resolved role model roster (zero extra turns!).
-        //    - Otherwise inject only the 1-line hint + read-only `paseo_team_roster` fallback tool.
+        //    - Otherwise inject only the 1-line hint; attach both `paseo_team_roster` and
+        //      `paseo_team_dispatch` so mid-chat `/paseo-team` works without needing a reload.
         const teamEnabled =
           request.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
           hasTeamSlashPrefix(request.title ?? "");
         const existingTools = request.tools ?? [];
         const hasRosterTool = existingTools.some(
           (t) => t.name === "paseo_team_roster",
+        );
+        const hasDispatchTool = existingTools.some(
+          (t) => t.name === "paseo_team_dispatch",
         );
         const existingPrompts = request.appendSystemPrompt ?? [];
         const promptsToAppend: string[] = [];
@@ -777,9 +880,14 @@ export default function contribute(server: PluginServerContext) {
           promptsToAppend.push(COORDINATOR_ROSTER_HINT);
         }
 
-        if (hasRosterTool && promptsToAppend.length === 0) {
+        if (hasRosterTool && hasDispatchTool && promptsToAppend.length === 0) {
           return undefined;
         }
+        const nextTools = [
+          ...existingTools,
+          ...(hasRosterTool ? [] : [rosterTool]),
+          ...(hasDispatchTool ? [] : [dispatchTool]),
+        ];
         return {
           ...request,
           ...(promptsToAppend.length > 0
@@ -787,18 +895,12 @@ export default function contribute(server: PluginServerContext) {
                 appendSystemPrompt: [...existingPrompts, ...promptsToAppend],
               }
             : {}),
-          ...(hasRosterTool
-            ? {}
-            : {
-                tools: [
-                  ...existingTools,
-                  createRosterTool({
-                    getProviderCooldowns: () => failover.getProviderCooldowns(),
-                  }),
-                ],
-              }),
+          tools: nextTools,
         };
       } catch (err) {
+        if (err instanceof NativeTeamCreateBlockedError) {
+          throw err;
+        }
         console.error("[paseo-team] agent.open.before error:", err);
         return undefined;
       }
@@ -850,6 +952,31 @@ export default function contribute(server: PluginServerContext) {
           const isTeamCoordinator =
             agent.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
             hasTeamSlashPrefix(agent.title ?? "");
+
+          if (
+            isTeamCoordinator &&
+            !isTeamSubagent &&
+            isNativeAgentDispatchTool(toolName)
+          ) {
+            const denyAction = Array.isArray(request.actions)
+              ? request.actions.find((a) => a.behavior === "deny")
+              : undefined;
+            await paseo.agents
+              .ref(agent.id)
+              .respondToPermission({
+                requestId: request.id,
+                response: {
+                  behavior: "deny",
+                  message:
+                    "Use `paseo_team_dispatch` instead of native `create_agent` / `send_agent_prompt` in Paseo Team mode.",
+                  ...(denyAction?.id
+                    ? { selectedActionId: denyAction.id }
+                    : {}),
+                },
+              })
+              .catch(() => {});
+            return;
+          }
 
           if (
             isAutoAllowedTeamPermission({

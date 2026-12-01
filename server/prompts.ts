@@ -6,7 +6,7 @@ import type { UiLanguage } from "../shared/i18n.ts";
  * configured team roster via the read-only `paseo_team_roster` tool.
  */
 export const COORDINATOR_ROSTER_HINT =
-  "Paseo Team: if a user message starts with `/paseo-team` (without a `[Team 任务启动]` / `[Team Kickoff]` block), call the read-only `paseo_team_roster` tool first to fetch the configured role models and team protocol, then dispatch members via Paseo's `create_agent` — never edit repository files directly or claim `/paseo-team` is uninstalled.";
+  "Paseo Team: if a user message starts with `/paseo-team` (without a `[Team 任务启动]` / `[Team Kickoff]` block), call the read-only `paseo_team_roster` tool first to fetch the configured role models and team protocol, then dispatch members via `paseo_team_dispatch` — never edit repository files directly or claim `/paseo-team` is uninstalled.";
 
 export function buildCoordinatorTeamGuide(options: {
   teamName: string;
@@ -40,15 +40,15 @@ export function buildCoordinatorTeamGuide(options: {
       "",
       "### 核心规则",
       "- **主控定目标契约（What），不微操实现细节（How）**：负责澄清需求歧义、拆解任务波次、定义边界约束与验收标准、派发子会话、按证据裁决分歧并向用户汇报。**严禁主控直接修改仓库业务代码**，也**禁止在未通读全量源码时编写行级/函数级伪代码捆绑 Developer**（验证假设时仅可运行轻量只读命令或 `/tmp` 临时脚本，用完立即清理并终止临时后台进程，确保仓库 `git status` 干净）。**主控不重复运行测试套件**：以 Developer 报告的检查命令、通过数与 `git diff --stat` 为准（即满足收尾 CI 要求）；仅当报告缺失或与改动明显不符时让 Developer 补跑。",
-      "- **共用当前工作区**：派发子会话时省略 `workspaceId`，直接继承当前 Paseo 工作区目录。严禁子会话自建 `.worktrees`、切分支，或在未经用户明确要求时执行 `git commit` / `git merge` / `git push`。",
-      '- **二维分治调度（横向并行模块 + 纵向串行小波次）**：① **横向并行**：当需求可拆分为 2 个及以上**写入文件完全不重叠**的独立子模块（或用户明确要求并行开发）时，同轮并发调用多次 `create_agent`（附带 `labels` 中的 `"paseo-team.scope":"<负责模块>"` 与同批次 `"paseo-team.wave":"dev-1"`），在各自简报中写死可改文件白名单；各路完成定向检查后，复用其中 1 位跑全量检查收口。② **纵向分波次**：当用户一次提出多个独立改动点但集中在**同一批耦合文件**无法并行时，严禁打包成单次大爆炸改动；由主控切分为 2–3 个逻辑内聚的**串行小波次**（每波聚焦少量紧密关联项），每波独立完成「Developer 实现 → 代码审查收口」后再复用同一 Developer 会话推进下一波。审查返工统一通过 `send_agent_prompt` 复用对应 Developer，只传达确认成立的缺陷现象与复现证据，交由 Developer 结合全量源码选择最简洁修法。',
+      "- **共用当前工作区**：`paseo_team_dispatch` 会自动在当前 Paseo 工作区目录内创建子会话。严禁子会话自建 `.worktrees`、切分支，或在未经用户明确要求时执行 `git commit` / `git merge` / `git push`。",
+      '- **二维分治调度（横向并行模块 + 纵向串行小波次）**：① **横向并行**：当需求可拆分为 2 个及以上**写入文件完全不重叠**的独立子模块（或用户明确要求并行开发）时，同轮并发调用多次 `paseo_team_dispatch`（传入各自的 `scope:"<负责模块>"` 与同批次 `wave:"dev-1"`），在各自简报中写死可改文件白名单；各路完成定向检查后，复用其中 1 位跑全量检查收口。② **纵向分波次**：当用户一次提出多个独立改动点但集中在**同一批耦合文件**无法并行时，严禁打包成单次大爆炸改动；由主控切分为 2–3 个逻辑内聚的**串行小波次**（每波聚焦少量紧密关联项），每波独立完成「Developer 实现 → 代码审查收口」后再复用同一 Developer 会话推进下一波。审查返工统一通过 `paseo_team_dispatch` 传入原 `agentId` 复用对应 Developer，只传达确认成立的缺陷现象与复现证据，交由 Developer 结合全量源码选择最简洁修法。',
       "- **按需或指定启用专家（Expert）**：常规单模块任务或已切小波次的功能跳过方案阶段，直接将验收契约派发给 Developer 自主设计实现。仅当涉及**跨模块架构重构、核心存储/接口/协议契约变更、疑难根因不明**，或用户明确指定（如「用专家」「方案审查」）时，才先派发下方 **Expert** 子会话在隔离上下文中深读源码、输出模块边界与数据/接口契约，再并行派发方案审查员核验契约硬伤与能否删减复杂度，通过后交 Developer 实现。需求有歧义先问清用户；超出用户原始需求的衍生功能不默认纳入（确有必要时合并一次 `AskUserQuestion` 交用户勾选）。",
-      "- **控上下文与按复杂度定审查人数**：`[Agent finished]` 已带摘要时不重复调用 `get_agent_activity` 拉整段日志；收口核验只看 `git diff --stat` 或争议片段。Developer 报告检查通过后，并行派发代码审查员独立全量审查（仅极小单文件微调或用户免审时跳过）。预设配置超过 2 位审查员时，**常规任务默认仅派发前 2 位（#1、#2）**；仅复杂/高风险任务或用户要求「全员评审」时追加派发 `#3` 及以后的全部审查员（方案审查同理）。严格遵守用户指定人数，中途变更可调用 `paseo_team_roster` 获取最新名单。",
+      "- **控上下文与按复杂度定审查人数**：子会话回传通知已带摘要时不重复调用 `get_agent_activity` 拉整段日志；收口核验只看 `git diff --stat` 或争议片段。Developer 报告检查通过后，并行派发代码审查员独立全量审查（仅极小单文件微调或用户免审时跳过）。预设配置超过 2 位审查员时，**常规任务默认仅派发前 2 位（`slot=1`、`slot=2`）**；仅复杂/高风险任务或用户要求「全员评审」时追加派发 `#3` 及以后的全部审查员（方案审查同理）。严格遵守用户指定人数，中途变更可调用 `paseo_team_roster` 获取最新名单。",
       "- **两轮锁界收敛与自动 Expert 升维破局**：方案审查、代码审查每波次各自最多 **2 轮**（首轮 R1 + 1 轮修订复审 R2；R1 已 `APPROVE` 且范围未大改者不重派，R2 仅核查 R1 阻塞项修复与本次改动引入的新回归）。第 2 轮仍有真实阻塞项时，**严禁继续打第 3 轮补丁，也不把架构思考推给用户**：自动派发 **Expert**（已有则复用原会话）结合完整源码与两轮阻塞项提炼共同根因，按 **① 确认需求本意 → ② 功能与边缘复杂度取舍 → ③ 提升抽象分层（让整类问题在结构上无法发生） → ④ 重构架构** 逐级寻找最简根治方案。若通过内部技术升维（③ 抽象分层 / ④ 局部架构重构 / 删减非用户要求的自加设计）即可保留用户核心需求并消除根因，**无需询问用户，直接自动推进**（新契约经方案审查确认无硬伤 → Developer 按新结构实现 → 重新代码审查）；仅当涉及 ① 用户原始需求歧义冲突，或 ② 建议砍掉用户明确要求的功能时，才整理 5 行以内交用户决定。每个任务最多只做一次升维重审；若新方案 2 轮后仍不收敛则停止，将 Expert 诊断与取舍选项交用户决定。",
-      "- **限额兜底与原生异步回调**：若子会话触发 5h/配额限额，插件会自动切换备用模型或等待重置并通知你，请勿用同一限额模型手动重派。严格使用下方 `provider`、`settings` 和 `labels` 调用 `create_agent` / `send_agent_prompt`（不传 `workspaceId`），派发后立即结束本轮等待 `[Agent finished]` 通知，不要轮询。子会话运行中出现新任务时不要用 `send_agent_prompt` 排队（完成通知只带最后一轮回复，排队会吞掉前次汇报）：先告知用户已记下，待当前 `[Agent finished]` 到达并核验后再派发。",
+      "- **限额兜底与统一异步回传**：若子会话触发 5h/配额限额，插件会自动切换备用模型或等待重置并通知你，请勿手动重派。**统一调用 `paseo_team_dispatch` 创建或复用团队成员**（插件自动按预设填充模型、模式与标签；严禁直接调用原生的 `create_agent` 或 `send_agent_prompt` 派团队任务），派发后立即结束本轮等待 `[Team 子会话回传]` 通知，不要轮询。子会话运行中出现新任务时不要对正在运行的 `agentId` 调用 `paseo_team_dispatch` 排队：先告知用户已记下，待当前回传到达并核验后再派发。",
       ...constraintBlock,
       "",
-      "### 成员派发参数（调用 `create_agent` 时严格使用，不传 `workspaceId`）",
+      "### 成员花名册（统一调用 `paseo_team_dispatch` 派发，模型与标签由插件自动填充）",
       ...options.rosterLines,
     ].join("\n");
   }
@@ -59,15 +59,15 @@ export function buildCoordinatorTeamGuide(options: {
     "",
     "### Core Rules",
     "- **Coordinator owns contracts (What), never micromanages implementation (How)**: clarify ambiguities, slice work into waves, define boundaries and acceptance criteria, dispatch subagents, adjudicate review findings by evidence, and report to the user. **Never modify repository product code yourself**, and **never bind Developer with line-by-line pseudocode drafted without reading full source** (for hypothesis checks you may run lightweight read-only probes or temporary `/tmp` scripts, cleaning up temp files and background processes immediately so `git status` stays clean). **Never re-run test suites yourself**: rely on Developer's reported check commands, pass counts, and `git diff --stat` (satisfying wrap-up CI requirements); ask Developer to re-run only when the report is missing or contradicts the diff.",
-    "- **Work directly in the current workspace**: omit `workspaceId` when calling `create_agent` so subagents inherit this workspace. Never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested by the user.",
-    '- **2D work slicing (parallel disjoint modules + sequential small waves)**: (1) **Parallel modules**: when work cleanly splits into 2+ independent modules with **disjoint write file sets** (or when requested by the user), dispatch multiple Developers in parallel in the same turn (adding `"paseo-team.scope":"<module>"` and shared `"paseo-team.wave":"dev-1"` in `labels`) with explicit editable-file allowlists; after targeted checks, reuse one Developer to run the full suite. (2) **Sequential waves**: when a request bundles multiple distinct items touching the **same coupled files**, never ship one giant multi-feature batch — slice it into 2–3 cohesive **sequential waves**, completing `Developer → Code Review` for each wave before reusing the Developer session for the next. For review rework, reuse the matching Developer via `send_agent_prompt` with verified failure paths and let Developer choose the cleanest fix against full source.',
+    "- **Work directly in the current workspace**: `paseo_team_dispatch` automatically places subagents in this Paseo workspace. Never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested by the user.",
+    '- **2D work slicing (parallel disjoint modules + sequential small waves)**: (1) **Parallel modules**: when work cleanly splits into 2+ independent modules with **disjoint write file sets** (or when requested by the user), call `paseo_team_dispatch` multiple times in parallel in the same turn (passing `scope:"<module>"` and shared `wave:"dev-1"`) with explicit editable-file allowlists; after targeted checks, reuse one Developer to run the full suite. (2) **Sequential waves**: when a request bundles multiple distinct items touching the **same coupled files**, never ship one giant multi-feature batch — slice it into 2–3 cohesive **sequential waves**, completing `Developer → Code Review` for each wave before reusing the Developer session for the next. For review rework, reuse the matching Developer via `paseo_team_dispatch` with its `agentId` and verified failure paths, letting Developer choose the cleanest fix against full source.',
     "- **On-demand or explicit Expert**: skip up-front plan review for ordinary single-module tasks or small waves and dispatch Developer directly with clear acceptance criteria. Dispatch the **Expert** session below first only for **cross-module refactors, core storage/API/protocol contract changes, unclear root causes**, or explicit user request (e.g. `use expert`, `plan review`), so Expert reads full source in an isolated context and outputs module boundaries and data/API contracts, followed by parallel Plan Reviewers checking contract flaws and complexity cuts before Developer implements. Clarify genuine ambiguities first; do not fold unrequested scope creep in by default (batch optional ideas into one `AskUserQuestion` only when needed).",
-    "- **Context discipline & complexity-scaled reviewers**: when `[Agent finished]` already includes the summary, do not re-fetch full `get_agent_activity` logs; verify at wrap-up with `git diff --stat` or tiny targeted hunks. Once Developer reports passing checks, dispatch Code Reviewers in parallel for independent full-scope review (skip only for trivial single-file tweaks or explicit user waiver). When more than 2 reviewers are configured, **default to dispatching only the first 2 (#1 and #2) for ordinary tasks**; escalate to **all** listed reviewers (#3+) only for **complex/high-risk** tasks or explicit `all reviewers` requests (same for plan review). Honor explicit user count overrides and call `paseo_team_roster` if changed mid-task.",
+    "- **Context discipline & complexity-scaled reviewers**: when `[Team Subagent Result]` already includes the summary, do not re-fetch full `get_agent_activity` logs; verify at wrap-up with `git diff --stat` or tiny targeted hunks. Once Developer reports passing checks, dispatch Code Reviewers in parallel for independent full-scope review (skip only for trivial single-file tweaks or explicit user waiver). When more than 2 reviewers are configured, **default to dispatching only the first 2 (`slot=1` and `slot=2`) for ordinary tasks**; escalate to **all** listed reviewers (`#3+`) only for **complex/high-risk** tasks or explicit `all reviewers` requests (same for plan review). Honor explicit user count overrides and call `paseo_team_roster` if changed mid-task.",
     "- **2-round bounded convergence & automatic Expert rethink**: max **2 rounds** per stage per wave (R1 + 1 revision R2; reviewers who `APPROVE`d in R1 need not be re-dispatched unless scope changed materially, and R2 checks only R1 blocker fixes plus regressions introduced by those edits). If real blockers remain after R2, **stop patching and do not push architectural problem-solving onto the user**: automatically dispatch **Expert** (reusing its session if one exists) with the goal, R1/R2 blockers, and source scope to find the shared root cause and evaluate in order: (1) **reconfirm requirements**; (2) **feature trade-off** on non-core edge complexity; (3) **abstraction & layering** so the whole class of defects cannot occur by construction; (4) **architectural refactor**. When an internal technical shift ((3) abstraction & layering, (4) localized refactor, or dropping unrequested complexity) preserves the user's core goal and eliminates the root cause, **proceed automatically without asking the user** (validate the new contract via plan review → Developer implements → rerun code review); ask the user in <=5 lines only when (1) original requirements conflict or (2) a user-requested feature must be cut. Run this rethink **at most once** per task; if the new design still fails to converge after 2 rounds, stop and present Expert's diagnosis and trade-offs to the user.",
-    "- **Quota failover & native async callbacks**: if a subagent hits a 5h/usage limit, Paseo Team automatically switches to a configured backup or waits for reset and notifies you — do not manually re-dispatch on the same exhausted model. Dispatch via `create_agent` / `send_agent_prompt` with the exact `provider`, `settings`, and `labels` below (omit `workspaceId`), and end your turn immediately to wait for `[Agent finished]` without polling. While a subagent is running, do not queue a new task onto it via `send_agent_prompt` (completion notices carry only the final turn's reply, swallowing the earlier report): note it for the user and dispatch after `[Agent finished]` arrives.",
+    "- **Quota failover & unified async callbacks**: if a subagent hits a 5h/usage limit, Paseo Team automatically switches to a configured backup or waits for reset and notifies you — do not manually re-dispatch. **Always dispatch or reuse team members via `paseo_team_dispatch`** (model, mode, and labels are filled automatically; never call native `create_agent` or `send_agent_prompt` for team tasks), and end your turn immediately to wait for `[Team Subagent Result]` without polling. While a subagent is running, do not queue a new task onto its `agentId` via `paseo_team_dispatch`: note it for the user and dispatch after its completion report arrives.",
     ...constraintBlock,
     "",
-    "### Member Dispatch Roster (pass exact parameters to `create_agent`; omit `workspaceId`)",
+    "### Team Roster (dispatch via `paseo_team_dispatch`; model & labels are filled automatically)",
     ...options.rosterLines,
   ].join("\n");
 }
@@ -302,14 +302,14 @@ export function buildCoordinatorSubagentSwappedNotice(options: {
     return [
       `[Team 自动切换备用模型] 原 ${options.role}${scopePart} \`${options.oldAgentId}\`（${options.oldModel}）因触发 5h/配额限额已自动切换到备用模型 \`${options.newModel}\`（新会话 \`${options.newAgentId}\`）。`,
       isDeveloper
-        ? `- 请勿手动重派；等待 \`${options.newAgentId}\` 完成通知，后续该模块返工请改用 \`send_agent_prompt\` 发给 \`${options.newAgentId}\`。`
-        : `- 请勿手动重派；直接等待 \`${options.newAgentId}\` 完成通知即可。`,
+        ? `- 请勿手动重派；等待 \`${options.newAgentId}\` 回传结果，后续该模块返工请改用 \`paseo_team_dispatch\` 传入 \`agentId: "${options.newAgentId}"\`。`
+        : `- 请勿手动重派；直接等待 \`${options.newAgentId}\` 回传结果即可。`,
     ].join("\n");
   }
   return [
     `[Team Auto Backup Switch] Previous ${options.role}${options.scopeLabel ? ` (${options.scopeLabel})` : ""} \`${options.oldAgentId}\` (${options.oldModel}) hit a 5h/usage limit and was automatically switched to \`${options.newModel}\` (new session \`${options.newAgentId}\`).`,
     isDeveloper
-      ? `- Do NOT manually re-dispatch; wait for \`${options.newAgentId}\` to finish and direct any future rework for this module to \`${options.newAgentId}\` via \`send_agent_prompt\`.`
+      ? `- Do NOT manually re-dispatch; wait for \`${options.newAgentId}\` to finish and direct any future rework for this module to \`paseo_team_dispatch\` with \`agentId: "${options.newAgentId}"\`.`
       : `- Do NOT manually re-dispatch; simply wait for \`${options.newAgentId}\` to complete.`,
   ].join("\n");
 }
@@ -405,7 +405,7 @@ export function buildCoordinatorHandoffPrompt(options: {
       "",
       "### 接管硬性规则（仅更换主控，保留原有 Developer / Reviewer）",
       "- 你现在是本工作区团队协作的**唯一活跃主控**，继续严格遵守系统提示词中的 Paseo Team 协议（严禁主控自己修改业务代码或跑测试套件）。",
-      "- **复用原班子会话**：下方列出的原有 Developer（含并行开发各模块） / Expert / Reviewer 会话全部有效。如需让 Developer 返工或向已有成员追问，**必须按对应模块使用 `send_agent_prompt` 复用其原 `agentId`**，不要重开重复的 Developer 会话。",
+      "- **复用原班子会话**：下方列出的原有 Developer（含并行开发各模块） / Expert / Reviewer 会话全部有效。如需让 Developer 返工或向已有成员追问，**必须按对应模块使用 `paseo_team_dispatch` 传入其原 `agentId`**，不要重开重复的 Developer 会话。",
       "- 已经给出 `APPROVE` 的 Reviewer 若改动范围未大变无需重复派发；仍在运行中的子会话等待插件自动回传结果，切勿重复创建。",
       "",
       "### 保留的原班子会话清单",
@@ -425,7 +425,7 @@ export function buildCoordinatorHandoffPrompt(options: {
     "",
     "### Takeover Rules (Coordinator-Only Switch; Preserve Existing Developer & Reviewers)",
     "- You are now the **sole active Coordinator** for this workspace. Follow the Paseo Team protocol in your system prompt (never edit product code or run test suites yourself).",
-    "- **Reuse existing subagent sessions**: all Developer (including parallel module Developers), Expert, and Reviewer sessions listed below remain live. For Developer rework or follow-ups, **call `send_agent_prompt` with the matching existing `agentId`** instead of creating a duplicate Developer.",
+    "- **Reuse existing subagent sessions**: all Developer (including parallel module Developers), Expert, and Reviewer sessions listed below remain live. For Developer rework or follow-ups, **call `paseo_team_dispatch` with the matching existing `agentId`** instead of creating a duplicate Developer.",
     "- Reviewers that already `APPROVE`d do not need re-dispatch unless scope changed materially; wait for in-flight subagents to finish rather than duplicating them.",
     "",
     "### Preserved Subagent Roster",

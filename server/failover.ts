@@ -14,6 +14,7 @@ import {
   type ProviderCatalogItemDto,
   type RoleModelSpecDto,
   TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_COUNT_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
@@ -463,6 +464,68 @@ export class CoordinatorFailoverManager {
     return typeof val === "string" && val.trim() ? val.trim() : null;
   }
 
+  /**
+   * Serializes coordinator tool dispatches (`paseo_team_dispatch`) and handoffs on the
+   * exact same per-team lock so ownership checks and dispatch admissions are atomic.
+   */
+  async runInCoordinatorLock<T>(
+    paseo: PaseoApi,
+    agent: {
+      id: string;
+      parentAgentId?: string | null;
+      labels?: Record<string, string> | null;
+      metadata?: Record<string, unknown> | null;
+    },
+    task: () => Promise<T>,
+  ): Promise<T> {
+    const treeKey = await this.resolveTreeKey(agent, paseo);
+    return this.withTreeLock(treeKey, task);
+  }
+
+  /**
+   * Checks both in-memory cache and persisted agent metadata to verify whether an agent
+   * has already handed off duties (survives plugin reloads without host patches).
+   */
+  async resolveSupersededTarget(
+    paseo: PaseoApi,
+    agentId: string,
+    metadataHint?: Record<string, unknown> | null,
+  ): Promise<string | null> {
+    const fast = this.getHandedOffTarget(agentId, metadataHint);
+    if (fast) {
+      this.handedOffTo.set(agentId, fast);
+      return fast;
+    }
+    const refreshed = await paseo.agents
+      .ref(agentId)
+      .refresh()
+      .catch(() => null);
+    const storedMeta = asMetadataRecord(refreshed?.agent?.metadata);
+    const storedTarget = this.getHandedOffTarget(agentId, storedMeta);
+    if (storedTarget) {
+      this.handedOffTo.set(agentId, storedTarget);
+      return storedTarget;
+    }
+    return null;
+  }
+
+  /**
+   * Follows any handoff chain (`startId -> B -> C`) and returns the current live owner
+   * (`startId` itself when no handoff has occurred).
+   */
+  async resolveCurrentCoordinatorId(
+    paseo: PaseoApi,
+    startId: string,
+    liveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<string> {
+    const movedTarget = await this.resolveActiveCoordinatorTarget(
+      paseo,
+      startId,
+      liveMap,
+    );
+    return movedTarget ?? startId;
+  }
+
   private clearWaitTimer(agentId: string, clearSnapshot = false): void {
     const existing = this.waitStates.get(agentId);
     if (existing) {
@@ -568,10 +631,12 @@ export class CoordinatorFailoverManager {
   }
 
   /**
-   * Forwards finished results of in-flight subagents (Developer / Reviewer / Expert)
-   * that were running when their original coordinator handed off. Consumes the
-   * one-shot pending-bridge registration so subsequent turns initiated directly by
-   * the new coordinator via `send_agent_prompt` use Paseo's native callback without duplicates.
+   * Delivers finished results of Team subagents (Developer / Reviewer / Expert) to the
+   * current active coordinator:
+   * - Subagents created/reused via `paseo_team_dispatch` (or subagent failover) carry
+   *   `paseo-team.dispatchedByPlugin: true` with ZERO host finish-subscriptions, so every
+   *   completed/failed turn routes along the handoff chain to the sole active coordinator.
+   * - Legacy subagents without that marker fall back to one-shot `pendingBridgeIds` bridging.
    */
   private async maybeBridgeSubagentCompletion(
     agent: PluginHookAgent,
@@ -581,17 +646,20 @@ export class CoordinatorFailoverManager {
   ): Promise<void> {
     const parentId = extractParentAgentId(agent);
     if (!parentId || agent.background) return;
+
+    const childMeta = asMetadataRecord(agent.metadata);
+    const isPluginDispatched = childMeta[TEAM_DISPATCHED_METADATA_KEY] === true;
+    if (isPluginDispatched && outcome.kind === "canceled") {
+      return;
+    }
+
     const liveMap = await fetchLiveAgentMap(paseo);
-    const activeCoordId = await this.resolveActiveCoordinatorTarget(
-      paseo,
-      parentId,
-      liveMap,
-    );
+
+    const activeCoordId = isPluginDispatched
+      ? await this.resolveCurrentCoordinatorId(paseo, parentId, liveMap)
+      : await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap);
     if (!activeCoordId || activeCoordId === agent.id) return;
 
-    // Only bridge subagents that were actually in-flight at handoff time (either
-    // tracked in memory or persisted on the active coordinator's metadata across reloads).
-    let isPendingBridge = this.pendingBridgeChildren.has(agent.id);
     const activeSnap = (
       await paseo.agents
         .ref(activeCoordId)
@@ -615,10 +683,14 @@ export class CoordinatorFailoverManager {
           (x): x is string => typeof x === "string" && Boolean(x),
         )
       : [];
-    if (!isPendingBridge && persistedBridgeIds.includes(agent.id)) {
-      isPendingBridge = true;
+
+    if (!isPluginDispatched) {
+      // Legacy fallback: only bridge subagents that were in-flight at handoff time.
+      const isPendingBridge =
+        this.pendingBridgeChildren.has(agent.id) ||
+        persistedBridgeIds.includes(agent.id);
+      if (!isPendingBridge) return;
     }
-    if (!isPendingBridge) return;
 
     const dedupeKey = `${agent.id}:${turnId ?? outcome.kind}:${this.now() >> 12}`;
     const stableKey = turnId ? `${agent.id}:${turnId}` : dedupeKey;
@@ -1338,6 +1410,7 @@ export class CoordinatorFailoverManager {
         labels: preservedLabels,
         metadata: {
           [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
           [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
           [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
           [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
@@ -1998,6 +2071,21 @@ export class CoordinatorFailoverManager {
       this.handedOffTo.set(agentId, newAgentId);
       for (const childId of inFlightSubagentIds) {
         this.pendingBridgeChildren.set(childId, handoffGroupId);
+      }
+
+      // If the old coordinator was actively mid-turn (e.g. manual handoff button),
+      // reload its session via the public SDK so the running turn stops immediately
+      // and `paseo_team_dispatch` is stripped on reopen; skip when already idle/error.
+      if (
+        (oldAgent.status === "running" ||
+          oldAgent.status === "initializing" ||
+          oldAgent.status === "awaiting_permission") &&
+        typeof (handle as { reload?: () => Promise<unknown> }).reload ===
+          "function"
+      ) {
+        await (handle as { reload: () => Promise<unknown> })
+          .reload()
+          .catch(() => {});
       }
 
       const nowIso = new Date(this.now()).toISOString();

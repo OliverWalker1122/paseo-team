@@ -10,6 +10,7 @@ import {
   buildConversationGraph,
   buildConversationGraphFromMap,
   createRosterTool,
+  createTeamDispatchTool,
   inferTeamRole,
   listActiveTrees,
   listActiveTreesFromMap,
@@ -22,9 +23,13 @@ import {
   unsetRoles,
 } from "../server/handlers.ts";
 import {
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
+  TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SCOPE_LABEL_KEY,
+  TEAM_SLOT_LABEL_KEY,
+  TEAM_SUBAGENT_METADATA_KEY,
   TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 
@@ -360,11 +365,9 @@ test("resolveTeamGuideForCwd, startTeamTask, and read-only paseo_team_roster wor
   });
   assert.equal(guideRes.unset.length, 0);
   assert.match(guideRes.guide, /antigravity\/gemini-4-neon/);
-  assert.match(guideRes.guide, /"modeId":"full-access"/);
-  assert.match(guideRes.guide, /"modeId":"bypassPermissions"/);
-  assert.match(guideRes.guide, /"modeId":"auto-review"/);
+  assert.match(guideRes.guide, /paseo_team_dispatch/);
   assert.doesNotMatch(guideRes.guide, /nonexistent-mode/);
-  assert.match(guideRes.guide, /paseo-team\.role/);
+  assert.match(guideRes.guide, /role="developer"/);
 
   // startTeamTask sends kickoff message & marks paseo-team.enabled=true (no task.json lock!)
   const started = await startTeamTask(paseo, {
@@ -977,11 +980,11 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
   });
   assert.match(allRes.guide, /Code Reviewer #1/);
   assert.match(allRes.guide, /Code Reviewer #4/);
-  assert.match(allRes.guide, /"paseo-team\.slot":"0"/);
+  assert.match(allRes.guide, /slot=1/);
   assert.doesNotMatch(allRes.guide, /paseo-team\.perspective/);
   assert.match(
     allRes.guide,
-    /Code Reviewer #1 \(独立全量代码审查\): provider="antigravity\/gemini-4-neon"/,
+    /Code Reviewer #1 \(独立全量代码审查\): `role="code-reviewer", slot=1` · model=`antigravity\/gemini-4-neon`/,
   );
   assert.match(
     allRes.guide,
@@ -1023,7 +1026,10 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
   });
   assert.match(clampedRes.guide, /Code Reviewer #4/);
   // Developer proactively switched from cooled-down antigravity -> codex backup!
-  assert.match(clampedRes.guide, /Developer: provider="codex\/gpt-6\.2-astra"/);
+  assert.match(
+    clampedRes.guide,
+    /Developer: `role="developer"` · model=`codex\/gpt-6\.2-astra`/,
+  );
 });
 
 test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent handoff chains adjacent, and surfaces subagent recovery", () => {
@@ -1163,4 +1169,311 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
   // Subagent recovery state surfaces on the tree
   assert.equal(tree.recovery?.agentId, "dev-ui");
   assert.equal(tree.recovery?.role, "developer");
+});
+
+test("createTeamDispatchTool creates role subagents with exact config/labels, reuses idle subagents, blocks busy queueing, and fences superseded coordinators", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-dispatch-tool-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "标准",
+    teams: {
+      标准: {
+        developer: {
+          model: "antigravity/gemini-4-neon",
+          thinking: "xhigh",
+          mode: "full-access",
+        },
+        expert: {
+          model: "claude/claude-opus-5-5",
+          thinking: "high",
+          mode: "bypassPermissions",
+        },
+        separatePlanReviewers: false,
+        planReviewers: [
+          {
+            model: "codex/gpt-6.2-astra",
+            thinking: "high",
+            mode: "auto_default",
+          },
+        ],
+        codeReviewers: [
+          {
+            model: "codex/gpt-6.2-astra",
+            thinking: "high",
+            mode: "auto_default",
+          },
+          { model: "claude/claude-opus-5-5", thinking: "high" },
+        ],
+      },
+    },
+    projects: {},
+  });
+
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        status: "running",
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+  ]);
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  const sentPrompts: Array<{ agentId: string; text: string }> = [];
+  let seq = 0;
+
+  const paseoMock = {
+    providers: {
+      async snapshot() {
+        return {
+          entries: [
+            {
+              provider: "antigravity",
+              label: "Antigravity",
+              status: "ready",
+              modes: [{ id: "auto" }, { id: "full-access" }],
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  thinkingOptions: [{ id: "xhigh", label: "Extra" }],
+                },
+              ],
+            },
+            {
+              provider: "claude",
+              label: "Claude",
+              status: "ready",
+              modes: [{ id: "auto" }, { id: "bypassPermissions" }],
+              models: [
+                {
+                  id: "claude-opus-5-5",
+                  label: "Opus 5.5",
+                  thinkingOptions: [{ id: "high", label: "High" }],
+                },
+              ],
+            },
+            {
+              provider: "codex",
+              label: "Codex",
+              status: "ready",
+              modes: [{ id: "auto-review" }, { id: "auto" }],
+              models: [
+                {
+                  id: "gpt-6.2-astra",
+                  label: "GPT-6.2-Astra",
+                  thinkingOptions: [{ id: "high", label: "High" }],
+                },
+              ],
+            },
+          ],
+        };
+      },
+    },
+    workspaces: {
+      ref(wsId: string) {
+        return {
+          agents: {
+            async create(payload: Record<string, unknown>) {
+              seq += 1;
+              const id = `sub-${seq}`;
+              createdPayloads.push({ wsId, id, ...payload });
+              agents.set(id, {
+                id,
+                workspaceId: wsId,
+                status: "running",
+                labels: payload.labels,
+                metadata: { ...(payload.metadata as Record<string, unknown>) },
+              });
+              return { id };
+            },
+          },
+        };
+      },
+    },
+    agents: {
+      ref(agentId: string) {
+        return {
+          id: agentId,
+          async refresh() {
+            const agent = agents.get(agentId);
+            return agent ? { agent } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const existing = agents.get(agentId);
+            if (existing) {
+              existing.metadata = {
+                ...((existing.metadata as Record<string, unknown>) ?? {}),
+                ...patch,
+              };
+            }
+          },
+          async send(text: string) {
+            sentPrompts.push({ agentId, text });
+          },
+        };
+      },
+    },
+  };
+
+  let lockEnters = 0;
+  const tool = createTeamDispatchTool({
+    runInCoordinatorLock: async (_paseo, _agent, task) => {
+      lockEnters += 1;
+      return task();
+    },
+    resolveCurrentSubagentId: async (_paseo, subId) =>
+      subId === "sub-1-old" ? "sub-1" : subId,
+  });
+
+  // 1. Dispatch Developer + Code Reviewer #1 -> resolves modes & labels deterministically
+  const devRes = await tool.execute(
+    {
+      role: "developer",
+      prompt: "实现修复并跑单测",
+      scope: "auth",
+      wave: "dev-1",
+    },
+    {
+      agent: {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        cwd,
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      paseo: paseoMock,
+    } as never,
+  );
+  assert.notEqual(devRes.isError, true);
+  assert.equal(createdPayloads.length, 1);
+  assert.deepEqual(createdPayloads[0].config, {
+    provider: "antigravity/gemini-4-neon",
+    modeId: "full-access",
+    thinkingOptionId: "xhigh",
+  });
+  assert.deepEqual(createdPayloads[0].labels, {
+    [TEAM_ROLE_LABEL_KEY]: "developer",
+    [TEAM_SCOPE_LABEL_KEY]: "auth",
+    [TEAM_WAVE_LABEL_KEY]: "dev-1",
+  });
+  assert.equal(
+    (createdPayloads[0].metadata as Record<string, unknown>)[
+      TEAM_DISPATCHED_METADATA_KEY
+    ],
+    true,
+  );
+
+  const revRes = await tool.execute(
+    { role: "code-reviewer", slot: 1, prompt: "独立全量审查" },
+    {
+      agent: {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        cwd,
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      paseo: paseoMock,
+    } as never,
+  );
+  assert.notEqual(revRes.isError, true);
+  assert.deepEqual(createdPayloads[1].config, {
+    provider: "codex/gpt-6.2-astra",
+    modeId: "auto-review",
+    thinkingOptionId: "high",
+  });
+  assert.deepEqual(createdPayloads[1].labels, {
+    [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+    [TEAM_SLOT_LABEL_KEY]: "0",
+  });
+
+  // 2. Rejects queueing onto a running subagent; succeeds once subagent is idle (including handoff chain resolution!)
+  const busyRes = await tool.execute(
+    { role: "developer", agentId: "sub-1", prompt: "过早排队" },
+    {
+      agent: {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        cwd,
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      paseo: paseoMock,
+    } as never,
+  );
+  assert.equal(busyRes.isError, true);
+  assert.equal(sentPrompts.length, 0);
+
+  agents.get("sub-1")!.status = "idle";
+  const reuseRes = await tool.execute(
+    { role: "developer", agentId: "sub-1-old", prompt: "根据审查意见返工" },
+    {
+      agent: {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        cwd,
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      paseo: paseoMock,
+    } as never,
+  );
+  assert.notEqual(reuseRes.isError, true);
+  assert.equal(sentPrompts.length, 1);
+  assert.equal(sentPrompts[0].agentId, "sub-1");
+
+  // 3. Rejects nested subagent calls AND rejects superseded coordinators after handoff
+  const nestedRes = await tool.execute({ role: "expert", prompt: "nested" }, {
+    agent: {
+      id: "sub-1",
+      workspaceId: "wks_1",
+      parentAgentId: "coord-1",
+      cwd,
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    paseo: paseoMock,
+  } as never);
+  assert.equal(nestedRes.isError, true);
+
+  agents.get("coord-1")!.metadata = {
+    [TEAM_ENABLED_METADATA_KEY]: true,
+    [TEAM_HANDOFF_TO_METADATA_KEY]: "coord-2",
+  };
+  const fencedRes = await tool.execute(
+    { role: "developer", agentId: "sub-1", prompt: "退位后越权发令" },
+    {
+      agent: {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        parentAgentId: null,
+        cwd,
+        title: "修复并发竞态",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      paseo: paseoMock,
+    } as never,
+  );
+  assert.equal(fencedRes.isError, true);
+  assert.match(fencedRes.text ?? "", /coord-2/);
+  assert.equal(sentPrompts.length, 1);
+  assert.ok(lockEnters >= 4);
 });

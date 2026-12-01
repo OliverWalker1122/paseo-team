@@ -17,6 +17,7 @@ import {
   type ProviderCatalogItemDto,
   type ProviderModelOptionDto,
   TEAM_DIRECTIVES_METADATA_KEY,
+  TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -24,6 +25,7 @@ import {
   TEAM_ROLE_LABEL_KEY,
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
+  TEAM_SUBAGENT_METADATA_KEY,
   TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 import {
@@ -596,25 +598,16 @@ function formatRosterLines(options: {
       usageResponse,
       providerCooldowns,
     });
-    const settingsObj: Record<string, unknown> = {};
-    if (launch.modeId) settingsObj.modeId = launch.modeId;
-    if (launch.thinkingOptionId) {
-      settingsObj.thinkingOptionId = launch.thinkingOptionId;
-    }
-    const settingsPart =
-      Object.keys(settingsObj).length > 0
-        ? ` settings=${JSON.stringify(settingsObj)}`
-        : "";
-    const labelsObj: Record<string, string> = { [TEAM_ROLE_LABEL_KEY]: role };
-    if (slotIndex !== undefined) {
-      labelsObj[TEAM_SLOT_LABEL_KEY] = String(slotIndex);
-    }
+    const callHint =
+      slotIndex !== undefined
+        ? `\`role="${role}", slot=${slotIndex + 1}\``
+        : `\`role="${role}"\``;
     const switchNote = launch.switchedFrom
       ? zh
         ? ` （主模型 ${launch.switchedFrom} 限额中，已自动预切备用）`
         : ` (auto-switched from ${launch.switchedFrom} due to quota)`
       : "";
-    return `provider="${launch.providerArg}"${settingsPart} labels=${JSON.stringify(labelsObj)}${switchNote}`;
+    return `${callHint} · model=\`${launch.providerArg}\`${switchNote}`;
   };
 
   const lines: string[] = [
@@ -769,14 +762,14 @@ export async function resolveTeamGuideForCwd(
   } else if (typeof options?.parallelDevelopers === "number") {
     userConstraints.push(
       zh
-        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在 labels 中注明各自 \`paseo-team.scope\` 与共享 \`paseo-team.wave\`）。`
-        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and tag each with \`paseo-team.scope\` + shared \`paseo-team.wave\`).`,
+        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`paseo_team_dispatch\` 时传入各自 \`scope\` 与共享 \`wave\`）。`
+        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`wave\` to \`paseo_team_dispatch\`).`,
     );
   } else if (options?.parallelDevelopers === true) {
     userConstraints.push(
       zh
-        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在 labels 中标注 `paseo-team.scope` 与 `paseo-team.wave`）。"
-        : "- User requested **parallel Developers** along disjoint module file boundaries (tag each with `paseo-team.scope` and `paseo-team.wave`).",
+        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 `paseo_team_dispatch` 时传入各自 `scope` 与共享 `wave`）。"
+        : "- User requested **parallel Developers** along disjoint module file boundaries (pass each module's `scope` and shared `wave` to `paseo_team_dispatch`).",
     );
   }
 
@@ -994,6 +987,400 @@ export function createRosterTool(options?: {
           }
         }
         return { text: resolved.guide };
+      } catch (err) {
+        return {
+          text: err instanceof Error ? err.message : String(err),
+          isError: true,
+        };
+      }
+    },
+  });
+}
+
+export interface TeamDispatchToolOptions {
+  getProviderCooldowns?: () => ReadonlyMap<string, number>;
+  runInCoordinatorLock?: <T>(
+    paseo: PaseoApi,
+    agent: {
+      id: string;
+      parentAgentId?: string | null;
+      labels?: Record<string, string> | null;
+      metadata?: Record<string, unknown> | null;
+    },
+    task: () => Promise<T>,
+  ) => Promise<T>;
+  resolveSupersededTarget?: (
+    paseo: PaseoApi,
+    agentId: string,
+    metadataHint?: Record<string, unknown> | null,
+  ) => Promise<string | null>;
+  resolveCurrentSubagentId?: (
+    paseo: PaseoApi,
+    subagentId: string,
+  ) => Promise<string>;
+}
+
+/**
+ * Plugin-owned team dispatch tool (`paseo_team_dispatch`):
+ * - Creates or reuses role subagents via Paseo's public SDK (`workspace.agents.create` / `ref.send`)
+ *   so ZERO static host `finish-subscriptions` are bound to an old coordinator ID.
+ * - Enforces hard coordinator fencing inside the per-team lock so a superseded coordinator
+ *   can never dispatch new work or message team members after handoff.
+ */
+export function createTeamDispatchTool(
+  options?: TeamDispatchToolOptions,
+): AgentToolDefinition {
+  return defineAgentTool({
+    name: "paseo_team_dispatch",
+    title: "Dispatch Paseo Team Member",
+    description:
+      "Create a Paseo Team role subagent (Developer, Expert, Plan Reviewer, or Code Reviewer) in the current workspace or send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
+    input: z.object({
+      role: z
+        .enum(["developer", "expert", "plan-reviewer", "code-reviewer"])
+        .describe("Target team role to dispatch."),
+      prompt: z
+        .string()
+        .min(1)
+        .describe(
+          "Task contract, review scope, or verified rework brief for this member.",
+        ),
+      agentId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Existing subagent ID to reuse (e.g. Developer rework or next wave). Omit to create a new subagent.",
+        ),
+      slot: z
+        .number()
+        .int()
+        .min(1)
+        .max(20)
+        .optional()
+        .describe(
+          "1-based reviewer slot number (1 for Reviewer #1, 2 for Reviewer #2). Defaults to 1.",
+        ),
+      title: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional tab title override for a newly created subagent."),
+      scope: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Optional disjoint module/file scope label when dispatching parallel Developers.",
+        ),
+      wave: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional wave identifier (for example `dev-1`)."),
+      preset: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Optional preset name override."),
+    }),
+    async execute(args, context) {
+      const caller = context?.agent;
+      const cwd = caller?.cwd?.trim();
+      const paseo = context?.paseo;
+      if (!caller?.id || !cwd || !paseo) {
+        return {
+          text: "Missing active coordinator context or working directory.",
+          isError: true,
+        };
+      }
+
+      const initialMeta = (caller.metadata ?? {}) as Record<string, unknown>;
+      if (
+        caller.parentAgentId &&
+        initialMeta[TEAM_SUBAGENT_METADATA_KEY] === true
+      ) {
+        return {
+          text: "Team subagents cannot dispatch nested subagents.",
+          isError: true,
+        };
+      }
+
+      const runLocked = <T>(task: () => Promise<T>): Promise<T> =>
+        options?.runInCoordinatorLock
+          ? options.runInCoordinatorLock(
+              paseo,
+              {
+                id: caller.id,
+                parentAgentId: caller.parentAgentId,
+                metadata: initialMeta,
+              },
+              task,
+            )
+          : task();
+
+      try {
+        return await runLocked(async () => {
+          const callerRef = paseo.agents.ref(caller.id);
+          const refreshedCaller = (await callerRef.refresh().catch(() => null))
+            ?.agent as
+            | {
+                workspaceId?: string | null;
+                title?: string | null;
+                metadata?: Record<string, unknown>;
+              }
+            | undefined;
+          const liveCallerMeta: Record<string, unknown> = {
+            ...initialMeta,
+            ...(refreshedCaller?.metadata ?? {}),
+          };
+
+          const supersededBy = options?.resolveSupersededTarget
+            ? await options.resolveSupersededTarget(
+                paseo,
+                caller.id,
+                liveCallerMeta,
+              )
+            : typeof liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY] ===
+                  "string" &&
+                String(liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+              ? String(liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+              : null;
+          if (supersededBy) {
+            return {
+              text: `Coordinator ${caller.id} already handed off duties to ${supersededBy}; dispatch rejected.`,
+              isError: true,
+            };
+          }
+
+          if (
+            liveCallerMeta[TEAM_ENABLED_METADATA_KEY] !== true &&
+            typeof callerRef.setMetadata === "function"
+          ) {
+            await callerRef
+              .setMetadata({ [TEAM_ENABLED_METADATA_KEY]: true })
+              .catch(() => {});
+          }
+
+          const lang = detectPromptLanguage(
+            `${args.prompt} ${refreshedCaller?.title ?? caller.title ?? ""}`,
+            "en",
+          );
+          const zh = lang === "zh";
+
+          // 1. Reuse existing subagent session (rework / follow-up / next wave)
+          if (args.agentId?.trim()) {
+            const rawTargetId = args.agentId.trim();
+            const targetId = options?.resolveCurrentSubagentId
+              ? await options.resolveCurrentSubagentId(paseo, rawTargetId)
+              : rawTargetId;
+            if (targetId === caller.id) {
+              return {
+                text: "Cannot dispatch a team subagent prompt to the coordinator itself.",
+                isError: true,
+              };
+            }
+
+            const targetRef = paseo.agents.ref(targetId);
+            const targetSnap = (await targetRef.refresh().catch(() => null))
+              ?.agent as
+              | {
+                  id?: string;
+                  workspaceId?: string | null;
+                  status?: string;
+                  archivedAt?: string | null;
+                  metadata?: Record<string, unknown>;
+                }
+              | undefined;
+            if (
+              !targetSnap ||
+              targetSnap.archivedAt ||
+              targetSnap.status === "closed"
+            ) {
+              return {
+                text: `Subagent ${targetId} was not found or is no longer active.`,
+                isError: true,
+              };
+            }
+
+            const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
+            if (
+              callerWs &&
+              targetSnap.workspaceId &&
+              targetSnap.workspaceId !== callerWs
+            ) {
+              return {
+                text: `Subagent ${targetId} belongs to a different workspace.`,
+                isError: true,
+              };
+            }
+
+            if (
+              targetSnap.status === "running" ||
+              targetSnap.status === "initializing"
+            ) {
+              return {
+                text: zh
+                  ? `子会话 ${targetId} 当前仍在运行中；请先等待本轮回传结果到达后再派发下一项任务，避免吞掉前轮汇报。`
+                  : `Subagent ${targetId} is still running its current turn; wait for its completion report before sending the next task.`,
+                isError: true,
+              };
+            }
+
+            if (
+              targetSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true &&
+              typeof targetRef.setMetadata === "function"
+            ) {
+              await targetRef
+                .setMetadata({
+                  [TEAM_SUBAGENT_METADATA_KEY]: true,
+                  [TEAM_DISPATCHED_METADATA_KEY]: true,
+                })
+                .catch(() => {});
+            }
+
+            await targetRef.send(args.prompt, { activeTurnBehavior: "queue" });
+            return {
+              text: zh
+                ? `已向 ${args.role} 子会话 \`${targetId}\` 发送任务。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
+                : `Sent follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+              structuredContent: {
+                agentId: targetId,
+                role: args.role,
+                mode: "reused",
+              },
+            };
+          }
+
+          // 2. Create new role subagent in the current workspace
+          const savedDir =
+            liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] &&
+            typeof liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] === "object" &&
+            !Array.isArray(liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY])
+              ? (liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] as Record<
+                  string,
+                  unknown
+                >)
+              : {};
+          const savedTeamOverride =
+            typeof savedDir.teamOverride === "string"
+              ? savedDir.teamOverride
+              : undefined;
+
+          const { providers } = await readProviderCatalog(paseo, cwd);
+          const { config } = loadAndUpgradeConfig();
+          const eff = resolveEffectiveTeam(config, cwd, {
+            teamOverride: args.preset ?? savedTeamOverride,
+          });
+          const unset = unsetRoles(eff.preset, lang);
+          if (unset.length > 0) {
+            return {
+              text: zh
+                ? `预设「${eff.teamName}」还有角色未选择模型：${unset.join("、")}。请先让用户在团队配置中选好模型。`
+                : `Preset "${eff.teamName}" has unset role models: ${unset.join(", ")}. Ask the user to configure them in Team settings first.`,
+              isError: true,
+            };
+          }
+
+          let spec: RoleModelSpec;
+          let slotIndex: number | undefined;
+          if (args.role === "developer") {
+            spec = eff.preset.developer;
+          } else if (args.role === "expert") {
+            spec = eff.preset.expert;
+          } else if (args.role === "plan-reviewer") {
+            const list = eff.preset.planReviewers;
+            slotIndex = Math.max(
+              0,
+              Math.min(list.length - 1, (args.slot ?? 1) - 1),
+            );
+            spec = list[slotIndex];
+          } else {
+            const list = eff.preset.codeReviewers;
+            slotIndex = Math.max(
+              0,
+              Math.min(list.length - 1, (args.slot ?? 1) - 1),
+            );
+            spec = list[slotIndex];
+          }
+
+          let usageResponse: unknown = null;
+          if (typeof paseo.providers?.listUsage === "function") {
+            usageResponse = await paseo.providers.listUsage().catch(() => null);
+          }
+
+          const launch = resolveRoleLaunchSpec({
+            role: args.role,
+            spec,
+            catalog: providers,
+            usageResponse,
+            providerCooldowns: options?.getProviderCooldowns?.(),
+          });
+
+          const trimmedScope = args.scope?.trim();
+          const trimmedWave = args.wave?.trim();
+          const labels: Record<string, string> = {
+            [TEAM_ROLE_LABEL_KEY]: args.role,
+            ...(slotIndex !== undefined
+              ? { [TEAM_SLOT_LABEL_KEY]: String(slotIndex) }
+              : {}),
+            ...(trimmedScope ? { [TEAM_SCOPE_LABEL_KEY]: trimmedScope } : {}),
+            ...(trimmedWave ? { [TEAM_WAVE_LABEL_KEY]: trimmedWave } : {}),
+          };
+
+          const defaultTitle =
+            args.role === "developer"
+              ? trimmedScope
+                ? `Developer (${trimmedScope})`
+                : "Developer"
+              : args.role === "expert"
+                ? "Expert"
+                : args.role === "plan-reviewer"
+                  ? `Plan Reviewer #${(slotIndex ?? 0) + 1}`
+                  : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
+          const resolvedTitle = args.title?.trim() || defaultTitle;
+
+          const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
+          const createPayload = {
+            parent: callerRef,
+            config: {
+              provider: launch.providerArg,
+              ...(launch.modeId ? { modeId: launch.modeId } : {}),
+              ...(launch.thinkingOptionId
+                ? { thinkingOptionId: launch.thinkingOptionId }
+                : {}),
+            },
+            title: resolvedTitle,
+            labels,
+            metadata: {
+              [TEAM_SUBAGENT_METADATA_KEY]: true,
+              [TEAM_DISPATCHED_METADATA_KEY]: true,
+            } as unknown as Record<string, never>,
+            prompt: args.prompt,
+          };
+
+          const createdHandle =
+            callerWs && typeof paseo.workspaces?.ref === "function"
+              ? await paseo.workspaces
+                  .ref(callerWs)
+                  .agents.create(createPayload)
+              : await paseo.agents.create({
+                  ...createPayload,
+                  cwd,
+                });
+
+          return {
+            text: zh
+              ? `已派发 ${resolvedTitle}（\`${createdHandle.id}\` · \`${launch.providerArg}\`）。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
+              : `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+            structuredContent: {
+              agentId: createdHandle.id,
+              role: args.role,
+              provider: launch.providerArg,
+              mode: "created",
+            },
+          };
+        });
       } catch (err) {
         return {
           text: err instanceof Error ? err.message : String(err),

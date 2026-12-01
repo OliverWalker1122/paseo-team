@@ -15,7 +15,7 @@ A lightweight [Paseo](https://paseo.sh) plugin for role-separated multi-agent co
 When one agent writes code and judges its own work, it often misses its own blind spots. At the same time, heavy plugin-side state machines drift out of sync with the host app. Paseo Team keeps things minimal and reliable:
 
 - **Single source of truth**: Paseo's live agent tree is the only state. There is no local `task.json` state machine, no stale workspace lock, and no regex parsing of model replies.
-- **Native Paseo orchestration**: Your open chat acts as Coordinator and dispatches Developer and Reviewers strictly through Paseo's native `create_agent` / `send_agent_prompt` callbacks.
+- **Split-brain-safe plugin dispatch**: Your open chat acts as Coordinator and dispatches Developer, Expert, and Reviewers through `paseo_team_dispatch` over Paseo's public SDK, keeping parent-child topology intact without binding static completion callbacks to superseded coordinators.
 - **Per-role model, permission & backup setup**: Configure provider, model, reasoning effort, permission mode (`auto`, `full-access`, `bypassPermissions`, etc.), and collapsible cross-provider **Backup** models per role once in **Team → Setup**.
 
 ## Features
@@ -28,7 +28,7 @@ When one agent writes code and judges its own work, it often misses its own blin
   - **Unlimited independent full-scope Code & Plan Reviewers**: add as many reviewers as you want in **Team → Setup**; reviewers enforce clear `blocking:` vs `advice:` severity boundaries and lock Round 2 to verifying R1 blocker fixes and regressions. If real blockers still remain after 2 rounds, **Expert** automatically performs a one-time structural rethink (reconfirming requirements → feature trade-offs → abstraction & layering → architectural refactor), applying internal abstraction/refactoring upgrades automatically without pushing architectural guesswork onto you. Ordinary tasks default to the first 2 reviewers while complex/high-risk tasks (or explicit `all reviewers`) escalate to all configured reviewers.
 - **Cross-provider quota protection & session-preserving handoff**:
   - Configure a shared 5h / usage-limit policy (**Switch to backup model**, **Wait for quota reset and continue**, **Switch first, wait if all exhausted**, or **Off**) plus per-role cross-provider **Backup** chains.
-  - When the Coordinator hands off to a backup tab in the same workspace, existing Developer and Reviewer sessions are preserved intact, in-flight callbacks are automatically bridged to the new Coordinator, and the previous tab remains visible. The plugin records the handoff before starting the successor and rejects its own resume requests for the old coordinator. Native completion notifications can still wake an open session in Paseo 0.18.2.
+  - When the Coordinator hands off to a backup tab in the same workspace, existing Developer and Reviewer sessions are preserved intact, subagent completion reports route dynamically to the sole active Coordinator, and the previous tab remains visible and readable with dispatch authority fenced off.
   - Note: if you enable **Wait for quota reset**, avoid running another auto-resume watchdog plugin simultaneously on Team sessions to prevent duplicate continuation prompts.
 - **Your workspace, your Git history**: Subagents inherit your open Paseo workspace (local checkout or Paseo worktree) without hidden `.worktrees`, unsolicited branch switches, commits, merges, or pushes.
 - **Live Team DAG & Running/History views**:
@@ -113,9 +113,9 @@ flowchart LR
 ```
 
 - **Focused server hooks**:
-  - `agent.open.before`: injects concise role guides for Team subagents (verified via `paseo-team.role` label or Team-enabled parent, zero custom tools), injects the resolved role roster + team protocol directly on Turn 1 when Team mode is enabled, adds a handoff notice when superseded tabs reopen, and attaches a read-only `paseo_team_roster` fallback tool on regular chats.
-  - `agent.permission.before`: auto-allows read-only `paseo_team_roster` and native Paseo orchestration calls on active Team coordinators, and denies pending tool permission requests on superseded handoff tabs.
-  - `agent.turn.before` / `agent.turn.after` / `agent.close.after` / `agent.archive.after`: tracks Team-only cross-provider quota handoffs, serialized per-tree failover, in-flight subagent callback bridging, and optional fail-closed wait-for-reset recovery.
+  - `agent.create.before` / `agent.open.before`: injects concise role guides for Team subagents (zero custom tools), injects the resolved role roster + team protocol on Turn 1 when Team mode is enabled, attaches `paseo_team_dispatch` + `paseo_team_roster` on active chats, strips plugin tools with a read-only notice on superseded tabs, and blocks native `create_agent` bypasses from Team coordinators.
+  - `agent.permission.before`: auto-allows `paseo_team_dispatch`, `paseo_team_roster`, and read-only Paseo queries on active Team coordinators while denying native dispatch bypasses and superseded handoff tabs.
+  - `agent.turn.before` / `agent.turn.after` / `agent.close.after` / `agent.archive.after`: tracks Team-only cross-provider quota handoffs, serialized per-tree failover, single-path subagent result routing to the current active coordinator, and optional fail-closed wait-for-reset recovery.
 - **Shared real-time stream hub**: one reference-counted daemon `agents.list({ subscribe: {} })` stream per server instance feeds all open **Team** tabs, the **Running / History** screen, and workspace row badges, with reconnect snapshot replacement and conditional active-session reconciliation.
 
 ## Configuration
