@@ -32,7 +32,6 @@
     "index.server.ts",
     "client/",
     "server/",
-    "patches/",
     "shared/"
   ],
   "scripts": {

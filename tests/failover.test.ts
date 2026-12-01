@@ -314,7 +314,7 @@ test("assessProviderUsage is fail-closed across multi-window reports and redacts
 
 function createFailoverEnv(
   t: test.TestContext,
-  fault?: "stop-refused" | "reply-lost" | "start-failed",
+  fault?: "write-refused" | "reply-lost" | "start-failed",
 ) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-failover-"));
   const prevXdg = process.env.XDG_CONFIG_HOME;
@@ -491,7 +491,8 @@ function createFailoverEnv(
             return agent ? { agent } : null;
           },
           async setMetadata(patch: Record<string, unknown>) {
-            if (fault === "stop-refused") throw new Error("stop refused");
+            if (fault === "write-refused")
+              throw new Error("metadata write refused");
             const existing = agents.get(agentId);
             if (existing) {
               const next = {
@@ -843,8 +844,8 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(env.createdAgents.length, 1);
 });
 
-for (const fault of ["stop-refused", "reply-lost", "start-failed"] as const) {
-  test(`Coordinator handoff handles ${fault} without starting two coordinators`, async (t) => {
+for (const fault of ["write-refused", "reply-lost", "start-failed"] as const) {
+  test(`Coordinator handoff handles ${fault} before sending the successor prompt`, async (t) => {
     const env = createFailoverEnv(t, fault);
     env.agents.set("old", {
       id: "old",
@@ -864,12 +865,14 @@ for (const fault of ["stop-refused", "reply-lost", "start-failed"] as const) {
     } else {
       await assert.rejects(
         handoff,
-        fault === "stop-refused" ? /stop refused/ : /startup was not confirmed/,
+        fault === "write-refused"
+          ? /metadata write refused/
+          : /startup was not confirmed/,
       );
     }
     assert.equal(env.coordinatorStarts.size, fault === "reply-lost" ? 1 : 0);
-    assert.equal(env.getArchivedCount(), fault === "stop-refused" ? 1 : 0);
-    assert.equal(manager.isHandedOff("old"), fault !== "stop-refused");
+    assert.equal(env.getArchivedCount(), fault === "write-refused" ? 1 : 0);
+    assert.equal(manager.isHandedOff("old"), fault !== "write-refused");
   });
 }
 
