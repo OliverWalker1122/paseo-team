@@ -1978,8 +1978,7 @@ export class CoordinatorFailoverManager {
             });
 
       const newAgentId = createdHandle.id;
-      // The daemon retires the old runtime before acknowledging this metadata write.
-      // Keep the backup idle until then, including when a handoff is requested mid-turn.
+      // Plugin-managed recovery consults this marker before resuming a coordinator.
       const retirement = {
         [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
         [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
@@ -1991,10 +1990,7 @@ export class CoordinatorFailoverManager {
         // An RPC can lose its reply after applying the write. Only discard a
         // standby when the old session confirms it still owns the team.
         const previous = (await handle.refresh().catch(() => null))?.agent;
-        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] === newAgentId) {
-          // Repeat the idempotent write to wait for the daemon's stop acknowledgement.
-          await handle.setMetadata(retirement);
-        } else {
+        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] !== newAgentId) {
           if (previous) await createdHandle.archive();
           throw error;
         }
