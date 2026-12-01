@@ -857,6 +857,7 @@ export class CoordinatorFailoverManager {
         }
         return;
       }
+      if (this.isHandedOff(agent.id)) return;
       if (failoverCfg.strategy === "handoff") {
         this.setRecoveryState(agent.id, {
           agentId: agent.id,
@@ -1641,12 +1642,26 @@ export class CoordinatorFailoverManager {
     }
 
     // resume_now
+    const handle = paseo.agents.ref(input.agentId);
+    const snapshot = (await handle.refresh())?.agent;
+    const successor = this.getHandedOffTarget(
+      input.agentId,
+      snapshot?.metadata,
+    );
+    if (successor) {
+      return {
+        ok: false,
+        message: zh
+          ? `此会话已交接给 ${successor}。`
+          : `This session has handed off to ${successor}.`,
+      };
+    }
     const wait = this.waitStates.get(input.agentId);
     const prompt =
       wait?.continuePrompt ||
       (zh ? DEFAULT_CONTINUE_PROMPT_ZH : DEFAULT_CONTINUE_PROMPT_EN);
     this.clearWaitTimer(input.agentId, true);
-    await paseo.agents.ref(input.agentId).send(prompt);
+    await handle.send(prompt);
     return {
       ok: true,
       message: zh
@@ -1949,7 +1964,6 @@ export class CoordinatorFailoverManager {
             : {}),
         },
         title: newTitle,
-        prompt: handoffPrompt,
         metadata: newMetadata as Record<string, never>,
       };
 
@@ -1964,20 +1978,30 @@ export class CoordinatorFailoverManager {
             });
 
       const newAgentId = createdHandle.id;
+      // The daemon retires the old runtime before acknowledging this metadata write.
+      // Keep the backup idle until then, including when a handoff is requested mid-turn.
+      const retirement = {
+        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+        [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
+        [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
+      };
+      try {
+        await handle.setMetadata(retirement);
+      } catch (error) {
+        // An RPC can lose its reply after applying the write. Only discard a
+        // standby when the old session confirms it still owns the team.
+        const previous = (await handle.refresh().catch(() => null))?.agent;
+        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] === newAgentId) {
+          // Repeat the idempotent write to wait for the daemon's stop acknowledgement.
+          await handle.setMetadata(retirement);
+        } else {
+          if (previous) await createdHandle.archive();
+          throw error;
+        }
+      }
       this.handedOffTo.set(agentId, newAgentId);
       for (const childId of inFlightSubagentIds) {
         this.pendingBridgeChildren.set(childId, handoffGroupId);
-      }
-
-      // Keep old coordinator in place (NO archive!), stamp anti-split-brain metadata & transition card
-      if (typeof handle.setMetadata === "function") {
-        await handle
-          .setMetadata({
-            [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-            [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
-            [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
-          })
-          .catch(() => {});
       }
 
       const nowIso = new Date(this.now()).toISOString();
@@ -2020,6 +2044,15 @@ export class CoordinatorFailoverManager {
         handoffCount: currentCount + 1,
         updatedAt: nowIso,
       });
+
+      try {
+        await createdHandle.send(handoffPrompt);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const reason = `Handoff to ${newAgentId} committed, but startup was not confirmed: ${detail}`;
+        console.error("[paseo-team]", reason);
+        return { ok: false, reason };
+      }
 
       return {
         ok: true,

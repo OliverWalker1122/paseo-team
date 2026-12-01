@@ -158,6 +158,17 @@ flowchart LR
 
 某角色省略 `mode` 时，会自动按提供商推荐模式回退（`auto-review` → `auto` → 开发者用 `acceptEdits` → 提供商默认模式）。
 
+### Paseo 0.18.2 的主控交接
+
+防止旧主控重新工作需要同时使用本版插件和对应的 [daemon 补丁](patches/paseo-server-0.18.2.patch)。在维护窗口进入 daemon 实际使用的 `@getpaseo/server` 0.18.2 包目录，执行以下命令，再用更新后的插件重启 daemon。重新安装 server 包会覆盖补丁。
+
+```sh
+git apply --check /path/to/paseo-team/patches/paseo-server-0.18.2.patch
+git apply /path/to/paseo-team/patches/paseo-server-0.18.2.patch
+```
+
+插件先创建待命的新主控。daemon 根据已有的交接标记中断旧主控的当前轮次，拒绝后续唤醒和原生工具调用。插件收到 daemon 的交接确认后才启动新主控。
+
 ## 安全与隐私
 
 - 所有配置与状态完全留在本地，无遥测，插件自身不发起任何外部网络请求。
