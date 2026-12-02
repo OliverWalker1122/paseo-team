@@ -1,6 +1,6 @@
 {
   "name": "paseo-team",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "private": true,
   "license": "MIT",
   "description": "Paseo plugin for role-separated multi-agent coding: pick models per role, toggle Team mode in any composer, and inspect the live agent graph.",
