@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildBridgedSubagentResultPrompt,
+  buildCoordinatorHandoffPrompt,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
   buildCoordinatorTeamGuide,
@@ -40,6 +42,25 @@ test("coordinator roster hint stays minimal and prompts omit out-of-domain perso
       buildExpertPrompt(lang),
       buildReviewerPrompt({ stage: "plan", lang }),
       buildReviewerPrompt({ stage: "code", lang }),
+      buildBridgedSubagentResultPrompt({
+        childAgentId: "rev-2",
+        role: "code-reviewer",
+        title: "Code Reviewer #2",
+        outcomeKind: "completed",
+        summary: "REQUEST_CHANGES",
+        remainingInFlightIds: [],
+        lang,
+      }),
+      buildCoordinatorHandoffPrompt({
+        fromAgentId: "coord-1",
+        fromModel: "provider-a/model-1",
+        reason: "quota",
+        goal: "Ship feature",
+        recentTranscript: [],
+        preservedSubagents: [],
+        inFlightSubagentIds: [],
+        lang,
+      }),
     ];
     for (const prompt of samples) {
       for (const re of OUT_OF_DOMAIN_PATTERNS) {
@@ -115,12 +136,19 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
         ? /主控不重复运行测试套件/
         : /Never re-run test suites yourself/,
     );
-    // 6. Non-convergence after 2 rounds triggers automatic Expert structural rethink (proceeding automatically on internal shifts)
+    // 6. Coordinator enforces entropy veto (reproducible != must block) and never re-dispatches R1 APPROVE reviewers on localized R2 fixes
     assert.match(
       guide,
       lang === "zh"
-        ? /自动派发 \*\*Expert\*\*[\s\S]*确认需求[\s\S]*取舍[\s\S]*抽象分层[\s\S]*重构架构[\s\S]*无需询问用户，直接自动推进[\s\S]*只做一次/
-        : /automatically dispatch \*\*Expert\*\*[\s\S]*reconfirm requirements[\s\S]*feature trade-off[\s\S]*abstraction & layering[\s\S]*architectural refactor[\s\S]*proceed automatically without asking the user[\s\S]*at most once/,
+        ? /逻辑可复现 ≠ 工程应阻塞[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 的审查员在局部定向返工 R2 中严禁重派/
+        : /reproducible in code != must block[\s\S]*downgrade them to `advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes/,
+    );
+    // 7. Non-convergence after 2 rounds requires net entropy reduction for auto-proceeding and asks user when heavy state complexity is needed
+    assert.match(
+      guide,
+      lang === "zh"
+        ? /自动派发 \*\*Expert\*\*[\s\S]*确认需求[\s\S]*取舍[\s\S]*抽象分层[\s\S]*重构架构[\s\S]*净减熵[\s\S]*无需询问用户，直接自动推进[\s\S]*严禁静默硬上重型方案[\s\S]*只做一次/
+        : /automatically dispatch \*\*Expert\*\*[\s\S]*reconfirm requirements[\s\S]*feature trade-off[\s\S]*abstraction & layering[\s\S]*architectural refactor[\s\S]*net entropy reduction[\s\S]*proceed automatically without asking the user[\s\S]*never silently ship a heavy over-engineered design[\s\S]*at most once/,
     );
     // Must NOT mention deleted simple-mode self-drafting or v6 state-machine tools
     assert.doesNotMatch(
@@ -176,16 +204,16 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
     assert.match(
       exp,
       lang === "zh"
-        ? /深读源码[\s\S]*升维破局/
-        : /Deep source read[\s\S]*Structural rethink/,
+        ? /深读源码[\s\S]*净减熵升维破局[\s\S]*更少状态与更薄分支/
+        : /Deep source read[\s\S]*Structural rethink via net entropy reduction[\s\S]*fewer states and thinner branches/,
     );
 
     const planPrompt = buildReviewerPrompt({ stage: "plan", lang });
     assert.match(
       planPrompt,
       lang === "zh"
-        ? /删减多余概念或复杂度/
-        : /unnecessary concepts or complexity can be cut/,
+        ? /不要读取或套用外部通用审查技能\/模板[\s\S]*删减多余概念或复杂度/
+        : /do not load or apply external generic review skills\/templates[\s\S]*unnecessary concepts or complexity can be cut/,
     );
     assert.match(planPrompt, /R2/);
 
@@ -193,8 +221,8 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
     assert.match(
       codePrompt,
       lang === "zh"
-        ? /正常使用与常规异常路径[\s\S]*第 2 轮复审（R2）\*\*仅核查首轮 `blocking:`/
-        : /normal usage and realistic failure paths[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
+        ? /不要读取或套用外部通用代码审查技能\/模板[\s\S]*正常使用与常规异常路径[\s\S]*修复熵增[\s\S]*第 2 轮复审（R2）\*\*仅核查首轮 `blocking:`/
+        : /do not load or apply external generic review skills\/templates[\s\S]*normal usage and realistic failure paths[\s\S]*fix complexity exceeds real risk[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
     );
 
     for (const prompt of [planPrompt, codePrompt]) {
@@ -256,5 +284,76 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
     });
     assert.match(waiting, /rev-1/);
     assert.match(waiting, /2026-11-28T15:00:00Z/);
+  }
+});
+
+test("bridged subagent result injects JIT entropy adjudication anchor only when the final reviewer completes", () => {
+  for (const lang of ["zh", "en"] as const) {
+    const partialReviewer = buildBridgedSubagentResultPrompt({
+      childAgentId: "rev-1",
+      role: "code-reviewer",
+      title: "Code Reviewer #1",
+      outcomeKind: "completed",
+      summary: "APPROVE",
+      remainingInFlightIds: ["rev-2"],
+      lang,
+    });
+    assert.match(partialReviewer, /`rev-2`/);
+    assert.doesNotMatch(
+      partialReviewer,
+      lang === "zh"
+        ? /本轮审查已全部回传/
+        : /All reviewers for this round have reported/,
+    );
+
+    for (const role of ["code-reviewer", "plan-reviewer"] as const) {
+      const finalReviewer = buildBridgedSubagentResultPrompt({
+        childAgentId: "rev-2",
+        role,
+        title: "Reviewer #2",
+        outcomeKind: "completed",
+        summary: "REQUEST_CHANGES\n- blocking: rare async coincidence",
+        remainingInFlightIds: [],
+        lang,
+      });
+      assert.match(
+        finalReviewer,
+        lang === "zh"
+          ? /本轮审查已全部回传[\s\S]*实际风险 × 修复熵增[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 者局部返工 R2 严禁重派/
+          : /All reviewers for this round have reported[\s\S]*real risk vs\. fix entropy[\s\S]*downgrade[\s\S]*`advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
+      );
+    }
+
+    const failedReviewer = buildBridgedSubagentResultPrompt({
+      childAgentId: "rev-2",
+      role: "code-reviewer",
+      title: "Code Reviewer #2",
+      outcomeKind: "failed",
+      summary: "Error: timeout",
+      remainingInFlightIds: [],
+      lang,
+    });
+    assert.doesNotMatch(
+      failedReviewer,
+      lang === "zh"
+        ? /本轮审查已全部回传/
+        : /All reviewers for this round have reported/,
+    );
+
+    const finishedDeveloper = buildBridgedSubagentResultPrompt({
+      childAgentId: "dev-1",
+      role: "developer",
+      title: "Developer",
+      outcomeKind: "completed",
+      summary: "All tests pass.",
+      remainingInFlightIds: [],
+      lang,
+    });
+    assert.doesNotMatch(
+      finishedDeveloper,
+      lang === "zh"
+        ? /本轮审查已全部回传/
+        : /All reviewers for this round have reported/,
+    );
   }
 });
