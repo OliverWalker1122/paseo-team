@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [7.1.0] - 2026-12-02
+
+Plugin-owned dispatch fencing, review convergence guardrails, and chronological DAG stage folding.
+
+### Added
+
+- **Split-brain-safe `paseo_team_dispatch` tool**: routes all role creation and rework dispatches through the plugin with per-team locking, dynamic active-coordinator callback routing, and hard fencing for superseded coordinators.
+- **Entropy veto & JIT review adjudication anchor**: injects a concise risk-vs-fix-entropy anchor when the final reviewer of a round reports, empowering the Coordinator to downgrade rare multi-fault transient edge cases to `advice:` instead of stacking high-entropy state patches or mechanically looping into Expert rethinks.
+- **Automatic historical stage folding & awaiting badge**: folds finished earlier stages into an expandable summary pill on deep (>5-layer) team trees while keeping immediate upstream context + live stages in view, and displays **Awaiting team** (`等待回传`) on an idle Coordinator while subagents run.
+
+### Changed
+
+- **Reviewer external-skill isolation & net-entropy Expert rethinks**: instructs Reviewers not to load external generic review templates that override team severity thresholds, prohibits re-dispatching `APPROVE`d R1 reviewers on localized R2 fixes, and requires Expert rethinks to ask the user rather than silently adding heavy state/protocol complexity.
+
+### Fixed
+
+- **Chronological wave grouping & reviewer slot numbering**: prevents reused `paseo-team.wave` identifiers from pulling later sequential waves backward across intermediate review/expert stages, honors explicit `paseo-team.slot` labels on single-reviewer layers, and resets review round titles per new development wave.
+
 ## [7.0.0] - 2026-11-28
 
 Slim single-source-of-truth rewrite backed directly by Paseo's native agent tree, plus full UI redesign and per-role permission modes.
@@ -43,5 +61,6 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
-[7.0.0]: https://github.com/OliverWalker1122/paseo-team/compare/v6.0.0...HEAD
+[7.1.0]: https://github.com/OliverWalker1122/paseo-team/compare/2b31323...v7.1.0
+[7.0.0]: https://github.com/OliverWalker1122/paseo-team/commits/2b31323
 [6.0.0]: https://github.com/OliverWalker1122/paseo-team/releases/tag/v6.0.0
