@@ -1737,19 +1737,98 @@ function roleDisplayLabel(
   }
 }
 
+function resolveNodeSlotIndex(
+  agent: LiveAgentRecord,
+  role: AgentRoleDto,
+  fallbackIndex: number,
+): number {
+  if (role === "code-reviewer" || role === "plan-reviewer") {
+    const rawSlot = agent.labels[TEAM_SLOT_LABEL_KEY]?.trim();
+    if (rawSlot !== undefined && /^\d+$/.test(rawSlot)) {
+      return Number.parseInt(rawSlot, 10);
+    }
+    const titleMatch =
+      /(?:Reviewer|审查|评审)(?:员)?\s*#(\d+)|(?:CR|PR)\s*#(\d+)/i.exec(
+        agent.title,
+      );
+    const parsed = Number.parseInt(
+      titleMatch?.[1] ?? titleMatch?.[2] ?? "",
+      10,
+    );
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return parsed - 1;
+    }
+  }
+  return fallbackIndex;
+}
+
+function canJoinParallelWave(
+  prev:
+    | {
+        role: AgentRoleDto;
+        waveId?: string;
+        members: LiveAgentRecord[];
+      }
+    | undefined,
+  child: LiveAgentRecord,
+  role: AgentRoleDto,
+  waveId: string | undefined,
+): boolean {
+  if (!prev || prev.role !== role) return false;
+
+  // Subagent quota/overload handoff chain always stays in the same layer as its predecessor.
+  if (
+    child.handoffFrom &&
+    prev.members.some((m) => m.id === child.handoffFrom)
+  ) {
+    return true;
+  }
+
+  // Wave IDs must match (either both unset or identical explicit wave strings).
+  if ((prev.waveId ?? "") !== (waveId ?? "")) return false;
+
+  // Two active reviewers occupying the same explicit slot belong to sequential rounds.
+  const childSlot = child.labels[TEAM_SLOT_LABEL_KEY]?.trim();
+  if (
+    childSlot !== undefined &&
+    childSlot !== "" &&
+    prev.members.some(
+      (m) =>
+        !m.handoffTo && m.labels[TEAM_SLOT_LABEL_KEY]?.trim() === childSlot,
+    )
+  ) {
+    return false;
+  }
+
+  // A wave whose members all closed before this child started is an earlier finished wave.
+  const allClosed = prev.members.every((m) => m.status === "closed");
+  if (allClosed && prev.members.every((m) => m.updatedAt < child.createdAt)) {
+    return false;
+  }
+
+  return true;
+}
+
 function layerTitleForRole(
   role: AgentRoleDto,
-  waveIndex: number,
+  stageIndex: number,
   lang: UiLanguage,
   parallelCount = 1,
 ): string {
   const zh = lang === "zh";
   const roundSuffix =
-    waveIndex > 1
+    stageIndex > 1
       ? zh
-        ? ` · 第 ${waveIndex} 轮`
-        : ` · Round ${waveIndex}`
+        ? ` · 第 ${stageIndex} 轮`
+        : ` · Round ${stageIndex}`
       : "";
+  const devWaveSuffix =
+    stageIndex > 1
+      ? zh
+        ? ` · 第 ${stageIndex} 波`
+        : ` · Wave ${stageIndex}`
+      : "";
+  const seqSuffix = stageIndex > 1 ? ` · #${stageIndex}` : "";
   const parallelSuffix =
     role === "developer" && parallelCount > 1
       ? UI_TEXT[lang].parallelLayerSuffix(parallelCount)
@@ -1758,15 +1837,15 @@ function layerTitleForRole(
     case "coordinator":
       return zh ? "主控协调" : "Coordinator";
     case "expert":
-      return (zh ? "专家方案" : "Expert Plan") + roundSuffix;
+      return (zh ? "专家方案" : "Expert Plan") + seqSuffix;
     case "plan-reviewer":
       return (zh ? "方案审查" : "Plan Review") + roundSuffix;
     case "developer":
-      return (zh ? "开发实现" : "Development") + roundSuffix + parallelSuffix;
+      return (zh ? "开发实现" : "Development") + devWaveSuffix + parallelSuffix;
     case "code-reviewer":
       return (zh ? "代码审查" : "Code Review") + roundSuffix;
     case "subagent":
-      return (zh ? "子会话" : "Subagents") + roundSuffix;
+      return (zh ? "子会话" : "Subagents") + seqSuffix;
   }
 }
 
@@ -1898,58 +1977,77 @@ export function buildAgentTree(
     },
   ];
 
-  // Group direct children into parallel waves:
-  // - If explicit `paseo-team.wave` matches an existing wave of the same role, join it;
-  // - Otherwise consecutive same-role children merge into the same parallel wave.
-  const roleWaveCounts = new Map<AgentRoleDto, number>();
+  // Group direct children into chronological parallel waves:
+  // - Merge only into the immediately preceding wave of the same role when `waveId` matches,
+  //   slots do not collide, and the previous wave was not already closed before this child started.
+  // - Never pull a later sequential wave backward across intermediate review/expert stages.
+  const roleLayerCounts = new Map<AgentRoleDto, number>();
+  let devWaveIndex = 0;
+  let expertStageIndex = 0;
+  let codeReviewRoundInWave = 0;
+  let planReviewRoundInStage = 0;
+  let subagentStageIndex = 0;
   const waves: Array<{
     role: AgentRoleDto;
     waveId?: string;
     members: LiveAgentRecord[];
   }> = [];
-  const waveByKey = new Map<
-    string,
-    { role: AgentRoleDto; waveId?: string; members: LiveAgentRecord[] }
-  >();
 
   for (const child of orderedDirectKids) {
     const role: AgentRoleDto =
       inferTeamRole({ labels: child.labels, title: child.title }) ?? "subagent";
-    const waveId = child.waveId || child.labels[TEAM_WAVE_LABEL_KEY]?.trim();
-    if (waveId) {
-      const key = `${role}:${waveId}`;
-      const existing = waveByKey.get(key);
-      if (existing) {
-        existing.members.push(child);
-        continue;
-      }
-      const created = { role, waveId, members: [child] };
-      waves.push(created);
-      waveByKey.set(key, created);
-      continue;
-    }
+    const waveId =
+      child.waveId || child.labels[TEAM_WAVE_LABEL_KEY]?.trim() || undefined;
     const prev = waves[waves.length - 1];
-    if (prev && prev.role === role && !prev.waveId) {
+    if (canJoinParallelWave(prev, child, role, waveId)) {
       prev.members.push(child);
     } else {
-      waves.push({ role, members: [child] });
+      waves.push({ role, ...(waveId ? { waveId } : {}), members: [child] });
     }
   }
 
   const allTreeAgents: LiveAgentRecord[] = [...lineage];
   for (const wave of waves) {
-    const waveNum = (roleWaveCounts.get(wave.role) ?? 0) + 1;
-    roleWaveCounts.set(wave.role, waveNum);
+    const uniqueLayerNum = (roleLayerCounts.get(wave.role) ?? 0) + 1;
+    roleLayerCounts.set(wave.role, uniqueLayerNum);
+
+    let displayStageIndex = uniqueLayerNum;
+    if (wave.role === "developer") {
+      devWaveIndex += 1;
+      codeReviewRoundInWave = 0;
+      planReviewRoundInStage = 0;
+      displayStageIndex = devWaveIndex;
+    } else if (wave.role === "expert") {
+      expertStageIndex += 1;
+      planReviewRoundInStage = 0;
+      displayStageIndex = expertStageIndex;
+    } else if (wave.role === "code-reviewer") {
+      codeReviewRoundInWave += 1;
+      displayStageIndex = codeReviewRoundInWave;
+    } else if (wave.role === "plan-reviewer") {
+      planReviewRoundInStage += 1;
+      displayStageIndex = planReviewRoundInStage;
+    } else if (wave.role === "subagent") {
+      subagentStageIndex += 1;
+      displayStageIndex = subagentStageIndex;
+    }
+
     const activeSlotCount = wave.members.filter(
       (m) => !m.handoffTo || !liveMap.has(m.handoffTo),
     ).length;
     const nodes = wave.members.map((agent, idx) => {
       allTreeAgents.push(agent);
-      return toGraphNode(agent, wave.role, idx, wave.members.length, lang);
+      const slotIdx = resolveNodeSlotIndex(agent, wave.role, idx);
+      return toGraphNode(agent, wave.role, slotIdx, wave.members.length, lang);
     });
     layers.push({
-      layerId: `${wave.role}-${waveNum}`,
-      title: layerTitleForRole(wave.role, waveNum, lang, activeSlotCount),
+      layerId: `${wave.role}-${uniqueLayerNum}`,
+      title: layerTitleForRole(
+        wave.role,
+        displayStageIndex,
+        lang,
+        activeSlotCount,
+      ),
       status: summarizeLayerStatus(nodes),
       nodes,
     });
@@ -1966,10 +2064,11 @@ export function buildAgentTree(
         const role: AgentRoleDto =
           inferTeamRole({ labels: agent.labels, title: agent.title }) ??
           "subagent";
-        return toGraphNode(agent, role, idx, nested.length, lang);
+        const slotIdx = resolveNodeSlotIndex(agent, role, idx);
+        return toGraphNode(agent, role, slotIdx, nested.length, lang);
       });
       layers.push({
-        layerId: `${wave.role}-${waveNum}-nested`,
+        layerId: `${wave.role}-${uniqueLayerNum}-nested`,
         title: lang === "zh" ? "二级子会话" : "Nested Sessions",
         status: summarizeLayerStatus(nestedNodes),
         nodes: nestedNodes,

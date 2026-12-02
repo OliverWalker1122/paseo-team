@@ -109,6 +109,7 @@ function statusMeta(
   lang: UiLanguage,
   status: LiveAgentStatusDto,
   role?: AgentRoleDto,
+  treeRunningCount = 0,
 ) {
   const t = UI_TEXT[lang];
   switch (status) {
@@ -159,6 +160,16 @@ function statusMeta(
       };
     case "idle":
     default:
+      if (role === "coordinator" && treeRunningCount > 0) {
+        return {
+          dot: theme.colors.accent,
+          border: theme.colors.border,
+          labelColor: theme.colors.foreground,
+          pillBg: theme.colors.surface2,
+          pillBorder: theme.colors.accent,
+          label: t.statusAwaitingTeam,
+        };
+      }
       return {
         dot: theme.colors.statusSuccess,
         border: theme.colors.border,
@@ -276,6 +287,7 @@ function NodeCard({
   selected,
   compact,
   siblingCount = 1,
+  treeRunningCount = 0,
   onSelect,
 }: {
   node: GraphNodeDto;
@@ -284,6 +296,7 @@ function NodeCard({
   selected: boolean;
   compact: boolean;
   siblingCount?: number;
+  treeRunningCount?: number;
   onSelect: () => void;
 }) {
   const t = UI_TEXT[lang];
@@ -297,7 +310,7 @@ function NodeCard({
         pillBorder: theme.colors.border,
         label: t.statusHandedOff,
       }
-    : statusMeta(theme, lang, node.status, node.role);
+    : statusMeta(theme, lang, node.status, node.role, treeRunningCount);
   const isActive =
     !isHandedOff &&
     (node.status === "running" ||
@@ -444,15 +457,22 @@ function NodeInspectorCard({
   node,
   theme,
   lang,
+  treeRunningCount = 0,
   onOpenAgent,
 }: {
   node: GraphNodeDto;
   theme: PluginTheme;
   lang: UiLanguage;
+  treeRunningCount?: number;
   onOpenAgent?: OpenAgentFn;
 }) {
   const t = UI_TEXT[lang];
-  const pal = statusMeta(theme, lang, node.status, node.role);
+  const pal = node.handedOffTo
+    ? {
+        dot: theme.colors.foregroundMuted,
+        label: t.statusHandedOff,
+      }
+    : statusMeta(theme, lang, node.status, node.role, treeRunningCount);
   const metaLine = [
     node.modelBadge,
     pal.label,
@@ -695,6 +715,7 @@ function AgentTreeCanvas({
 }) {
   const t = UI_TEXT[lang];
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [showEarlierStages, setShowEarlierStages] = useState(false);
 
   const allNodes = useMemo(
     () => tree.layers.flatMap((l) => l.nodes),
@@ -704,6 +725,55 @@ function AgentTreeCanvas({
     () => allNodes.find((n) => n.agentId === selectedId) ?? null,
     [allNodes, selectedId],
   );
+
+  const collapseCutoffIdx = useMemo(() => {
+    // Layer 0 is Coordinator and always stays visible. Collapse finished earlier
+    // stages only when total layers > 5 and at least 2 earlier stages can be folded.
+    if (tree.layers.length <= 5) return 1;
+
+    const recoveryAgentId =
+      tree.recovery && tree.recovery.phase !== "handed_off"
+        ? tree.recovery.agentId
+        : null;
+    const firstLiveIdx = tree.layers.findIndex(
+      (layer, idx) =>
+        idx >= 1 &&
+        (layer.status !== "idle" ||
+          (recoveryAgentId !== null &&
+            layer.nodes.some((n) => n.agentId === recoveryAgentId))),
+    );
+
+    // Keep 1 immediate upstream stage above the first live stage for context,
+    // or keep the final 3 stages when the entire tree is idle.
+    const anchorIdx =
+      firstLiveIdx >= 1
+        ? Math.max(1, firstLiveIdx - 1)
+        : tree.layers.length - 3;
+    return anchorIdx - 1 >= 2 ? anchorIdx : 1;
+  }, [tree.layers, tree.recovery]);
+
+  const hiddenStageCount = collapseCutoffIdx > 1 ? collapseCutoffIdx - 1 : 0;
+  const hiddenAgentCount = useMemo(
+    () =>
+      collapseCutoffIdx > 1
+        ? tree.layers
+            .slice(1, collapseCutoffIdx)
+            .reduce((sum, l) => sum + l.nodes.length, 0)
+        : 0,
+    [collapseCutoffIdx, tree.layers],
+  );
+  const selectedInHiddenRange = useMemo(
+    () =>
+      Boolean(
+        selectedId &&
+        collapseCutoffIdx > 1 &&
+        tree.layers
+          .slice(1, collapseCutoffIdx)
+          .some((l) => l.nodes.some((n) => n.agentId === selectedId)),
+      ),
+    [collapseCutoffIdx, selectedId, tree.layers],
+  );
+  const earlierExpanded = showEarlierStages || selectedInHiddenRange;
 
   return (
     <View
@@ -803,6 +873,66 @@ function AgentTreeCanvas({
         }}
       >
         {tree.layers.map((layer, idx) => {
+          const isCollapsibleStage =
+            collapseCutoffIdx > 1 && idx >= 1 && idx < collapseCutoffIdx;
+          if (isCollapsibleStage && !earlierExpanded) {
+            if (idx !== 1) return null;
+            return (
+              <View
+                key="collapsed-earlier-stages"
+                style={{ width: "100%", alignItems: "center" }}
+              >
+                <View
+                  style={{
+                    width: 2,
+                    height: 14,
+                    backgroundColor: theme.colors.border,
+                  }}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setShowEarlierStages(true)}
+                  style={({ hovered }: HoverState) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    paddingHorizontal: 14,
+                    paddingVertical: 8,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: hovered
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.border,
+                    backgroundColor: hovered
+                      ? theme.colors.surface2
+                      : theme.colors.surface1,
+                  })}
+                >
+                  <Icon
+                    name="ChevronRight"
+                    size={14}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Icon
+                    name="History"
+                    size={13}
+                    color={theme.colors.foregroundMuted}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t.collapsedStagesLabel(hiddenStageCount, hiddenAgentCount)}
+                  </Text>
+                </Pressable>
+              </View>
+            );
+          }
+
           const selectedInLayer =
             selectedNode &&
             layer.nodes.some((n) => n.agentId === selectedNode.agentId)
@@ -813,6 +943,56 @@ function AgentTreeCanvas({
               key={layer.layerId}
               style={{ width: "100%", alignItems: "center" }}
             >
+              {idx === 1 && collapseCutoffIdx > 1 && earlierExpanded ? (
+                <View style={{ alignItems: "center", paddingTop: 4 }}>
+                  <View
+                    style={{
+                      width: 2,
+                      height: 12,
+                      backgroundColor: theme.colors.border,
+                    }}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      setShowEarlierStages(false);
+                      if (selectedInHiddenRange) setSelectedId(null);
+                    }}
+                    style={({ hovered }: HoverState) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: hovered
+                        ? theme.colors.foregroundMuted
+                        : theme.colors.border,
+                      backgroundColor: hovered
+                        ? theme.colors.surface2
+                        : theme.colors.surface0,
+                    })}
+                  >
+                    <Icon
+                      name="ChevronDown"
+                      size={14}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 11.5,
+                        fontWeight: "600",
+                      }}
+                    >
+                      {t.collapseStagesBtn(hiddenStageCount)}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+
               {idx > 0 ? (
                 <View style={{ alignItems: "center", paddingVertical: 4 }}>
                   <View
@@ -860,6 +1040,7 @@ function AgentTreeCanvas({
                     selected={selectedId === node.agentId}
                     compact={compact}
                     siblingCount={layer.nodes.length}
+                    treeRunningCount={tree.runningCount}
                     onSelect={() =>
                       setSelectedId((prev) =>
                         prev === node.agentId ? null : node.agentId,
@@ -881,6 +1062,7 @@ function AgentTreeCanvas({
                     node={selectedInLayer}
                     theme={theme}
                     lang={lang}
+                    treeRunningCount={tree.runningCount}
                     onOpenAgent={onOpenAgent}
                   />
                 </View>

@@ -1927,3 +1927,166 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.match(subCardText, /子会话已切换至备用模型/);
   assert.doesNotMatch(subCardText, /尚未派发子会话/);
 });
+
+test("TeamGraphPanel folds finished historical stages on deep trees and shows Awaiting team on idle coordinator while subagents run", async () => {
+  uiSandbox.reset();
+  const { WorkspaceConversationGraphPanel } =
+    await import("../client/TeamGraphPanel.tsx");
+  uiSandbox.workspaces.set("wks_deep", {
+    id: "wks_deep",
+    directory: "/workspace/deep-app",
+    name: "deep-app",
+  });
+
+  const deepTree: AgentTreeSnapshotDto = {
+    rootAgentId: "coord-deep",
+    workspaceId: "wks_deep",
+    title: "多波次收口与并行审查",
+    cwd: "/workspace/deep-app",
+    isTeamChat: true,
+    totalAgents: 9,
+    runningCount: 1,
+    attentionCount: 0,
+    createdAt: "2026-12-01T19:00:00Z",
+    updatedAt: "2026-12-02T10:15:00Z",
+    layers: [
+      {
+        layerId: "coordinator",
+        title: "主控协调",
+        status: "idle",
+        nodes: [
+          {
+            agentId: "coord-deep",
+            parentAgentId: null,
+            workspaceId: "wks_deep",
+            role: "coordinator",
+            label: "主控",
+            title: "多波次收口与并行审查",
+            modelBadge: "antigravity/gemini-4-neon · xhigh",
+            status: "idle",
+            createdAt: "2026-12-01T19:00:00Z",
+            updatedAt: "2026-12-02T10:15:00Z",
+          },
+        ],
+      },
+      ...([1, 2, 3, 4, 5] as const).map((i) => ({
+        layerId: `hist-${i}`,
+        title: `早期阶段 #${i}`,
+        status: "idle" as const,
+        nodes: [
+          {
+            agentId: `old-node-${i}`,
+            parentAgentId: "coord-deep",
+            workspaceId: "wks_deep",
+            role: "developer" as const,
+            label: `早期节点-${i}`,
+            title: `历史开发 #${i}`,
+            modelBadge: "antigravity/gemini-4-neon",
+            status: "closed" as const,
+            createdAt: `2026-12-01T2${i}:00:00Z`,
+            updatedAt: `2026-12-01T2${i}:10:00Z`,
+          },
+        ],
+      })),
+      {
+        layerId: "developer-active-upstream",
+        title: "开发实现 · 第 4 波 · 2 路并行",
+        status: "idle",
+        nodes: [
+          {
+            agentId: "dev-current",
+            parentAgentId: "coord-deep",
+            workspaceId: "wks_deep",
+            role: "developer",
+            label: "开发者",
+            scopeLabel: "issue-2a-4",
+            title: "Dev #2a",
+            modelBadge: "antigravity/gemini-4-neon · xhigh",
+            status: "idle",
+            createdAt: "2026-12-02T09:38:00Z",
+            updatedAt: "2026-12-02T10:11:00Z",
+          },
+        ],
+      },
+      {
+        layerId: "code-reviewer-live",
+        title: "代码审查",
+        status: "running",
+        nodes: [
+          {
+            agentId: "cr-live-3",
+            parentAgentId: "coord-deep",
+            workspaceId: "wks_deep",
+            role: "code-reviewer",
+            label: "代码审查 #3",
+            title: "CR #3: 联合代码审查",
+            modelBadge: "codex/gpt-6.2-astra · high",
+            status: "running",
+            createdAt: "2026-12-02T10:14:00Z",
+            updatedAt: "2026-12-02T10:15:00Z",
+          },
+        ],
+      },
+    ],
+  };
+
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: WorkspaceConversationGraphPanel,
+    props: {
+      workspaceId: "wks_deep",
+      theme: THEME,
+      layout: { compact: false, platform: "web" },
+    },
+  });
+  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+    viewerAgentId: "coord-deep",
+    rootAgentId: "coord-deep",
+    tree: deepTree,
+  });
+  uiSandbox.renderer.rerender();
+
+  const foldedText = collectText(uiSandbox.renderer.root);
+  // Idle coordinator shows "等待回传" while subagents are running
+  assert.match(foldedText, /等待回传/);
+  assert.doesNotMatch(foldedText, /已空闲/);
+  // 5 finished historical stages are folded by default while keeping immediate upstream + live review visible
+  assert.match(foldedText, /展开早期 5 个阶段（5 个会话）/);
+  assert.doesNotMatch(foldedText, /早期节点-1/);
+  assert.match(foldedText, /开发实现 · 第 4 波 · 2 路并行/);
+  assert.match(foldedText, /代码审查 #3/);
+
+  // Expanding reveals historical nodes and renders the collapse pill
+  const expandBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      collectText(n).includes("展开早期 5 个阶段（5 个会话）"),
+  )[0];
+  assert.ok(expandBtn);
+  (expandBtn.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+
+  const expandedText = collectText(uiSandbox.renderer.root);
+  assert.match(expandedText, /早期节点-1/);
+  assert.match(expandedText, /收起早期 5 个阶段/);
+
+  // Selecting a historical node keeps the list open until "收起早期 5 个阶段" is pressed, which cleanly clears selection & folds back
+  const oldCard = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable" && collectText(n).includes("早期节点-1"),
+  )[0];
+  assert.ok(oldCard);
+  (oldCard.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+
+  const collapseBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" && collectText(n).includes("收起早期 5 个阶段"),
+  )[0];
+  assert.ok(collapseBtn);
+  (collapseBtn.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+  assert.doesNotMatch(collectText(uiSandbox.renderer.root), /早期节点-1/);
+});
