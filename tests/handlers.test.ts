@@ -1477,3 +1477,199 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   assert.equal(sentPrompts.length, 1);
   assert.ok(lockEnters >= 4);
 });
+
+test("buildAgentTree preserves chronological waves across reused waveIds, resets review round per dev wave, and honors explicit reviewer slots", () => {
+  const mkNode = (
+    id: string,
+    role: string,
+    createdAt: string,
+    updatedAt: string,
+    status: LiveAgentRecord["status"],
+    extra?: {
+      wave?: string;
+      scope?: string;
+      slot?: string;
+      title?: string;
+    },
+  ): [string, LiveAgentRecord] => [
+    id,
+    {
+      id,
+      workspaceId: "w-seq",
+      parentAgentId: "coord-seq",
+      title: extra?.title ?? `${role}-${id}`,
+      cwd: "/repo",
+      status,
+      provider: "codex",
+      model: "gpt-6.2-astra",
+      thinkingOptionId: "high",
+      labels: {
+        [TEAM_ROLE_LABEL_KEY]: role,
+        ...(extra?.wave ? { [TEAM_WAVE_LABEL_KEY]: extra.wave } : {}),
+        ...(extra?.scope ? { [TEAM_SCOPE_LABEL_KEY]: extra.scope } : {}),
+        ...(extra?.slot !== undefined
+          ? { [TEAM_SLOT_LABEL_KEY]: extra.slot }
+          : {}),
+      },
+      scopeLabel: extra?.scope ?? null,
+      waveId: extra?.wave ?? null,
+      isTeamEnabled: false,
+      background: false,
+      archivedAt: null,
+      createdAt,
+      updatedAt,
+    },
+  ];
+
+  const map = new Map<string, LiveAgentRecord>([
+    [
+      "coord-seq",
+      {
+        id: "coord-seq",
+        workspaceId: "w-seq",
+        parentAgentId: null,
+        title: "多波次因果拓扑核验",
+        cwd: "/repo",
+        status: "idle",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        thinkingOptionId: "xhigh",
+        labels: {},
+        isTeamEnabled: true,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-12-01T19:20:00Z",
+        updatedAt: "2026-12-02T10:15:00Z",
+      },
+    ],
+    mkNode(
+      "dev-wave1",
+      "developer",
+      "2026-12-01T19:21:00Z",
+      "2026-12-01T19:30:00Z",
+      "closed",
+      { wave: "dev-1", scope: "issue-3-wave1" },
+    ),
+    mkNode(
+      "cr-w1-1",
+      "code-reviewer",
+      "2026-12-01T19:31:00Z",
+      "2026-12-01T19:45:00Z",
+      "closed",
+      { slot: "0", title: "CR #1: 第一波" },
+    ),
+    mkNode(
+      "exp-1",
+      "expert",
+      "2026-12-01T21:14:00Z",
+      "2026-12-01T21:39:00Z",
+      "closed",
+      { title: "Expert: 升维方案" },
+    ),
+    mkNode(
+      "pr-1",
+      "plan-reviewer",
+      "2026-12-01T21:40:00Z",
+      "2026-12-01T21:55:00Z",
+      "closed",
+      { slot: "1", title: "PR #2: 方案审查" },
+    ),
+    // Hours later, Coordinator reuses `wave: "dev-1"` for a brand-new minimal rewrite:
+    // must NOT get pulled back into layer 1 as a fake "2 parallel" wave!
+    mkNode(
+      "dev-minimal",
+      "developer",
+      "2026-12-02T06:26:00Z",
+      "2026-12-02T07:10:00Z",
+      "closed",
+      { wave: "dev-1", scope: "issue-3-minimal" },
+    ),
+    // Single targeted re-check dispatched to Reviewer #3 (`slot: "2"`):
+    // must keep label `#3` instead of mislabeling as `#1`, and reset round title to `代码审查`!
+    mkNode(
+      "cr-min-slot2",
+      "code-reviewer",
+      "2026-12-02T07:13:00Z",
+      "2026-12-02T07:30:00Z",
+      "idle",
+      { slot: "2", title: "CR (Final): 定向复核" },
+    ),
+    // A second distinct review batch on the SAME dev wave (same slot="2" spawned again) increments to Round 2
+    mkNode(
+      "cr-min-r2-slot2",
+      "code-reviewer",
+      "2026-12-02T07:40:00Z",
+      "2026-12-02T07:50:00Z",
+      "running",
+      { slot: "2", title: "CR (R2): 二次核验" },
+    ),
+  ]);
+
+  const zhTree = buildAgentTree("coord-seq", map, "zh");
+  assert.ok(zhTree);
+  assert.deepEqual(
+    zhTree.layers.map((l) => ({
+      id: l.layerId,
+      title: l.title,
+      nodeIds: l.nodes.map((n) => n.agentId),
+      labels: l.nodes.map((n) => n.label),
+    })),
+    [
+      {
+        id: "coordinator",
+        title: "主控协调",
+        nodeIds: ["coord-seq"],
+        labels: ["主控"],
+      },
+      {
+        id: "developer-1",
+        title: "开发实现",
+        nodeIds: ["dev-wave1"],
+        labels: ["开发者"],
+      },
+      {
+        id: "code-reviewer-1",
+        title: "代码审查",
+        nodeIds: ["cr-w1-1"],
+        labels: ["代码审查 #1"],
+      },
+      {
+        id: "expert-1",
+        title: "专家方案",
+        nodeIds: ["exp-1"],
+        labels: ["专家"],
+      },
+      {
+        id: "plan-reviewer-1",
+        title: "方案审查",
+        nodeIds: ["pr-1"],
+        labels: ["方案审查 #2"],
+      },
+      {
+        id: "developer-2",
+        title: "开发实现 · 第 2 波",
+        nodeIds: ["dev-minimal"],
+        labels: ["开发者"],
+      },
+      {
+        id: "code-reviewer-2",
+        title: "代码审查",
+        nodeIds: ["cr-min-slot2"],
+        labels: ["代码审查 #3"],
+      },
+      {
+        id: "code-reviewer-3",
+        title: "代码审查 · 第 2 轮",
+        nodeIds: ["cr-min-r2-slot2"],
+        labels: ["代码审查 #3"],
+      },
+    ],
+  );
+
+  const enTree = buildAgentTree("coord-seq", map, "en");
+  assert.ok(enTree);
+  assert.equal(enTree.layers[5].title, "Development · Wave 2");
+  assert.equal(enTree.layers[6].title, "Code Review");
+  assert.equal(enTree.layers[6].nodes[0].label, "Code Reviewer #3");
+  assert.equal(enTree.layers[7].title, "Code Review · Round 2");
+});
