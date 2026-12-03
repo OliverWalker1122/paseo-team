@@ -81,6 +81,23 @@ test("parseResetTimeFromText handles ISO, relative durations, date+clock, and cl
     parseResetTimeFromText("You've hit your limit · resets 5:30 PM UTC", now),
     "2026-11-28T17:30:00.000Z",
   );
+  // Real Claude IANA time zone format (Asia/Taipei = UTC+8):
+  // 2026-12-03T15:04:28Z is 23:04:28 Asia/Taipei -> next 1:50am Asia/Taipei is 2026-12-03T17:50:00Z
+  assert.equal(
+    parseResetTimeFromText(
+      "You've hit your 5-hour limit · resets 1:50am (Asia/Taipei)",
+      Date.parse("2026-12-03T15:04:28.000Z"),
+    ),
+    "2026-12-03T17:50:00.000Z",
+  );
+  // Date + clock with IANA time zone (America/New_York EST = UTC-5 in Nov):
+  assert.equal(
+    parseResetTimeFromText(
+      "You've hit your limit · resets Nov 29, 3pm (America/New_York)",
+      now,
+    ),
+    "2026-11-29T20:00:00.000Z",
+  );
   assert.equal(parseResetTimeFromText("No time mentioned here", now), null);
 });
 
@@ -2139,4 +2156,105 @@ test("plugin-dispatched subagents route every completed turn to the sole active 
   assert.equal(env.sentMessages.length, 2);
   assert.equal(env.sentMessages[1].agentId, backupId);
   assert.match(env.sentMessages[1].text, /Wave 2 rework verified/);
+});
+
+test("bridged reviewer quota failure appends alternative roster slot hint when auto failover is off", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        expert: { model: "antigravity/gemini-4-carbon" },
+        separatePlanReviewers: false,
+        planReviewers: [
+          { model: "claude/claude-opus-5-5" },
+          { model: "antigravity/gemini-4-carbon" },
+          { model: "codex/gpt-6.2-astra" },
+        ],
+        codeReviewers: [
+          { model: "claude/claude-opus-5-5" },
+          { model: "antigravity/gemini-4-carbon" },
+          { model: "codex/gpt-6.2-astra" },
+        ],
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "off",
+      fallbacks: [],
+      maxHandoffs: 2,
+      triggerOnOverload: false,
+    },
+  });
+
+  env.agents.set("coord-off", {
+    id: "coord-off",
+    workspaceId: "wks_1",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "撮合延迟落库",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-12-03T14:50:00.000Z",
+    updatedAt: "2026-12-03T15:00:00.000Z",
+  });
+  env.agents.set("rev-claude", {
+    id: "rev-claude",
+    workspaceId: "wks_1",
+    parentAgentId: "coord-off",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Plan Reviewer #1",
+    status: "error",
+    metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "plan-reviewer",
+      [TEAM_SLOT_LABEL_KEY]: "0",
+      "paseo.parent-agent-id": "coord-off",
+    },
+    createdAt: "2026-12-03T15:01:00.000Z",
+    updatedAt: "2026-12-03T15:04:00.000Z",
+  });
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-claude",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-off",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Plan Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t-quota",
+      outcome: {
+        kind: "failed",
+        error: {
+          code: "rate_limit",
+          message: "You've hit your 5-hour limit · resets 1:50am (Asia/Taipei)",
+        },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-off");
+  assert.match(
+    env.sentMessages[0].text,
+    /slot=2 · `antigravity\/gemini-4-carbon`/,
+  );
+  assert.match(env.sentMessages[0].text, /slot=3 · `codex\/gpt-6\.2-astra`/);
+  assert.doesNotMatch(env.sentMessages[0].text, /slot=1/);
 });

@@ -7,6 +7,7 @@ import contribute, {
   extractToolName,
   isAutoAllowedTeamPermission,
   isNativeAgentDispatchTool,
+  isSubagentBlockedPaseoTool,
 } from "../index.server.ts";
 import { saveConfig } from "../server/config-store.ts";
 import { COORDINATOR_ROSTER_HINT } from "../server/prompts.ts";
@@ -57,7 +58,10 @@ const samplePreset = {
   expert: { model: "claude/claude-opus-5-5", thinking: "high" },
 };
 
-function createServerHarness(t: test.TestContext) {
+function createServerHarness(
+  t: test.TestContext,
+  opts?: { permissionNotifyDelayMs?: number },
+) {
   const baseDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-v7-int-"));
   const prevCfg = process.env.XDG_CONFIG_HOME;
   const workspaceDir = path.join(baseDir, "workspace");
@@ -215,7 +219,7 @@ function createServerHarness(t: test.TestContext) {
     },
   };
 
-  const dispose = contribute(serverMock as never);
+  const dispose = contribute(serverMock as never, opts);
   t.after(() => {
     dispose();
     if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
@@ -941,4 +945,143 @@ test("config RPCs, startTeamTaskRpc, and live Paseo graph subscriptions work end
   ac.abort();
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(h.getStreamStats().streamReleased, 1);
+});
+
+test("Team subagents are auto-denied stray Paseo management tools and trigger coordinator alerts if stalled on manual approval", async (t) => {
+  const h = createServerHarness(t, { permissionNotifyDelayMs: 20 });
+
+  assert.equal(isSubagentBlockedPaseoTool("mcp_paseo_list_agents"), true);
+  assert.equal(isSubagentBlockedPaseoTool("mcp__paseo__create_agent"), true);
+  assert.equal(isSubagentBlockedPaseoTool("mcp__paseo__archive_agent"), true);
+  assert.equal(isSubagentBlockedPaseoTool("bash"), false);
+
+  // 1. Stray Paseo management tool from subagent -> immediate auto-deny, zero stall
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-rev-2",
+      parentAgentId: "coord-main",
+      title: "Plan Reviewer #2",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-sub-list",
+      kind: "tool",
+      toolName: "mcp_paseo_list_agents",
+      actions: [{ id: "deny-once", behavior: "deny" }],
+    },
+  });
+  assert.deepEqual(h.permissionResponses.at(-1), {
+    agentId: "sub-rev-2",
+    requestId: "perm-sub-list",
+    behavior: "deny",
+  });
+
+  // 2. Claude Team subagents also get disallowedTools at creation time
+  const claudeSubCreate = (await h.invokeHook("agent.create.before", {
+    request: {
+      config: { provider: "claude", title: "Plan Reviewer #1" },
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+    },
+  })) as { config: { providerOptions: { disallowedTools: string[] } } };
+  assert.ok(
+    claudeSubCreate.config.providerOptions.disallowedTools.includes(
+      "mcp__paseo__list_agents",
+    ),
+  );
+  assert.ok(
+    claudeSubCreate.config.providerOptions.disallowedTools.includes(
+      "mcp__paseo__create_agent",
+    ),
+  );
+
+  // 3. Manual approval stall -> coordinator receives a single alert after delay
+  h.agentDirectory.set("coord-main", {
+    id: "coord-main",
+    provider: "antigravity",
+    title: "撮合延迟落库",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  h.agentDirectory.set("sub-stuck", {
+    id: "sub-stuck",
+    parentAgentId: "coord-main",
+    provider: "antigravity",
+    title: "Plan Reviewer #2",
+    status: "awaiting_permission",
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "plan-reviewer",
+      "paseo.parent-agent-id": "coord-main",
+    },
+    pendingPermissions: [{ id: "perm-bash-1" }],
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-stuck",
+      parentAgentId: "coord-main",
+      title: "Plan Reviewer #2",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-bash-1",
+      kind: "tool",
+      toolName: "bash",
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].agentId, "coord-main");
+  assert.match(h.sentMessages[0].text, /\[Team 子会话等待授权\]/);
+  assert.match(h.sentMessages[0].text, /sub-stuck/);
+  assert.match(h.sentMessages[0].text, /bash/);
+
+  // 4. Duplicate hook fire for same requestId does not spam coordinator
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-stuck",
+      parentAgentId: "coord-main",
+      title: "Plan Reviewer #2",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-bash-1",
+      kind: "tool",
+      toolName: "bash",
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(h.sentMessages.length, 1);
+
+  // 5. Subagent that clears approval before the grace period sends ZERO alerts
+  h.agentDirectory.set("sub-fast", {
+    id: "sub-fast",
+    parentAgentId: "coord-main",
+    provider: "antigravity",
+    title: "Developer",
+    status: "running",
+    pendingPermissions: [],
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-fast",
+      parentAgentId: "coord-main",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-bash-2",
+      kind: "tool",
+      toolName: "bash",
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(h.sentMessages.length, 1);
 });

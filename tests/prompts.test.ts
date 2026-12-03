@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildBridgedSubagentResultPrompt,
   buildCoordinatorHandoffPrompt,
+  buildCoordinatorSubagentPermissionNotice,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
   buildCoordinatorTeamGuide,
@@ -74,11 +75,24 @@ test("coordinator roster hint stays minimal and prompts omit out-of-domain perso
   }
 });
 
-test("coordinator guide and kickoff prompt enforce contracts-over-micromanagement, 2D waves, on-demand Expert, and auto-rethink in EN/ZH", () => {
+test("coordinator guide and kickoff prompt use plain language, conditional failover rules, resource isolation, and external term separation in EN/ZH", () => {
   const rosterLines = [
     '- Developer: provider="antigravity/gemini-4-neon" settings={"modeId":"auto","thinkingOptionId":"xhigh"} labels={"paseo-team.role":"developer"}',
     '- Expert: provider="claude/claude-opus-5-5" settings={"modeId":"auto","thinkingOptionId":"high"} labels={"paseo-team.role":"expert"}',
     '- Code Reviewer #1: provider="claude/claude-opus-5-5" settings={"modeId":"auto"} labels={"paseo-team.role":"code-reviewer","paseo-team.slot":"0"}',
+  ];
+
+  const JARGON_PATTERNS = [
+    /净减熵/,
+    /熵增/,
+    /升维破局/,
+    /锁界收敛/,
+    /二维分治/,
+    /硬不变量/,
+    /net entropy reduction/i,
+    /fix entropy/i,
+    /entropy veto/i,
+    /2D work slicing/i,
   ];
 
   for (const lang of ["zh", "en"] as const) {
@@ -88,8 +102,13 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
       userConstraints: [
         lang === "zh" ? "- 用户明确要求代码审查。" : "- User requested review.",
       ],
+      autoFailoverEnabled: false,
       lang,
     });
+
+    for (const jargon of JARGON_PATTERNS) {
+      assert.doesNotMatch(guide, jargon, `guide must avoid jargon ${jargon}`);
+    }
 
     assert.match(guide, /paseo_team_dispatch/);
     assert.match(guide, /create_agent/);
@@ -101,55 +120,75 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
     assert.match(guide, /\/tmp/);
     assert.match(guide, /git status/);
 
-    // 1. Coordinator defines contracts (What), never micromanages line-by-line implementation (How)
+    // 1. Coordinator owns goals/acceptance criteria, never micromanages line-by-line code or bloated prompts
     assert.match(
       guide,
       lang === "zh"
-        ? /主控定目标契约[\s\S]*禁止在未通读全量源码时编写行级/
-        : /Coordinator owns contracts \(What\)[\s\S]*never bind Developer with line-by-line pseudocode/,
+        ? /主控定目标和验收标准[\s\S]*不要在未通读源码时写行级伪代码绑死 Developer/
+        : /Coordinator owns goals and acceptance criteria[\s\S]*never bind Developer with line-by-line pseudocode/,
     );
-    // 2. 2D slicing: parallel disjoint modules + sequential small waves for coupled files
+    // 2. Clean splitting: parallel disjoint modules (with shared build slot isolation) + sequential small steps + internal wave isolation
     assert.match(
       guide,
       lang === "zh"
-        ? /横向并行[\s\S]*纵向分波次[\s\S]*串行小波次/
-        : /Parallel modules[\s\S]*Sequential waves/,
+        ? /并行开发[\s\S]*共享编译槽[\s\S]*分步推进[\s\S]*不要说“波次 1 \/ Wave 1”/
+        : /Parallel modules[\s\S]*shared build slots[\s\S]*Sequential steps[\s\S]*instead of internal batch codes like "Wave 1"/,
     );
     // 3. Default to first 2 reviewers for normal tasks; escalate to all only for complex/high-risk or explicit request
     assert.match(
       guide,
       lang === "zh"
-        ? /常规任务默认仅派发前 2 位/
+        ? /常规任务默认只派前 2 位/
         : /default to dispatching only the first 2/i,
     );
     // 4. Never queue onto a running subagent
     assert.match(
       guide,
       lang === "zh"
-        ? /不要对正在运行的 `agentId` 调用 `paseo_team_dispatch` 排队/
-        : /do not queue a new task onto its `agentId` via `paseo_team_dispatch`/,
+        ? /不要往其 `agentId` 排队发新任务/
+        : /do not queue a new task onto its `agentId`/,
     );
     // 5. Coordinator relies on Developer's reported checks instead of re-running test suites
     assert.match(
       guide,
       lang === "zh"
-        ? /主控不重复运行测试套件/
+        ? /主控不重复跑测试套件/
         : /Never re-run test suites yourself/,
     );
-    // 6. Coordinator enforces entropy veto (reproducible != must block) and never re-dispatches R1 APPROVE reviewers on localized R2 fixes
+    // 6. Pragmatic adjudication and never re-dispatch R1 APPROVE reviewers on localized R2 fixes
     assert.match(
       guide,
       lang === "zh"
-        ? /逻辑可复现 ≠ 工程应阻塞[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 的审查员在局部定向返工 R2 中严禁重派/
-        : /reproducible in code != must block[\s\S]*downgrade them to `advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes/,
+        ? /理论上能凑出问题 ≠ 必须拦住[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 的审查员在局部返工 R2 中严禁重派/
+        : /theoretically possible != must block[\s\S]*downgrade to `advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes/,
     );
-    // 7. Non-convergence after 2 rounds requires net entropy reduction for auto-proceeding and asks user when heavy state complexity is needed
+    // 7. Non-convergence after 2 rounds calls Expert for simpler redesign; asks user if heavy complexity is needed
     assert.match(
       guide,
       lang === "zh"
-        ? /自动派发 \*\*Expert\*\*[\s\S]*确认需求[\s\S]*取舍[\s\S]*抽象分层[\s\S]*重构架构[\s\S]*净减熵[\s\S]*无需询问用户，直接自动推进[\s\S]*严禁静默硬上重型方案[\s\S]*只做一次/
-        : /automatically dispatch \*\*Expert\*\*[\s\S]*reconfirm requirements[\s\S]*feature trade-off[\s\S]*abstraction & layering[\s\S]*architectural refactor[\s\S]*net entropy reduction[\s\S]*proceed automatically without asking the user[\s\S]*never silently ship a heavy over-engineered design[\s\S]*at most once/,
+        ? /派 \*\*Expert\*\*[\s\S]*核对需求[\s\S]*取舍[\s\S]*调整分层[\s\S]*重构结构[\s\S]*更简单[\s\S]*无需问用户，直接自动推进[\s\S]*严禁擅自上重型方案[\s\S]*最多重想 1 次/
+        : /dispatch \*\*Expert\*\*[\s\S]*reconfirm requirements[\s\S]*trim non-core edge complexity[\s\S]*fix layering[\s\S]*refactor structure[\s\S]*Auto-proceed without asking[\s\S]*strictly simpler[\s\S]*never ship a heavy design silently[\s\S]*at most once/,
     );
+    // 8. Conditional failover rule: off vs enabled
+    assert.match(
+      guide,
+      lang === "zh"
+        ? /当前未开启自动切备用[\s\S]*改派花名册中其他可用成员/
+        : /automatic failover is currently off[\s\S]*re-assign another available member/,
+    );
+    const guideWithFailover = buildCoordinatorTeamGuide({
+      teamName: "标准",
+      rosterLines,
+      autoFailoverEnabled: true,
+      lang,
+    });
+    assert.match(
+      guideWithFailover,
+      lang === "zh"
+        ? /插件会按配置自动切换备用模型或等待重置并通知你/
+        : /Paseo Team automatically switches to a configured backup or waits for reset/,
+    );
+
     // Must NOT mention deleted simple-mode self-drafting or v6 state-machine tools
     assert.doesNotMatch(
       guide,
@@ -163,6 +202,7 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
           : "Add user preference persistence",
       teamName: "标准",
       rosterLines,
+      autoFailoverEnabled: true,
       lang,
     });
     assert.match(
@@ -184,7 +224,7 @@ test("coordinator guide and kickoff prompt enforce contracts-over-micromanagemen
   }
 });
 
-test("developer, expert, and reviewer prompts enforce autonomy, severity discipline, R2 convergence lock, and handoff continuity", () => {
+test("developer, expert, and reviewer prompts enforce autonomy, plain language, no Paseo management tools, and handoff continuity", () => {
   for (const lang of ["zh", "en"] as const) {
     const dev = buildDeveloperPrompt(lang);
     assert.doesNotMatch(dev, /paseo_team/);
@@ -193,36 +233,38 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
     assert.match(
       dev,
       lang === "zh"
-        ? /通读相关源码[\s\S]*正交/
-        : /read the full relevant source[\s\S]*orthogonal/,
+        ? /通读相关源码[\s\S]*共享编译槽/
+        : /read the relevant source[\s\S]*shared build slots/,
     );
 
     const exp = buildExpertPrompt(lang);
     assert.doesNotMatch(exp, /paseo_team/);
+    assert.doesNotMatch(exp, /净减熵|升维破局/);
     assert.match(exp, /\/tmp/);
     assert.match(exp, /git status/);
     assert.match(
       exp,
       lang === "zh"
-        ? /深读源码[\s\S]*净减熵升维破局[\s\S]*更少状态与更薄分支/
-        : /Deep source read[\s\S]*Structural rethink via net entropy reduction[\s\S]*fewer states and thinner branches/,
+        ? /深读源码[\s\S]*用更简单的结构根治问题[\s\S]*更少状态和更薄分支/
+        : /Deep source read[\s\S]*Fix root causes with simpler structure[\s\S]*fewer states and thinner branches/,
     );
 
     const planPrompt = buildReviewerPrompt({ stage: "plan", lang });
     assert.match(
       planPrompt,
       lang === "zh"
-        ? /不要读取或套用外部通用审查技能\/模板[\s\S]*删减多余概念或复杂度/
+        ? /不要读取或套用外部通用审查技能\/模板[\s\S]*删掉多余概念或复杂度/
         : /do not load or apply external generic review skills\/templates[\s\S]*unnecessary concepts or complexity can be cut/,
     );
     assert.match(planPrompt, /R2/);
 
     const codePrompt = buildReviewerPrompt({ stage: "code", lang });
+    assert.doesNotMatch(codePrompt, /熵增/);
     assert.match(
       codePrompt,
       lang === "zh"
-        ? /不要读取或套用外部通用代码审查技能\/模板[\s\S]*正常使用与常规异常路径[\s\S]*修复熵增[\s\S]*第 2 轮复审（R2）\*\*仅核查首轮 `blocking:`/
-        : /do not load or apply external generic review skills\/templates[\s\S]*normal usage and realistic failure paths[\s\S]*fix complexity exceeds real risk[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
+        ? /不要读取或套用外部通用代码审查技能\/模板[\s\S]*正常使用与常见异常路径[\s\S]*改动代价[\s\S]*第 2 轮复审（R2）\*\*只核查首轮 `blocking:`/
+        : /do not load or apply external generic review skills\/templates[\s\S]*normal usage and common failure paths[\s\S]*fix complexity exceeds real risk[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
     );
 
     for (const prompt of [planPrompt, codePrompt]) {
@@ -235,6 +277,22 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
       assert.match(prompt, /\/tmp/);
       assert.match(prompt, /git status/);
     }
+
+    const permNotice = buildCoordinatorSubagentPermissionNotice({
+      role: "plan-reviewer",
+      agentId: "rev-stuck",
+      title: "Plan Reviewer #2",
+      toolName: "bash",
+      lang,
+    });
+    assert.match(permNotice, /rev-stuck/);
+    assert.match(permNotice, /bash/);
+    assert.match(
+      permNotice,
+      lang === "zh"
+        ? /\[Team 子会话等待授权\]/
+        : /\[Team Subagent Awaiting Approval\]/,
+    );
 
     const devHandoff = buildSubagentHandoffPrompt({
       role: "developer",
@@ -287,7 +345,7 @@ test("developer, expert, and reviewer prompts enforce autonomy, severity discipl
   }
 });
 
-test("bridged subagent result injects JIT entropy adjudication anchor only when the final reviewer completes", () => {
+test("bridged subagent result injects pragmatic adjudication anchor only when the final reviewer completes and supports extraHint", () => {
   for (const lang of ["zh", "en"] as const) {
     const partialReviewer = buildBridgedSubagentResultPrompt({
       childAgentId: "rev-1",
@@ -319,9 +377,10 @@ test("bridged subagent result injects JIT entropy adjudication anchor only when 
       assert.match(
         finalReviewer,
         lang === "zh"
-          ? /本轮审查已全部回传[\s\S]*实际风险 × 修复熵增[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 者局部返工 R2 严禁重派/
-          : /All reviewers for this round have reported[\s\S]*real risk vs\. fix entropy[\s\S]*downgrade[\s\S]*`advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
+          ? /本轮审查已全部回传[\s\S]*实际风险 vs 改动代价[\s\S]*降级为 `advice:`[\s\S]*R1 已 `APPROVE` 的审查员在局部返工 R2 中不要重派/
+          : /All reviewers for this round have reported[\s\S]*real risk vs\. fix complexity[\s\S]*downgrade[\s\S]*`advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
       );
+      assert.doesNotMatch(finalReviewer, /修复熵增|fix entropy/i);
     }
 
     const failedReviewer = buildBridgedSubagentResultPrompt({
@@ -329,10 +388,12 @@ test("bridged subagent result injects JIT entropy adjudication anchor only when 
       role: "code-reviewer",
       title: "Code Reviewer #2",
       outcomeKind: "failed",
-      summary: "Error: timeout",
+      summary: "Error: You've hit your 5-hour limit",
       remainingInFlightIds: [],
+      extraHint: "Use slot=3 instead.",
       lang,
     });
+    assert.match(failedReviewer, /Use slot=3 instead\./);
     assert.doesNotMatch(
       failedReviewer,
       lang === "zh"

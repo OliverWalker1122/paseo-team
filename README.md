@@ -22,8 +22,8 @@ When one agent writes code and judges its own work, it often misses its own blin
 
 - **Composer Team toggle everywhere**: Click the **Users** (`Team mode`) toggle in the composer toolbar on **New Workspace**, **draft chats**, or **existing chats** — or run `/paseo-team <goal>` directly.
 - **Clear role separation & evidence-backed verification**:
-  - **Coordinator** owns contracts (`What`), wave slicing, dispatch, and adjudication without editing repository product code or micromanaging line-by-line implementation (`How`).
-  - **Developer** is the only role that edits repository source files, choosing the cleanest implementation against full source context. Supports both **parallel Developers** across disjoint module file allowlists (`paseo-team.scope` / `paseo-team.wave`) and **sequential small waves** when multiple features touch coupled files.
+  - **Coordinator** owns goals, task breakdown, acceptance criteria, dispatch, and review adjudication without editing repository product code or micromanaging line-by-line coding.
+  - **Developer** is the only role that edits repository source files, choosing the cleanest implementation against full source context. Supports both **parallel Developers** across disjoint module file allowlists (each running only its own targeted checks to avoid build-slot contention) and **sequential small steps** when multiple changes touch coupled files.
   - **On-demand Expert** isolates deep source reading and architecture contract design for cross-module changes or unclear root causes (and can be explicitly triggered or skipped per prompt), and automatically steps in if a review fails to converge after 2 rounds.
   - **Unlimited independent full-scope Code & Plan Reviewers**: add as many reviewers as you want in **Team → Setup**; reviewers enforce clear `blocking:` vs `advice:` severity boundaries and lock Round 2 to verifying R1 blocker fixes and regressions. If real blockers still remain after 2 rounds, **Expert** automatically performs a one-time structural rethink (reconfirming requirements → feature trade-offs → abstraction & layering → architectural refactor), applying internal abstraction/refactoring upgrades automatically without pushing architectural guesswork onto you. Ordinary tasks default to the first 2 reviewers while complex/high-risk tasks (or explicit `all reviewers`) escalate to all configured reviewers.
 - **Cross-provider quota protection & session-preserving handoff**:
@@ -33,7 +33,7 @@ When one agent writes code and judges its own work, it often misses its own blin
 - **Your workspace, your Git history**: Subagents inherit your open Paseo workspace (local checkout or Paseo worktree) without hidden `.worktrees`, unsolicited branch switches, commits, merges, or pushes.
 - **Live Team DAG & Running/History views**:
   - Real-time updates stream directly from Paseo daemon (`agents.list({ subscribe: {} })` + active-session reconciliation), strictly scoped to Team sessions (never hijacking ordinary non-team chats or other Paseo skills).
-  - Shows high-contrast role cards, parallel Developer waves (`Development · N parallel`), handoff chains, subagent **Done** status, recovery banners, and a terminal **Round complete** card linking back to the main chat.
+  - Shows high-contrast role cards, parallel development stages (`Development · N parallel`), handoff chains, subagent **Done** status, recovery banners, and a terminal **Round complete** card linking back to the main chat.
 - **English and Chinese**: UI follows the Paseo app language with clean localized role labels; agent instructions follow the language of your prompt.
 
 ## Requirements
