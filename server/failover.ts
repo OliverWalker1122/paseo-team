@@ -769,6 +769,23 @@ export class CoordinatorFailoverManager {
       `${activeSnap.title ?? ""} ${agent.title ?? ""} ${summary}`,
       "en",
     );
+
+    let extraHint: string | undefined;
+    if (
+      outcome.kind === "failed" &&
+      (role === "code-reviewer" || role === "plan-reviewer") &&
+      isQuotaFailureMessage(`${summary} ${outcome.error?.message ?? ""}`.trim())
+    ) {
+      extraHint = this.buildQuotaFallbackReviewerHint({
+        cwd: childRec?.cwd || agent.cwd || activeSnap.cwd || "",
+        role,
+        failedSlotRaw: childRec?.labels?.[TEAM_SLOT_LABEL_KEY],
+        failedProvider: childRec?.provider || agent.provider,
+        coordinatorMetadata: activeMeta,
+        lang,
+      });
+    }
+
     const prompt = buildBridgedSubagentResultPrompt({
       childAgentId: agent.id,
       role,
@@ -776,6 +793,7 @@ export class CoordinatorFailoverManager {
       outcomeKind: outcome.kind,
       summary,
       remainingInFlightIds,
+      ...(extraHint ? { extraHint } : {}),
       lang,
     });
 
@@ -1226,6 +1244,52 @@ export class CoordinatorFailoverManager {
       );
     } catch {
       return [];
+    }
+  }
+
+  private buildQuotaFallbackReviewerHint(options: {
+    cwd: string;
+    role: "plan-reviewer" | "code-reviewer";
+    failedSlotRaw?: string;
+    failedProvider?: string;
+    coordinatorMetadata?: Record<string, unknown>;
+    lang: UiLanguage;
+  }): string | undefined {
+    try {
+      const { config } = loadConfig();
+      const coordMeta = asMetadataRecord(options.coordinatorMetadata);
+      const savedDir = asMetadataRecord(
+        coordMeta[TEAM_DIRECTIVES_METADATA_KEY],
+      );
+      const teamOverride =
+        typeof savedDir.teamOverride === "string"
+          ? savedDir.teamOverride
+          : undefined;
+      const eff = resolveEffectiveTeam(config, options.cwd, { teamOverride });
+      const list =
+        options.role === "plan-reviewer"
+          ? eff.preset.planReviewers
+          : eff.preset.codeReviewers;
+      const failedSlotIdx = Number.parseInt(options.failedSlotRaw ?? "-1", 10);
+      const alternatives: Array<{ slot: number; model: string }> = [];
+      list.forEach((spec, idx) => {
+        if (idx === failedSlotIdx) return;
+        const model = spec.model?.trim();
+        if (!model || model === "auto") return;
+        const prov = model.split("/")[0] ?? "";
+        if (options.failedProvider && prov === options.failedProvider) return;
+        if (this.isProviderInCooldown(prov)) return;
+        alternatives.push({ slot: idx + 1, model });
+      });
+      if (alternatives.length === 0) return undefined;
+      const formatted = alternatives
+        .map((a) => `slot=${a.slot} · \`${a.model}\``)
+        .join(options.lang === "zh" ? "、" : ", ");
+      return options.lang === "zh"
+        ? `提示：当前未自动切换备用模型；可直接用 \`paseo_team_dispatch\` 改派花名册中其他审查员（${formatted}），无需再查花名册。`
+        : `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`paseo_team_dispatch\` (${formatted}) without querying the roster again.`;
+    } catch {
+      return undefined;
     }
   }
 

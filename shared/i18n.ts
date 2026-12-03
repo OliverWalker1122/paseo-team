@@ -261,9 +261,9 @@ export const UI_TEXT = {
       `全部审查员都在用开发者的模型（${model}）。加入其他模型家族更容易发现盲点。`,
     sectionComplex: "专家与方案审查",
     sectionComplexInfo:
-      "在跨模块架构任务、两轮未收敛自动升维破局或提示词明确指定时按需启用。",
+      "在跨模块改造、2 轮审查未收敛需要换思路，或提示词明确指定时按需启用。",
     expertRoleTitle: "专家",
-    expertRoleHint: "深读源码输出架构契约，并在审查未收敛时升维破局",
+    expertRoleHint: "深读源码定方案和接口边界，并在审查未收敛时找根治方案",
     separatePlanRevTitle: "单独设置方案审查",
     separatePlanRevHint: "关闭时，方案审查复用上面的代码审查模型。",
     planRevRoleTitle: (idx: number) => `方案审查 #${idx + 1}`,

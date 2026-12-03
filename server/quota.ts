@@ -124,10 +124,81 @@ const MONTH_INDEX: Record<string, number> = {
   december: 11,
 };
 
+function getTimeZoneDateParts(
+  utcMs: number,
+  timeZone: string,
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+} | null {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = fmt.formatToParts(new Date(utcMs));
+    const read = (type: string) =>
+      Number(parts.find((p) => p.type === type)?.value ?? Number.NaN);
+    const year = read("year");
+    const month = read("month") - 1;
+    const day = read("day");
+    const rawHour = read("hour");
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = read("minute");
+    if (![year, month, day, hour, minute].every((v) => Number.isFinite(v))) {
+      return null;
+    }
+    return { year, month, day, hour, minute };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Converts a wall-clock date/time in an IANA time zone (e.g. "Asia/Taipei")
+ * into epoch milliseconds using two fixed-point iterations to handle DST.
+ */
+function resolveIanaWallClockMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number | null {
+  const targetAsUtc = Date.UTC(year, month, day, hour, minute, 0, 0);
+  let guess = targetAsUtc;
+  for (let i = 0; i < 2; i += 1) {
+    const observed = getTimeZoneDateParts(guess, timeZone);
+    if (!observed) return null;
+    const observedAsUtc = Date.UTC(
+      observed.year,
+      observed.month,
+      observed.day,
+      observed.hour,
+      observed.minute,
+      0,
+      0,
+    );
+    const diff = targetAsUtc - observedAsUtc;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return Number.isFinite(guess) ? guess : null;
+}
+
 /**
  * Best-effort parser for reset timestamps embedded in provider quota errors or notices.
  * Supports ISO 8601 timestamps, relative durations ("in 2h 15m", "in 45 minutes"),
- * and clock expressions ("resets 5pm", "resets 5:30 PM UTC", "resets Oct 28, 3pm").
+ * and clock expressions ("resets 5pm", "resets 1:50am (Asia/Taipei)", "resets Oct 28, 3pm").
  */
 export function parseResetTimeFromText(
   text: string,
@@ -162,9 +233,9 @@ export function parseResetTimeFromText(
     }
   }
 
-  // 3. Date + clock time ("resets Oct 28, 3pm", "resets Nov 2, 14:30 UTC")
+  // 3. Date + clock time ("resets Oct 28, 3pm", "resets Nov 2, 14:30 UTC", "resets Oct 28, 3pm (Asia/Taipei)")
   const dateClockMatch =
-    /\bresets?\s+(?:at\s+|on\s+)?([A-Za-z]{3,9})\s+(\d{1,2})(?:,)?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(?([A-Z]{2,5})\)?)?/i.exec(
+    /\bresets?\s+(?:at\s+|on\s+)?([A-Za-z]{3,9})\s+(\d{1,2})(?:,)?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(?([A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+|[A-Z]{2,5})\)?)?/i.exec(
       text,
     );
   if (dateClockMatch) {
@@ -173,7 +244,8 @@ export function parseResetTimeFromText(
     let hour = Number(dateClockMatch[3]);
     const minute = Number(dateClockMatch[4] ?? 0);
     const meridiem = dateClockMatch[5]?.toLowerCase();
-    const tz = dateClockMatch[6]?.toUpperCase();
+    const rawTz = dateClockMatch[6]?.trim();
+    const tzUpper = rawTz?.toUpperCase();
     if (
       month !== undefined &&
       day >= 1 &&
@@ -186,60 +258,105 @@ export function parseResetTimeFromText(
       if (meridiem === "pm" && hour < 12) hour += 12;
       if (meridiem === "am" && hour === 12) hour = 0;
       const now = new Date(nowMs);
-      const isUtc = tz === "UTC" || tz === "GMT";
-      const year = isUtc ? now.getUTCFullYear() : now.getFullYear();
-      let candidate = isUtc
-        ? Date.UTC(year, month, day, hour, minute, 0, 0)
-        : new Date(year, month, day, hour, minute, 0, 0).getTime();
-      if (candidate < nowMs - 24 * 3600 * 1000) {
-        candidate = isUtc
-          ? Date.UTC(year + 1, month, day, hour, minute, 0, 0)
-          : new Date(year + 1, month, day, hour, minute, 0, 0).getTime();
+      const isUtc = tzUpper === "UTC" || tzUpper === "GMT";
+      const ianaParts =
+        !isUtc && rawTz?.includes("/")
+          ? getTimeZoneDateParts(nowMs, rawTz)
+          : null;
+      const year = isUtc
+        ? now.getUTCFullYear()
+        : ianaParts
+          ? ianaParts.year
+          : now.getFullYear();
+      const buildDateMs = (y: number): number | null => {
+        if (isUtc) return Date.UTC(y, month, day, hour, minute, 0, 0);
+        if (ianaParts && rawTz) {
+          return resolveIanaWallClockMs(y, month, day, hour, minute, rawTz);
+        }
+        return new Date(y, month, day, hour, minute, 0, 0).getTime();
+      };
+      let candidate = buildDateMs(year);
+      if (candidate !== null && candidate < nowMs - 24 * 3600 * 1000) {
+        candidate = buildDateMs(year + 1);
       }
-      if (Number.isFinite(candidate) && candidate > nowMs) {
+      if (
+        candidate !== null &&
+        Number.isFinite(candidate) &&
+        candidate > nowMs
+      ) {
         return new Date(candidate).toISOString();
       }
     }
   }
 
-  // 4. Time-of-day clock ("resets 5pm", "resets at 5:30 PM", "resets 17:00 UTC")
+  // 4. Time-of-day clock ("resets 5pm", "resets at 5:30 PM", "resets 1:50am (Asia/Taipei)", "resets 17:00 UTC")
   const clockMatch =
-    /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(?([A-Z]{2,5})\)?)?(?:\s|$|[.,)])/i.exec(
+    /\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(?([A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+|[A-Z]{2,5})\)?)?(?:\s|$|[.,)])/i.exec(
       text,
     );
   if (clockMatch && (clockMatch[2] !== undefined || clockMatch[3])) {
     let hour = Number(clockMatch[1]);
     const minute = Number(clockMatch[2] ?? 0);
     const meridiem = clockMatch[3]?.toLowerCase();
-    const tz = clockMatch[4]?.toUpperCase();
+    const rawTz = clockMatch[4]?.trim();
+    const tzUpper = rawTz?.toUpperCase();
     if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
       if (meridiem === "pm" && hour < 12) hour += 12;
       if (meridiem === "am" && hour === 12) hour = 0;
       const now = new Date(nowMs);
-      const isUtc = tz === "UTC" || tz === "GMT";
-      let candidate = isUtc
-        ? Date.UTC(
-            now.getUTCFullYear(),
-            now.getUTCMonth(),
-            now.getUTCDate(),
+      const isUtc = tzUpper === "UTC" || tzUpper === "GMT";
+      const ianaParts =
+        !isUtc && rawTz?.includes("/")
+          ? getTimeZoneDateParts(nowMs, rawTz)
+          : null;
+      let candidate: number | null;
+      if (isUtc) {
+        candidate = Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          hour,
+          minute,
+          0,
+          0,
+        );
+        if (candidate <= nowMs) {
+          candidate += 24 * 3600 * 1000;
+        }
+      } else if (ianaParts && rawTz) {
+        candidate = resolveIanaWallClockMs(
+          ianaParts.year,
+          ianaParts.month,
+          ianaParts.day,
+          hour,
+          minute,
+          rawTz,
+        );
+        if (candidate !== null && candidate <= nowMs) {
+          candidate = resolveIanaWallClockMs(
+            ianaParts.year,
+            ianaParts.month,
+            ianaParts.day + 1,
             hour,
             minute,
-            0,
-            0,
-          )
-        : new Date(
-            now.getFullYear(),
-            now.getMonth(),
-            now.getDate(),
-            hour,
-            minute,
-            0,
-            0,
-          ).getTime();
-      if (candidate <= nowMs) {
-        candidate += 24 * 3600 * 1000;
+            rawTz,
+          );
+        }
+      } else {
+        candidate = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          hour,
+          minute,
+          0,
+          0,
+        ).getTime();
+        if (candidate <= nowMs) {
+          candidate += 24 * 3600 * 1000;
+        }
       }
-      if (Number.isFinite(candidate)) {
+      if (candidate !== null && Number.isFinite(candidate)) {
         return new Date(candidate).toISOString();
       }
     }

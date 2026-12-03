@@ -1990,7 +1990,7 @@ test("TeamGraphPanel folds finished historical stages on deep trees and shows Aw
       })),
       {
         layerId: "developer-active-upstream",
-        title: "开发实现 · 第 4 波 · 2 路并行",
+        title: "开发实现 · 第 4 阶段 · 2 路并行",
         status: "idle",
         nodes: [
           {
@@ -2053,7 +2053,7 @@ test("TeamGraphPanel folds finished historical stages on deep trees and shows Aw
   // 5 finished historical stages are folded by default while keeping immediate upstream + live review visible
   assert.match(foldedText, /展开早期 5 个阶段（5 个会话）/);
   assert.doesNotMatch(foldedText, /早期节点-1/);
-  assert.match(foldedText, /开发实现 · 第 4 波 · 2 路并行/);
+  assert.match(foldedText, /开发实现 · 第 4 阶段 · 2 路并行/);
   assert.match(foldedText, /代码审查 #3/);
 
   // Expanding reveals historical nodes and renders the collapse pill

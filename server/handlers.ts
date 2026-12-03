@@ -37,6 +37,7 @@ import {
   AUTO_MODEL,
   type BaseRoleModelSpec,
   loadConfig,
+  normalizeCoordinatorFailover,
   resolveEffectiveTeam,
   type RoleModelSpec,
   saveConfig,
@@ -612,7 +613,7 @@ function formatRosterLines(options: {
 
   const lines: string[] = [
     `- Developer: ${formatLine("developer", preset.developer)}`,
-    `- Expert (${zh ? "按需启用：复杂架构契约 / 两轮未收敛升维破局" : "on-demand: complex architecture contracts / post-R2 rethink"}): ${formatLine("expert", preset.expert)}`,
+    `- Expert (${zh ? "按需启用：复杂方案设计 / 2 轮审查未收敛时换思路" : "on-demand: complex design contracts / post-R2 rethink"}): ${formatLine("expert", preset.expert)}`,
   ];
 
   if (skipReview) {
@@ -683,6 +684,7 @@ export async function resolveTeamGuideForCwd(
   rosterLines: string[];
   unset: string[];
   userConstraints: string[];
+  autoFailoverEnabled: boolean;
   guide: string;
 }> {
   const { providers } = await readProviderCatalog(paseo, cwd);
@@ -792,11 +794,15 @@ export async function resolveTeamGuideForCwd(
         })
       : [];
 
+  const autoFailoverEnabled =
+    normalizeCoordinatorFailover(config.coordinatorFailover).strategy !== "off";
+
   const guide = buildCoordinatorTeamGuide({
     teamName: eff.teamName,
     rosterLines,
     unsetRoles: unset,
     userConstraints,
+    autoFailoverEnabled,
     lang,
   });
 
@@ -805,6 +811,7 @@ export async function resolveTeamGuideForCwd(
     rosterLines,
     unset,
     userConstraints,
+    autoFailoverEnabled,
     guide,
   };
 }
@@ -878,6 +885,7 @@ export async function startTeamTask(
     teamName: resolved.teamName,
     rosterLines: resolved.rosterLines,
     userConstraints: resolved.userConstraints,
+    autoFailoverEnabled: resolved.autoFailoverEnabled,
     lang: promptLang,
   });
 
@@ -1050,7 +1058,7 @@ export function createTeamDispatchTool(
         .min(1)
         .optional()
         .describe(
-          "Existing subagent ID to reuse (e.g. Developer rework or next wave). Omit to create a new subagent.",
+          "Existing subagent ID (full ID or unique 6+ char prefix) to reuse for rework or follow-up. Omit to create a new subagent.",
         ),
       slot: z
         .number()
@@ -1077,7 +1085,9 @@ export function createTeamDispatchTool(
         .string()
         .min(1)
         .optional()
-        .describe("Optional wave identifier (for example `dev-1`)."),
+        .describe(
+          "Optional internal grouping ID for related parallel or sequential dispatches (e.g. `dev-1`). Keep it internal; use concrete feature or step names when talking to the user.",
+        ),
       preset: z
         .string()
         .min(1)
@@ -1168,10 +1178,10 @@ export function createTeamDispatchTool(
           );
           const zh = lang === "zh";
 
-          // 1. Reuse existing subagent session (rework / follow-up / next wave)
+          // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
             const rawTargetId = args.agentId.trim();
-            const targetId = options?.resolveCurrentSubagentId
+            let targetId = options?.resolveCurrentSubagentId
               ? await options.resolveCurrentSubagentId(paseo, rawTargetId)
               : rawTargetId;
             if (targetId === caller.id) {
@@ -1181,8 +1191,8 @@ export function createTeamDispatchTool(
               };
             }
 
-            const targetRef = paseo.agents.ref(targetId);
-            const targetSnap = (await targetRef.refresh().catch(() => null))
+            let targetRef = paseo.agents.ref(targetId);
+            let targetSnap = (await targetRef.refresh().catch(() => null))
               ?.agent as
               | {
                   id?: string;
@@ -1192,13 +1202,93 @@ export function createTeamDispatchTool(
                   metadata?: Record<string, unknown>;
                 }
               | undefined;
+
+            // Prefix resolution & self-healing candidate list when exact ID misses
+            let reusableCandidates: LiveAgentRecord[] = [];
             if (
               !targetSnap ||
               targetSnap.archivedAt ||
               targetSnap.status === "closed"
             ) {
+              const liveMap = await fetchLiveAgentMapOrNull(paseo);
+              if (liveMap && liveMap.size > 0) {
+                const callerGroupRaw =
+                  liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+                const callerGroup =
+                  typeof callerGroupRaw === "string" && callerGroupRaw.trim()
+                    ? callerGroupRaw.trim()
+                    : (liveMap.get(caller.id)?.handoffGroup ?? null);
+                const groupCoordIds = new Set<string>([caller.id]);
+                if (callerGroup) {
+                  for (const rec of liveMap.values()) {
+                    if (rec.handoffGroup === callerGroup) {
+                      groupCoordIds.add(rec.id);
+                    }
+                  }
+                }
+                reusableCandidates = [...liveMap.values()].filter(
+                  (rec) =>
+                    rec.id !== caller.id &&
+                    !rec.background &&
+                    !rec.archivedAt &&
+                    rec.status !== "closed" &&
+                    !rec.handoffTo &&
+                    Boolean(
+                      rec.parentAgentId && groupCoordIds.has(rec.parentAgentId),
+                    ),
+                );
+
+                // Resolve a unique 6+ char prefix inside the same team tree safely.
+                if (rawTargetId.length >= 6) {
+                  const prefixMatches = reusableCandidates.filter((rec) =>
+                    rec.id.startsWith(rawTargetId),
+                  );
+                  if (prefixMatches.length === 1) {
+                    const matchedId = prefixMatches[0].id;
+                    targetId = options?.resolveCurrentSubagentId
+                      ? await options.resolveCurrentSubagentId(paseo, matchedId)
+                      : matchedId;
+                    targetRef = paseo.agents.ref(targetId);
+                    targetSnap = (await targetRef.refresh().catch(() => null))
+                      ?.agent as typeof targetSnap;
+                  }
+                }
+              }
+            }
+
+            if (
+              !targetSnap ||
+              targetSnap.archivedAt ||
+              targetSnap.status === "closed"
+            ) {
+              const sorted = [...reusableCandidates].sort((a, b) => {
+                const aRole = inferTeamRole({
+                  labels: a.labels,
+                  title: a.title,
+                });
+                const bRole = inferTeamRole({
+                  labels: b.labels,
+                  title: b.title,
+                });
+                const aMatch = aRole === args.role ? 0 : 1;
+                const bMatch = bRole === args.role ? 0 : 1;
+                if (aMatch !== bMatch) return aMatch - bMatch;
+                return b.updatedAt.localeCompare(a.updatedAt);
+              });
+              const candidateLines = sorted.slice(0, 6).map((rec) => {
+                const roleLabel =
+                  inferTeamRole({ labels: rec.labels, title: rec.title }) ??
+                  "subagent";
+                return `- \`${rec.id}\` | ${roleLabel} | ${rec.status} | ${rec.title || roleLabel}`;
+              });
+              const hint =
+                candidateLines.length > 0
+                  ? zh
+                    ? `\n当前团队中可复用的子会话：\n${candidateLines.join("\n")}\n请改用上方正确 \`agentId\` 重试（或省略 \`agentId\` 新建）。`
+                    : `\nReusable subagents in this team:\n${candidateLines.join("\n")}\nRetry with one of the IDs above (or omit \`agentId\` to create a new one).`
+                  : "";
               return {
-                text: `Subagent ${targetId} was not found or is no longer active.`,
+                text: `Subagent ${targetId} was not found or is no longer active.${hint}`,
                 isError: true,
               };
             }
@@ -1822,11 +1912,11 @@ function layerTitleForRole(
         ? ` · 第 ${stageIndex} 轮`
         : ` · Round ${stageIndex}`
       : "";
-  const devWaveSuffix =
+  const devStageSuffix =
     stageIndex > 1
       ? zh
-        ? ` · 第 ${stageIndex} 波`
-        : ` · Wave ${stageIndex}`
+        ? ` · 第 ${stageIndex} 阶段`
+        : ` · Stage ${stageIndex}`
       : "";
   const seqSuffix = stageIndex > 1 ? ` · #${stageIndex}` : "";
   const parallelSuffix =
@@ -1841,7 +1931,9 @@ function layerTitleForRole(
     case "plan-reviewer":
       return (zh ? "方案审查" : "Plan Review") + roundSuffix;
     case "developer":
-      return (zh ? "开发实现" : "Development") + devWaveSuffix + parallelSuffix;
+      return (
+        (zh ? "开发实现" : "Development") + devStageSuffix + parallelSuffix
+      );
     case "code-reviewer":
       return (zh ? "代码审查" : "Code Review") + roundSuffix;
     case "subagent":

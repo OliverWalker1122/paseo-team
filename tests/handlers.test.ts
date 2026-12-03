@@ -1647,7 +1647,7 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       },
       {
         id: "developer-2",
-        title: "开发实现 · 第 2 波",
+        title: "开发实现 · 第 2 阶段",
         nodeIds: ["dev-minimal"],
         labels: ["开发者"],
       },
@@ -1668,8 +1668,154 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
 
   const enTree = buildAgentTree("coord-seq", map, "en");
   assert.ok(enTree);
-  assert.equal(enTree.layers[5].title, "Development · Wave 2");
+  assert.equal(enTree.layers[5].title, "Development · Stage 2");
   assert.equal(enTree.layers[6].title, "Code Review");
   assert.equal(enTree.layers[6].nodes[0].label, "Code Reviewer #3");
   assert.equal(enTree.layers[7].title, "Code Review · Round 2");
+});
+
+test("createTeamDispatchTool resolves unique 6+ char ID prefixes and returns reusable candidates on typo/miss", async (t) => {
+  const tmp = mkdtempSync(
+    path.join(os.tmpdir(), "paseo-team-dispatch-prefix-"),
+  );
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+        expert: { model: "antigravity/gemini-4-carbon", thinking: "high" },
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+        codeReviewers: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "off",
+      fallbacks: [],
+      maxHandoffs: 2,
+      triggerOnOverload: false,
+    },
+  });
+
+  const expertId = "8387bc98-4f79-4211-a619-faf6f962923f";
+  const devId = "293b8adc-c436-4786-81f1-973ddbdb318d";
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        status: "running",
+        title: "撮合延迟落库",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+    [
+      expertId,
+      {
+        id: expertId,
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        status: "idle",
+        title: "Expert: 延迟落库方案",
+        labels: {
+          [TEAM_ROLE_LABEL_KEY]: "expert",
+          "paseo.parent-agent-id": "coord-1",
+        },
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+        updatedAt: "2026-12-03T15:00:00.000Z",
+      },
+    ],
+    [
+      devId,
+      {
+        id: devId,
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        status: "idle",
+        title: "Developer: 异步落盘",
+        labels: {
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+          "paseo.parent-agent-id": "coord-1",
+        },
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+        updatedAt: "2026-12-03T14:55:00.000Z",
+      },
+    ],
+  ]);
+  const sentPrompts: Array<{ agentId: string; text: string }> = [];
+
+  const paseoMock = {
+    agents: {
+      async list() {
+        return {
+          entries: [...agents.values()].map((agent) => ({ agent })),
+        };
+      },
+      ref(agentId: string) {
+        return {
+          id: agentId,
+          async refresh() {
+            const agent = agents.get(agentId);
+            return agent ? { agent } : null;
+          },
+          async setMetadata() {},
+          async send(text: string) {
+            sentPrompts.push({ agentId, text });
+          },
+        };
+      },
+    },
+  };
+
+  const tool = createTeamDispatchTool();
+  const ctx = {
+    agent: {
+      id: "coord-1",
+      workspaceId: "wks_1",
+      parentAgentId: null,
+      cwd,
+      title: "撮合延迟落库",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    paseo: paseoMock,
+  } as never;
+
+  // 1. Unique 8-char prefix resolves cleanly to the real expertId
+  const prefixRes = await tool.execute(
+    { role: "expert", agentId: "8387bc98", prompt: "合并评审意见定稿" },
+    ctx,
+  );
+  assert.notEqual(prefixRes.isError, true);
+  assert.equal(sentPrompts.length, 1);
+  assert.equal(sentPrompts[0].agentId, expertId);
+
+  // 2. Typo on full UUID (e.g. last 2 chars transposed) refuses to guess silently
+  //    and lists reusable team subagents with matching role ranked first
+  const typoRes = await tool.execute(
+    {
+      role: "expert",
+      agentId: "8387bc98-4f79-4211-a619-faf6f96292f0",
+      prompt: "合并评审意见定稿",
+    },
+    ctx,
+  );
+  assert.equal(typoRes.isError, true);
+  assert.match(typoRes.text ?? "", /8387bc98-4f79-4211-a619-faf6f962923f/);
+  assert.match(typoRes.text ?? "", /293b8adc-c436-4786-81f1-973ddbdb318d/);
+  const expertPos = (typoRes.text ?? "").indexOf(expertId);
+  const devPos = (typoRes.text ?? "").indexOf(devId);
+  assert.ok(expertPos >= 0 && devPos > expertPos);
+  assert.equal(sentPrompts.length, 1);
 });
