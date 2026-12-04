@@ -764,14 +764,14 @@ export async function resolveTeamGuideForCwd(
   } else if (typeof options?.parallelDevelopers === "number") {
     userConstraints.push(
       zh
-        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`paseo_team_dispatch\` 时传入各自 \`scope\` 与共享 \`wave\`）。`
-        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`wave\` to \`paseo_team_dispatch\`).`,
+        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`paseo_team_dispatch\` 时传入各自 \`scope\` 与共享 \`group\`）。`
+        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`group\` to \`paseo_team_dispatch\`).`,
     );
   } else if (options?.parallelDevelopers === true) {
     userConstraints.push(
       zh
-        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 `paseo_team_dispatch` 时传入各自 `scope` 与共享 `wave`）。"
-        : "- User requested **parallel Developers** along disjoint module file boundaries (pass each module's `scope` and shared `wave` to `paseo_team_dispatch`).",
+        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 `paseo_team_dispatch` 时传入各自 `scope` 与共享 `group`）。"
+        : "- User requested **parallel Developers** along disjoint module file boundaries (pass each module's `scope` and shared `group` to `paseo_team_dispatch`).",
     );
   }
 
@@ -1081,12 +1081,12 @@ export function createTeamDispatchTool(
         .describe(
           "Optional disjoint module/file scope label when dispatching parallel Developers.",
         ),
-      wave: z
+      group: z
         .string()
         .min(1)
         .optional()
         .describe(
-          "Optional internal grouping ID for related parallel or sequential dispatches (e.g. `dev-1`). Keep it internal; use concrete feature or step names when talking to the user.",
+          "Optional internal grouping ID for related parallel or sequential dispatches (e.g. `dev-1`). Keep it internal; name concrete features or steps when talking to the user.",
         ),
       preset: z
         .string()
@@ -1408,14 +1408,14 @@ export function createTeamDispatchTool(
           });
 
           const trimmedScope = args.scope?.trim();
-          const trimmedWave = args.wave?.trim();
+          const trimmedGroup = args.group?.trim();
           const labels: Record<string, string> = {
             [TEAM_ROLE_LABEL_KEY]: args.role,
             ...(slotIndex !== undefined
               ? { [TEAM_SLOT_LABEL_KEY]: String(slotIndex) }
               : {}),
             ...(trimmedScope ? { [TEAM_SCOPE_LABEL_KEY]: trimmedScope } : {}),
-            ...(trimmedWave ? { [TEAM_WAVE_LABEL_KEY]: trimmedWave } : {}),
+            ...(trimmedGroup ? { [TEAM_WAVE_LABEL_KEY]: trimmedGroup } : {}),
           };
 
           const defaultTitle =

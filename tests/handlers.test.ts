@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { z } from "zod";
 import { saveConfig } from "../server/config-store.ts";
 import {
   buildAgentTree,
@@ -1339,13 +1340,18 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
       subId === "sub-1-old" ? "sub-1" : subId,
   });
 
+  // Schema exposes `group` (not `wave`) so normal & team chats never see wave terminology.
+  const dispatchSchemaText = JSON.stringify(z.toJSONSchema(tool.input));
+  assert.match(dispatchSchemaText, /"group"/);
+  assert.doesNotMatch(dispatchSchemaText, /\bwave\b/i);
+
   // 1. Dispatch Developer + Code Reviewer #1 -> resolves modes & labels deterministically
   const devRes = await tool.execute(
     {
       role: "developer",
       prompt: "实现修复并跑单测",
       scope: "auth",
-      wave: "dev-1",
+      group: "dev-1",
     },
     {
       agent: {

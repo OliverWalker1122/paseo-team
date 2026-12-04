@@ -89,6 +89,8 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
     /锁界收敛/,
     /二维分治/,
     /硬不变量/,
+    /波次/,
+    /\bwave\b/i,
     /net entropy reduction/i,
     /fix entropy/i,
     /entropy veto/i,
@@ -127,12 +129,12 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
         ? /主控定目标和验收标准[\s\S]*不要在未通读源码时写行级伪代码绑死 Developer/
         : /Coordinator owns goals and acceptance criteria[\s\S]*never bind Developer with line-by-line pseudocode/,
     );
-    // 2. Clean splitting: parallel disjoint modules (with shared build slot isolation) + sequential small steps + internal wave isolation
+    // 2. Clean splitting: parallel disjoint modules (with shared build slot isolation) + sequential small steps + internal group isolation
     assert.match(
       guide,
       lang === "zh"
-        ? /并行开发[\s\S]*共享编译槽[\s\S]*分步推进[\s\S]*不要说“波次 1 \/ Wave 1”/
-        : /Parallel modules[\s\S]*shared build slots[\s\S]*Sequential steps[\s\S]*instead of internal batch codes like "Wave 1"/,
+        ? /并行开发[\s\S]*group:"dev-1"[\s\S]*共享编译槽[\s\S]*分步推进[\s\S]*直接用具体功能名或步骤名/
+        : /Parallel modules[\s\S]*group:"dev-1"[\s\S]*shared build slots[\s\S]*Sequential steps[\s\S]*name the concrete feature or step directly/,
     );
     // 3. Default to first 2 reviewers for normal tasks; escalate to all only for complex/high-risk or explicit request
     assert.match(

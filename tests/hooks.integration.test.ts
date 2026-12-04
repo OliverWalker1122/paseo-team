@@ -730,7 +730,11 @@ test("agent.permission.before auto-allows plugin dispatch/roster & read-only too
   );
   assert.match(
     backupDirectivesOpen.appendSystemPrompt[0],
-    /2 路并行 Developer/,
+    /2 路并行 Developer[\s\S]*共享 `group`/,
+  );
+  assert.doesNotMatch(
+    backupDirectivesOpen.appendSystemPrompt[0],
+    /\bwave\b|波次/i,
   );
 
   // Superseded subagent left visible in place ALSO receives read-only notice on reopen
