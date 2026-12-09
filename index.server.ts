@@ -5,6 +5,7 @@ import {
   getConfigBundleRpc,
   handoffCoordinatorRpc,
   hasTeamSlashPrefix,
+  relayCoordinatorRpc,
   saveConfigRpc,
   startTeamTaskRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
@@ -112,6 +113,11 @@ class NativeTeamCreateBlockedError extends Error {
     super(message);
     this.name = "NativeTeamCreateBlockedError";
   }
+}
+
+export function isTeamDispatchTool(toolName: string | null): boolean {
+  if (!toolName) return false;
+  return /(?:^|__|_|\/|:|\.)paseo_team_dispatch$/.test(toolName);
 }
 
 export function isNativeAgentDispatchTool(toolName: string | null): boolean {
@@ -561,6 +567,10 @@ export default function contribute(
 
   server.handle(handoffCoordinatorRpc, async (input, { paseo }) => {
     return failover.manualHandoff(paseo, input);
+  });
+
+  server.handle(relayCoordinatorRpc, async (input, { paseo }) => {
+    return failover.startFreshCoordinatorRelay(paseo, input);
   });
 
   server.handle(controlCoordinatorRecoveryRpc, async (input, { paseo }) => {
@@ -1219,6 +1229,33 @@ export default function contribute(
                   behavior: "deny",
                   message:
                     "Team subagents should not call Paseo agent or workspace management tools. Continue working directly on repository files for your assignment.",
+                  ...(denyAction?.id
+                    ? { selectedActionId: denyAction.id }
+                    : {}),
+                },
+              })
+              .catch(() => {});
+            return;
+          }
+
+          if (
+            isTeamCoordinator &&
+            !isTeamSubagent &&
+            failover.isFreshRelayPending(agent.id) &&
+            (isTeamDispatchTool(toolName) ||
+              isNativeAgentDispatchTool(toolName))
+          ) {
+            const denyAction = Array.isArray(request.actions)
+              ? request.actions.find((a) => a.behavior === "deny")
+              : undefined;
+            await paseo.agents
+              .ref(agent.id)
+              .respondToPermission({
+                requestId: request.id,
+                response: {
+                  behavior: "deny",
+                  message:
+                    "Fresh coordinator handoff checklist is in progress. Output the handoff checklist directly without dispatching subagents.",
                   ...(denyAction?.id
                     ? { selectedActionId: denyAction.id }
                     : {}),

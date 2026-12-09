@@ -11,11 +11,15 @@ import {
   buildCoordinatorTeamGuide,
   buildDeveloperPrompt,
   buildExpertPrompt,
+  buildFreshCoordinatorChecklistRequestPrompt,
+  buildFreshCoordinatorTakeoverPrompt,
   buildKickoffPrompt,
   buildMergedBatchResultPrompt,
   buildReviewerPrompt,
   buildSubagentHandoffPrompt,
   COORDINATOR_ROSTER_HINT,
+  FRESH_COORDINATOR_CHECKLIST_MARKER_EN,
+  FRESH_COORDINATOR_CHECKLIST_MARKER_ZH,
 } from "../server/prompts.ts";
 import { formatPaseoToolName } from "../server/tool-names.ts";
 
@@ -140,12 +144,24 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
         ? /并行开发[\s\S]*group:"dev-1"[\s\S]*共享编译槽[\s\S]*分步推进[\s\S]*直接用具体功能名或步骤名/
         : /Parallel modules[\s\S]*group:"dev-1"[\s\S]*shared build slots[\s\S]*Sequential steps[\s\S]*name the concrete feature or step directly/,
     );
-    // 3. Default to first 2 reviewers for normal tasks; escalate to all only for complex/high-risk or explicit request
+    // 3. Auto-select 4 intensity tiers (None/Light/Medium-Funnel/Heavy-Parallel) + delegate ops/VPS to Developer + R2 reviewer reuse
     assert.match(
       guide,
       lang === "zh"
-        ? /常规任务默认只派前 2 位/
-        : /default to dispatching only the first 2/i,
+        ? /无（单开发直做）[\s\S]*轻度（单审核）[\s\S]*中度（漏斗审核）[\s\S]*重度（专家 \+ 并行多审核）/
+        : /None \(Developer only\)[\s\S]*Light \(Single Review\)[\s\S]*Medium \(Funnel Review\)[\s\S]*Heavy \(Expert \+ Parallel Multi-Review\)/,
+    );
+    assert.match(
+      guide,
+      lang === "zh"
+        ? /运维与 VPS 操作\/查询[\s\S]*留给 Developer/
+        : /ops\/VPS operations & queries[\s\S]*to Developer/i,
+    );
+    assert.match(
+      guide,
+      lang === "zh"
+        ? /R2 复审用 `agentId` 复用 R1 提出 `blocking:` 的原审查员/
+        : /reuse the original R1 reviewer\(s\) who raised `blocking:` via `agentId` for R2/,
     );
     // 4. Never queue onto a running subagent
     assert.match(
@@ -546,4 +562,52 @@ test("buildMergedBatchResultPrompt preserves every member entry and highlights A
   });
   assert.match(timeoutFlush, /等待超时/);
   assert.match(timeoutFlush, /`dev-2`/);
+});
+
+test("fresh coordinator checklist request and takeover prompts preserve verbatim checklist and wait for user", () => {
+  const reqZh = buildFreshCoordinatorChecklistRequestPrompt("zh");
+  assert.ok(reqZh.includes(FRESH_COORDINATOR_CHECKLIST_MARKER_ZH));
+  assert.match(reqZh, /不修改任何文件/);
+  assert.match(reqZh, /零遗漏的完整交接清单/);
+
+  const reqEn = buildFreshCoordinatorChecklistRequestPrompt("en");
+  assert.ok(reqEn.includes(FRESH_COORDINATOR_CHECKLIST_MARKER_EN));
+  assert.match(reqEn, /Do NOT edit any files/);
+  assert.match(reqEn, /lossless handoff checklist/i);
+
+  const takeoverZh = buildFreshCoordinatorTakeoverPrompt({
+    fromAgentId: "coord-old",
+    modelLabel: "antigravity/gemini-4-neon",
+    checklist: "1. 目标：完成 Phase 3\n2. 约束：严禁改 UI",
+    preservedSubagents: [
+      {
+        agentId: "dev-1",
+        role: "developer",
+        modelBadge: "codex/gpt-6",
+        status: "running",
+        title: "Developer",
+      },
+    ],
+    inFlightSubagentIds: ["dev-1"],
+    targetProvider: "antigravity",
+    lang: "zh",
+  });
+  assert.match(takeoverZh, /\[Team 新主控接棒\]/);
+  assert.match(takeoverZh, /严禁改 UI/);
+  assert.match(takeoverZh, /mcp_paseo_paseo_team_dispatch/);
+  assert.match(takeoverZh, /等待用户下一步指令/);
+
+  const takeoverEn = buildFreshCoordinatorTakeoverPrompt({
+    fromAgentId: "coord-old",
+    modelLabel: "claude/claude-opus-5-5",
+    checklist: "1. Goal: ship v2\n2. Non-goal: keep UI untouched",
+    preservedSubagents: [],
+    inFlightSubagentIds: [],
+    targetProvider: "claude",
+    lang: "en",
+  });
+  assert.match(takeoverEn, /\[Team Fresh Coordinator Takeover\]/);
+  assert.match(takeoverEn, /keep UI untouched/);
+  assert.match(takeoverEn, /mcp__paseo__paseo_team_dispatch/);
+  assert.match(takeoverEn, /wait for the user's next instruction/i);
 });

@@ -45,7 +45,6 @@ import {
 } from "./config-store.ts";
 import { buildCoordinatorTeamGuide, buildKickoffPrompt } from "./prompts.ts";
 import { isFallbackProviderEligible } from "./quota.ts";
-import { appendCodeReviewDiffContext } from "./review-context.ts";
 import { formatPaseoToolName } from "./tool-names.ts";
 
 /**
@@ -1239,11 +1238,6 @@ export function createTeamDispatchTool(
             "en",
           );
           const zh = lang === "zh";
-          const treeKeyRaw = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
-          const treeKey =
-            typeof treeKeyRaw === "string" && treeKeyRaw.trim()
-              ? treeKeyRaw.trim()
-              : caller.id;
 
           // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
@@ -1427,20 +1421,9 @@ export function createTeamDispatchTool(
             }
 
             const resumedFromClosed = usableSnap.status === "closed";
-            let promptToSend = args.prompt;
-            if (args.role === "code-reviewer") {
-              const enriched = await appendCodeReviewDiffContext({
-                cwd,
-                treeKey,
-                prompt: args.prompt,
-                isReuse: true,
-                lang,
-              });
-              promptToSend = enriched.prompt;
-            }
 
             try {
-              await targetRef.send(promptToSend, {
+              await targetRef.send(args.prompt, {
                 activeTurnBehavior: "queue",
               });
             } catch (err) {
@@ -1555,18 +1538,6 @@ export function createTeamDispatchTool(
                   : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
           const resolvedTitle = args.title?.trim() || defaultTitle;
 
-          let createPrompt = args.prompt;
-          if (args.role === "code-reviewer") {
-            const enriched = await appendCodeReviewDiffContext({
-              cwd,
-              treeKey,
-              prompt: args.prompt,
-              isReuse: false,
-              lang,
-            });
-            createPrompt = enriched.prompt;
-          }
-
           const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
           const createPayload = {
             parent: callerRef,
@@ -1583,7 +1554,7 @@ export function createTeamDispatchTool(
               [TEAM_SUBAGENT_METADATA_KEY]: true,
               [TEAM_DISPATCHED_METADATA_KEY]: true,
             } as unknown as Record<string, never>,
-            prompt: createPrompt,
+            prompt: args.prompt,
           };
 
           const createdHandle =

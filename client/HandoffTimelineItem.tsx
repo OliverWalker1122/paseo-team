@@ -17,10 +17,17 @@ export {
 export function createCoordinatorHandoffCard(options?: {
   onOpenTeamGraph?: (workspaceId: string, targetAgentId: string) => void;
 }) {
-  return function CoordinatorHandoffCard({
-    item,
-    theme,
-  }: PluginTimelineItemProps<CoordinatorHandoffTimelineDataDto>) {
+  return function CoordinatorHandoffCard(
+    props: PluginTimelineItemProps<CoordinatorHandoffTimelineDataDto>,
+  ) {
+    const { item, theme } = props;
+    const navigation = (
+      props as unknown as {
+        navigation?: {
+          openAgent?: (input: { agentId: string; focusHost?: boolean }) => void;
+        };
+      }
+    ).navigation;
     const lang = useUiLanguage();
     const t = UI_TEXT[lang];
     const data = item.data;
@@ -30,14 +37,31 @@ export function createCoordinatorHandoffCard(options?: {
         ? t.handoffReasonQuota
         : data.reason === "overload"
           ? t.handoffReasonOverload
-          : t.handoffReasonManual;
+          : data.reason === "fresh"
+            ? t.handoffReasonFresh
+            : t.handoffReasonManual;
 
     const isSubagent = Boolean(data.role && data.role !== "coordinator");
+    const isFresh = data.reason === "fresh";
     const title = isSubagent
       ? t.subagentHandoffCardTitle
-      : data.direction === "to"
-        ? t.handoffCardTitleTo
-        : t.handoffCardTitleFrom;
+      : isFresh
+        ? data.direction === "to"
+          ? t.handoffCardTitleFreshTo
+          : t.handoffCardTitleFreshFrom
+        : data.direction === "to"
+          ? t.handoffCardTitleTo
+          : t.handoffCardTitleFrom;
+    const modelLine =
+      isFresh && data.fromModel === data.toModel
+        ? data.toModel
+        : `${data.fromModel} -> ${data.toModel}`;
+    const canOpenNewAgent = Boolean(
+      !isSubagent &&
+      data.direction === "from" &&
+      data.toAgentId &&
+      navigation?.openAgent,
+    );
 
     return (
       <View style={{ paddingVertical: 6 }}>
@@ -102,7 +126,7 @@ export function createCoordinatorHandoffCard(options?: {
               fontWeight: "500",
             }}
           >
-            {`${data.fromModel} -> ${data.toModel}`}
+            {modelLine}
           </Text>
 
           {!isSubagent ? (
@@ -116,38 +140,82 @@ export function createCoordinatorHandoffCard(options?: {
             </Text>
           ) : null}
 
-          {data.workspaceId && options?.onOpenTeamGraph ? (
+          {canOpenNewAgent || (data.workspaceId && options?.onOpenTeamGraph) ? (
             <View
-              style={{ flexDirection: "row", justifyContent: "flex-start" }}
+              style={{
+                flexDirection: "row",
+                justifyContent: "flex-start",
+                flexWrap: "wrap",
+                gap: 8,
+              }}
             >
-              <Pressable
-                accessibilityRole="button"
-                onPress={() =>
-                  options.onOpenTeamGraph?.(data.workspaceId!, data.toAgentId)
-                }
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: 7,
-                  borderWidth: 1,
-                  borderColor: theme.colors.accent,
-                  backgroundColor: theme.colors.surface2,
-                }}
-              >
-                <Icon name="Users" size={13} color={theme.colors.accent} />
-                <Text
+              {canOpenNewAgent ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    navigation?.openAgent?.({
+                      agentId: data.toAgentId,
+                      focusHost: true,
+                    })
+                  }
                   style={{
-                    color: theme.colors.foreground,
-                    fontSize: 12,
-                    fontWeight: "600",
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.accent,
                   }}
                 >
-                  {t.handoffOpenGraphBtn}
-                </Text>
-              </Pressable>
+                  <Icon
+                    name="RefreshCw"
+                    size={13}
+                    color={theme.colors.surface1}
+                  />
+                  <Text
+                    style={{
+                      color: theme.colors.surface1,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t.handoffOpenAgentBtn}
+                  </Text>
+                </Pressable>
+              ) : null}
+              {data.workspaceId && options?.onOpenTeamGraph ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() =>
+                    options.onOpenTeamGraph?.(data.workspaceId!, data.toAgentId)
+                  }
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Icon name="Users" size={13} color={theme.colors.accent} />
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t.handoffOpenGraphBtn}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
           ) : null}
         </View>

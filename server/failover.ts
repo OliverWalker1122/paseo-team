@@ -54,8 +54,12 @@ import {
   buildCoordinatorHandoffPrompt,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
+  buildFreshCoordinatorChecklistRequestPrompt,
+  buildFreshCoordinatorTakeoverPrompt,
   buildMergedBatchResultPrompt,
   buildSubagentHandoffPrompt,
+  FRESH_COORDINATOR_CHECKLIST_MARKER_EN,
+  FRESH_COORDINATOR_CHECKLIST_MARKER_ZH,
   type HandoffSubagentBrief,
 } from "./prompts.ts";
 import {
@@ -305,7 +309,67 @@ function formatModelLabel(agent: {
   model?: string | null;
 }): string {
   const provider = agent.provider || "agent";
-  return agent.model ? `${provider}/${agent.model}` : provider;
+  if (!agent.model) return provider;
+  return agent.model.includes("/") ? agent.model : `${provider}/${agent.model}`;
+}
+
+function buildFreshCoordinatorTitle(
+  rawTitle: string | null | undefined,
+  nextCount: number,
+  lang: UiLanguage,
+): string {
+  const base = (rawTitle ?? "")
+    .trim()
+    .replace(/\s*\((?:新主控|Fresh)(?:\s*#\d+)?\)\s*$/i, "")
+    .trim();
+  const stem = base || (lang === "zh" ? "团队任务" : "Team task");
+  const suffix =
+    lang === "zh"
+      ? nextCount > 1
+        ? ` (新主控 #${nextCount})`
+        : " (新主控)"
+      : nextCount > 1
+        ? ` (Fresh #${nextCount})`
+        : " (Fresh)";
+  return `${stem}${suffix}`;
+}
+
+function extractFreshChecklistReply(
+  page: TimelinePageLike | null | undefined,
+  marker: string,
+): { matched: boolean; reply: string; hasItemsAfterMarker: boolean } {
+  const entries = Array.isArray(page?.entries) ? page.entries : [];
+  let markerIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const item = entries[i]?.item;
+    if (
+      item?.type === "user_message" &&
+      typeof item.text === "string" &&
+      item.text.includes(marker)
+    ) {
+      markerIdx = i;
+      break;
+    }
+  }
+  if (markerIdx < 0) {
+    return { matched: false, reply: "", hasItemsAfterMarker: false };
+  }
+  const parts: string[] = [];
+  for (let i = markerIdx + 1; i < entries.length; i += 1) {
+    const item = entries[i]?.item;
+    if (
+      item?.type === "assistant_message" &&
+      typeof item.text === "string" &&
+      item.text.trim()
+    ) {
+      parts.push(item.text.trim());
+    }
+  }
+  return {
+    matched: true,
+    reply: parts.join("\n\n").trim(),
+    hasItemsAfterMarker: markerIdx < entries.length - 1,
+  };
 }
 
 function extractParentAgentId(
@@ -363,6 +427,16 @@ export class CoordinatorFailoverManager {
     CoordinatorRecoveryStateDto
   >();
   private readonly inFlightHandoffs = new Set<string>();
+  private readonly pendingFreshRelays = new Map<
+    string,
+    {
+      agentId: string;
+      treeKey: string;
+      lang: UiLanguage;
+      marker: string;
+      requestedAt: number;
+    }
+  >();
   private readonly handedOffTo = new Map<string, string>();
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
@@ -421,6 +495,10 @@ export class CoordinatorFailoverManager {
 
   getRecoveryState(agentId: string): CoordinatorRecoveryStateDto | null {
     return this.recoverySnapshots.get(agentId) ?? null;
+  }
+
+  isFreshRelayPending(agentId: string): boolean {
+    return this.pendingFreshRelays.has(agentId);
   }
 
   getAllRecoveryStates(): ReadonlyMap<string, CoordinatorRecoveryStateDto> {
@@ -601,6 +679,7 @@ export class CoordinatorFailoverManager {
 
   onAgentClosedOrArchived(agentId: string, paseo?: PaseoApi): void {
     this.clearWaitTimer(agentId, true);
+    this.pendingFreshRelays.delete(agentId);
     if (!paseo || this.disposed) return;
     const batches = this.outbox.listBufferedBatches();
     if (batches.length === 0) return;
@@ -1396,6 +1475,19 @@ export class CoordinatorFailoverManager {
     if (!isTeamCoordinatorSnapshot(agent)) return;
     if (this.isHandedOff(agent.id, agent.metadata)) return;
 
+    // Complete a user-triggered "Fresh Coordinator" relay as soon as the
+    // original coordinator finishes writing its lossless handoff checklist
+    // (runs even when quota failover strategy is "off").
+    if (this.pendingFreshRelays.has(agent.id)) {
+      const handledRelay = await this.maybeCompleteFreshCoordinatorRelayLocked(
+        agent,
+        outcome,
+        paseo,
+        treeKey,
+      );
+      if (handledRelay) return;
+    }
+
     const failoverCfg = this.readFailoverConfig();
     if (failoverCfg.strategy === "off") return;
 
@@ -2187,6 +2279,411 @@ export class CoordinatorFailoverManager {
           : `Coordinator switched to ${result.toModel} (${result.preservedSubagentCount} subagent(s) preserved).`,
       };
     });
+  }
+
+  /**
+   * Public RPC entrypoint for "Start Fresh Coordinator" (换新主控):
+   * Step 1 asks the current coordinator (still in hot cache) to write a
+   * lossless handoff checklist without editing files or dispatching subagents.
+   * Step 2 completes automatically on `agent.turn.after` once that checklist
+   * finishes, creating a clean sibling coordinator with the same model/mode
+   * and handing over the verbatim checklist & live subagents.
+   */
+  async startFreshCoordinatorRelay(
+    paseo: PaseoApi,
+    input: {
+      agentId: string;
+      language?: UiLanguage;
+    },
+  ): Promise<{
+    fromAgentId: string;
+    status: "started";
+    message: string;
+  }> {
+    const handle = paseo.agents.ref(input.agentId);
+    const snap = (await handle.refresh().catch(() => null))?.agent as
+      | {
+          id?: string;
+          workspaceId?: string | null;
+          parentAgentId?: string | null;
+          title?: string | null;
+          status?: string;
+          archivedAt?: string | null;
+          background?: boolean;
+          labels?: Record<string, string> | null;
+          metadata?: Record<string, unknown> | null;
+          capabilities?: { supportsSessionPersistence?: boolean };
+          persistence?: {
+            sessionId?: string | null;
+            nativeHandle?: string | null;
+          };
+        }
+      | undefined;
+
+    const lang =
+      input.language ?? detectPromptLanguage(snap?.title ?? "", "en");
+    const zh = lang === "zh";
+
+    if (!snap || snap.archivedAt || snap.background) {
+      throw new Error(
+        zh
+          ? "当前主控会话不存在或已归档，无法换新主控。"
+          : "Coordinator session is unavailable or archived.",
+      );
+    }
+    const meta = asMetadataRecord(snap.metadata);
+    if (
+      extractParentAgentId(snap) ||
+      meta[TEAM_SUBAGENT_METADATA_KEY] === true
+    ) {
+      throw new Error(
+        zh
+          ? "仅支持在团队主控会话中触发「换新主控」。"
+          : "Fresh coordinator relay can only be started from a team coordinator chat.",
+      );
+    }
+    if (this.isHandedOff(input.agentId, meta)) {
+      throw new Error(
+        zh
+          ? "当前主控已完成交接，请直接前往新主控会话继续。"
+          : "This coordinator has already handed off; continue in the new coordinator chat.",
+      );
+    }
+    if (snap.status === "closed" && !isResumableClosedAgent(snap)) {
+      throw new Error(
+        zh
+          ? "当前主控会话已关闭且不可恢复，无法生成交接清单。"
+          : "Coordinator session is closed and cannot be resumed to generate a handoff checklist.",
+      );
+    }
+
+    const treeKey = await this.resolveTreeKey(
+      {
+        id: input.agentId,
+        parentAgentId: null,
+        labels: snap.labels ?? null,
+        metadata: meta,
+      },
+      paseo,
+    );
+
+    return this.withTreeLock(treeKey, async () => {
+      if (
+        this.pendingFreshRelays.has(input.agentId) ||
+        this.inFlightHandoffs.has(input.agentId)
+      ) {
+        throw new Error(
+          zh
+            ? "正在为当前主控生成交接清单，请稍候片刻。"
+            : "A fresh coordinator handoff is already in progress for this chat.",
+        );
+      }
+
+      const marker =
+        lang === "zh"
+          ? FRESH_COORDINATOR_CHECKLIST_MARKER_ZH
+          : FRESH_COORDINATOR_CHECKLIST_MARKER_EN;
+      const checklistPrompt = buildFreshCoordinatorChecklistRequestPrompt(lang);
+
+      this.pendingFreshRelays.set(input.agentId, {
+        agentId: input.agentId,
+        treeKey,
+        lang,
+        marker,
+        requestedAt: this.now(),
+      });
+      this.emitStateChange();
+
+      try {
+        await handle.send(checklistPrompt, {
+          activeTurnBehavior: "queue",
+          messageId: `paseo-team:fresh-relay:${input.agentId}:${this.now()}`,
+        });
+      } catch (err) {
+        this.pendingFreshRelays.delete(input.agentId);
+        this.emitStateChange();
+        throw err;
+      }
+
+      return {
+        fromAgentId: input.agentId,
+        status: "started" as const,
+        message: zh
+          ? "已请求原主控整理完整交接清单，完成后会自动创建新主控会话接棒。"
+          : "Requested a full handoff checklist from the current coordinator; a fresh coordinator will start automatically once ready.",
+      };
+    });
+  }
+
+  private async maybeCompleteFreshCoordinatorRelayLocked(
+    agent: PluginHookAgent,
+    outcome: PluginTurnOutcome,
+    paseo: PaseoApi,
+    treeKey: string,
+  ): Promise<boolean> {
+    const pending = this.pendingFreshRelays.get(agent.id);
+    if (!pending) return false;
+
+    const handle = paseo.agents.ref(agent.id);
+    const tailPage = (await handle.timeline
+      ?.refetch?.({ direction: "tail", limit: 16 })
+      .catch(() => null)) as TimelinePageLike | null;
+    const { matched, reply, hasItemsAfterMarker } = extractFreshChecklistReply(
+      tailPage,
+      pending.marker,
+    );
+
+    // If our queued checklist prompt has not executed yet (this turn belonged
+    // to an earlier in-flight turn), keep waiting for the checklist turn.
+    if (!matched) {
+      return false;
+    }
+
+    // In Paseo, as soon as an earlier turn ends, the queued checklist
+    // `user_message` can already be appended at the tail of the timeline while
+    // the checklist turn itself has only just started (zero items after the
+    // marker and agent status is still running/initializing). Keep waiting!
+    if (!reply && !hasItemsAfterMarker) {
+      const liveSnap = (await handle.refresh().catch(() => null))?.agent as
+        { status?: string } | undefined;
+      if (
+        liveSnap?.status === "running" ||
+        liveSnap?.status === "initializing" ||
+        outcome.kind === "completed"
+      ) {
+        return false;
+      }
+    }
+
+    // Consume pending marker now that the checklist turn has ended.
+    this.pendingFreshRelays.delete(agent.id);
+    this.emitStateChange();
+
+    if (outcome.kind !== "completed") {
+      // If failed (e.g. quota limit), allow normal failover handling to run.
+      return outcome.kind === "canceled";
+    }
+
+    const checklist = redactSensitiveText(reply.trim());
+    if (!checklist) {
+      console.warn(
+        `[paseo-team] fresh coordinator relay on ${agent.id} produced empty checklist; skipping creation.`,
+      );
+      return true;
+    }
+
+    if (this.inFlightHandoffs.has(agent.id)) return true;
+    this.inFlightHandoffs.add(agent.id);
+    try {
+      const oldAgent = (await handle.refresh().catch(() => null))?.agent as
+        | {
+            id: string;
+            workspaceId?: string | null;
+            cwd: string;
+            provider: string;
+            model?: string | null;
+            currentModeId?: string | null;
+            thinkingOptionId?: string | null;
+            title?: string | null;
+            status?: string;
+            archivedAt?: string | null;
+            metadata?: Record<string, unknown>;
+          }
+        | undefined;
+      if (!oldAgent || oldAgent.archivedAt) return true;
+      const oldMeta = asMetadataRecord(oldAgent.metadata);
+      if (this.isHandedOff(agent.id, oldMeta)) return true;
+
+      const lang = pending.lang;
+      const currentCount =
+        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number" &&
+        Number.isFinite(oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
+          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
+          : 0;
+      const handoffGroupId =
+        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
+        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
+          : agent.id;
+
+      // Preserve existing/running subagents across the handoff lineage.
+      const liveMap = await fetchLiveAgentMap(paseo);
+      const lineageCoordIds = new Set<string>([agent.id]);
+      for (const rec of liveMap.values()) {
+        if (rec.handoffGroup === handoffGroupId) {
+          lineageCoordIds.add(rec.id);
+        }
+      }
+      const subagentRecords = [...liveMap.values()]
+        .filter(
+          (rec) =>
+            !rec.background &&
+            !rec.archivedAt &&
+            rec.parentAgentId !== null &&
+            lineageCoordIds.has(rec.parentAgentId) &&
+            !(
+              (rec.handoffTo && liveMap.has(rec.handoffTo)) ||
+              (this.handedOffTo.has(rec.id) &&
+                liveMap.has(this.handedOffTo.get(rec.id)!))
+            ),
+        )
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      const preservedSubagents: HandoffSubagentBrief[] = [];
+      const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
+        [];
+      const inFlightSubagentIds: string[] = [];
+
+      for (const sub of subagentRecords) {
+        const role =
+          inferTeamRole({ labels: sub.labels, title: sub.title }) ?? "subagent";
+        const isInFlight =
+          sub.status === "running" ||
+          sub.status === "initializing" ||
+          sub.status === "awaiting_permission";
+        if (isInFlight) inFlightSubagentIds.push(sub.id);
+        const badge = sub.model ? `${sub.provider}/${sub.model}` : sub.provider;
+        const scopeLabel =
+          sub.scopeLabel ||
+          sub.labels[TEAM_SCOPE_LABEL_KEY]?.trim() ||
+          undefined;
+        preservedSubagents.push({
+          agentId: sub.id,
+          role,
+          modelBadge: badge,
+          status: sub.status,
+          title: sub.title || role,
+          ...(scopeLabel ? { scopeLabel } : {}),
+        });
+        preservedSummaryCards.push({
+          agentId: sub.id,
+          role,
+          status: sub.status,
+          title: sub.title || role,
+        });
+      }
+
+      const modelLabel = formatModelLabel(oldAgent);
+      const newTitle = buildFreshCoordinatorTitle(
+        oldAgent.title,
+        currentCount + 1,
+        lang,
+      );
+      const newMetadata: Record<string, unknown> = {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+        [TEAM_HANDOFF_FROM_METADATA_KEY]: agent.id,
+        [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
+        [TEAM_HANDOFF_REASON_METADATA_KEY]: "fresh",
+        ...(inFlightSubagentIds.length > 0
+          ? { "paseo-team.pendingBridgeIds": inFlightSubagentIds }
+          : {}),
+      };
+      if (oldMeta[TEAM_DIRECTIVES_METADATA_KEY] !== undefined) {
+        newMetadata[TEAM_DIRECTIVES_METADATA_KEY] =
+          oldMeta[TEAM_DIRECTIVES_METADATA_KEY];
+      }
+
+      const createPayload = {
+        config: {
+          provider: modelLabel,
+          ...(oldAgent.currentModeId ? { modeId: oldAgent.currentModeId } : {}),
+          ...(oldAgent.thinkingOptionId
+            ? { thinkingOptionId: oldAgent.thinkingOptionId }
+            : {}),
+        },
+        title: newTitle,
+        metadata: newMetadata as Record<string, never>,
+      };
+
+      const createdHandle =
+        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
+          ? await paseo.workspaces
+              .ref(oldAgent.workspaceId)
+              .agents.create(createPayload)
+          : await paseo.agents.create({
+              ...createPayload,
+              cwd: oldAgent.cwd,
+            });
+
+      const newAgentId = createdHandle.id;
+      const retirement = {
+        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
+        [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
+        [TEAM_HANDOFF_REASON_METADATA_KEY]: "fresh",
+      };
+      try {
+        await handle.setMetadata(retirement);
+      } catch (error) {
+        const previous = (await handle.refresh().catch(() => null))?.agent;
+        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] !== newAgentId) {
+          if (previous) await createdHandle.archive();
+          throw error;
+        }
+      }
+
+      this.handedOffTo.set(agent.id, newAgentId);
+      for (const childId of inFlightSubagentIds) {
+        this.pendingBridgeChildren.set(childId, handoffGroupId);
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const baseCard = {
+        fromAgentId: agent.id,
+        toAgentId: newAgentId,
+        fromModel: modelLabel,
+        toModel: modelLabel,
+        reason: "fresh" as const,
+        preservedSubagents: preservedSummaryCards,
+        handoffCount: currentCount + 1,
+        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
+        at: nowIso,
+      };
+
+      if (typeof handle.timeline?.append === "function") {
+        await handle.timeline
+          .append({
+            type: "plugin",
+            id: `paseo-team-fresh-relay-from-${agent.id}-${newAgentId}`,
+            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
+            version: 1,
+            data: { ...baseCard, direction: "from" },
+          })
+          .catch(() => {});
+      }
+      if (typeof createdHandle.timeline?.append === "function") {
+        await createdHandle.timeline
+          .append({
+            type: "plugin",
+            id: `paseo-team-fresh-relay-to-${agent.id}-${newAgentId}`,
+            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
+            version: 1,
+            data: { ...baseCard, direction: "to" },
+          })
+          .catch(() => {});
+      }
+
+      const takeoverPrompt = buildFreshCoordinatorTakeoverPrompt({
+        fromAgentId: agent.id,
+        modelLabel,
+        checklist,
+        preservedSubagents,
+        inFlightSubagentIds,
+        targetProvider: oldAgent.provider,
+        lang,
+      });
+      await createdHandle.send(takeoverPrompt);
+      this.emitStateChange();
+      return true;
+    } catch (err) {
+      console.error(
+        `[paseo-team] fresh coordinator relay completion failed (${treeKey}):`,
+        err,
+      );
+      return true;
+    } finally {
+      this.inFlightHandoffs.delete(agent.id);
+    }
   }
 
   /**
@@ -3042,6 +3539,7 @@ export class CoordinatorFailoverManager {
     this.deliveryRetryTimers.clear();
     this.recoverySnapshots.clear();
     this.inFlightHandoffs.clear();
+    this.pendingFreshRelays.clear();
     this.handedOffTo.clear();
     this.pendingBridgeChildren.clear();
     this.providerCooldownUntil.clear();

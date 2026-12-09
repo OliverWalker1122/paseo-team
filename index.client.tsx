@@ -19,7 +19,11 @@ import {
   parseKickoffMessage,
   TeamKickoffBubble,
 } from "./client/KickoffTimelineItem.tsx";
-import { hostTitles as titles, useUiLanguage } from "./client/locale.ts";
+import {
+  hostTitles as titles,
+  toUiLanguage,
+  useUiLanguage,
+} from "./client/locale.ts";
 import { SettingsTeamConfigSurface } from "./client/TeamConfigScreen.tsx";
 import {
   AgentConversationGraphPanel,
@@ -31,6 +35,7 @@ import {
 import {
   type AgentTreeSnapshotDto,
   handoffCoordinatorRpc,
+  relayCoordinatorRpc,
   startTeamTaskRpc,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
@@ -276,6 +281,31 @@ export default function contribute(client: PluginClientContext) {
 
   cleanups.push(
     client.addCommandCenterItem({
+      id: "relay-team-coordinator",
+      title: titles.message("freshCoordinator"),
+      icon: "RefreshCw",
+      keywords: [
+        "team",
+        "fresh",
+        "relay",
+        "coordinator",
+        "handoff",
+        "换新主控",
+        "新主控",
+        "接棒",
+      ],
+      context: "agent",
+      async onSelect({ agent, rpc }) {
+        await rpc(relayCoordinatorRpc, {
+          agentId: agent.id,
+          language: toUiLanguage(client.i18n.locale),
+        });
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
       id: "open-team-config",
       title: titles.message("openSetup"),
       icon: "Settings2",
@@ -292,7 +322,8 @@ export default function contribute(client: PluginClientContext) {
       name: "paseo-team",
       description:
         "Start a team session with this chat as coordinator, switch coordinator (handoff), or open setup / team graph",
-      argumentHint: "[setup | status | handoff [provider/model] | task goal]",
+      argumentHint:
+        "[setup | status | fresh | handoff [provider/model] | task goal]",
       context: "agent",
       async onSubmit({ args, workspace, agent, rpc, openScreen }) {
         const trimmed = args.trim();
@@ -307,6 +338,13 @@ export default function contribute(client: PluginClientContext) {
           openScreen({
             screenId: "team-conversation",
             params: { workspaceId: workspace.id, agentId: agent.id },
+          });
+          return;
+        }
+        if (/^fresh$/i.test(trimmed)) {
+          await rpc(relayCoordinatorRpc, {
+            agentId: agent.id,
+            language: toUiLanguage(client.i18n.locale),
           });
           return;
         }

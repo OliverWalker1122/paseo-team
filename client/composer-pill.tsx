@@ -1,9 +1,11 @@
 import type {
+  PluginButtonBehavior,
   PluginButtonRegistration,
   PluginClientContext,
 } from "@getpaseo/plugin/client";
 import {
   hasTeamSlashPrefix,
+  relayCoordinatorRpc,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -38,6 +40,8 @@ export function registerTeamComposerPills(
   client: PluginClientContext,
 ): () => void {
   const pills = new Map<string, PluginButtonRegistration>();
+  const pillSignatures = new Map<string, string>();
+  const relayingAgents = new Set<string>();
   const agents = new Map<string, TrackedAgent>();
   const currentLang = () => toUiLanguage(client.i18n.locale);
   const useAgentPanel = typeof client.addAgentPanel === "function";
@@ -101,10 +105,133 @@ export function registerTeamComposerPills(
     );
     if (!isTeamTree) return null;
 
+    const current = agents.get(agentId);
+    if (current && !current.isTeamSubagent) {
+      if (current.handoffTo) return t.pillHandedOff;
+      if (relayingAgents.has(agentId)) return t.pillRelaying;
+    }
+
     if (attentionChildren > 0) return t.pillAttention(attentionChildren);
     if (runningChildren > 0) return t.pillRunning(runningChildren);
     if (childCount > 0) return t.pillSubagents(childCount);
     return t.pillDefault;
+  };
+
+  const openGraphForAgent = (
+    targetWsId: string,
+    targetAgentId: string,
+  ): void => {
+    if (typeof client.openScreen === "function") {
+      client.openScreen({
+        screenId: "team-conversation",
+        params: {
+          workspaceId: targetWsId,
+          agentId: targetAgentId,
+        },
+      });
+      return;
+    }
+    if (useAgentPanel) {
+      client.openPanel("team-agent-graph", {
+        workspaceId: targetWsId,
+        agentId: targetAgentId,
+      });
+    } else {
+      focusWorkspaceGraphAgent(targetWsId, targetAgentId);
+      client.openPanel("team-graph", {
+        workspaceId: targetWsId,
+      });
+    }
+  };
+
+  const buildBehaviorForAgent = (
+    pillAgentId: string,
+    fallbackWorkspaceId: string,
+    info: TrackedAgent,
+    isRelaying: boolean,
+  ): { signature: string; behavior: PluginButtonBehavior<string> } => {
+    const lang = currentLang();
+    const t = UI_TEXT[lang];
+    const targetHandedOffTo = info.handoffTo;
+    const isActiveCoordinator = !info.isTeamSubagent && !targetHandedOffTo;
+
+    if (!isActiveCoordinator) {
+      const mode = targetHandedOffTo ? `handed:${targetHandedOffTo}` : "action";
+      return {
+        signature: `${mode}:${lang}`,
+        behavior: {
+          kind: "action",
+          onPress() {
+            const latest = agents.get(pillAgentId);
+            const targetWsId = latest?.workspaceId ?? fallbackWorkspaceId;
+            const focusId = latest?.handoffTo ?? pillAgentId;
+            openGraphForAgent(targetWsId, focusId);
+          },
+        },
+      };
+    }
+
+    const canRpc = typeof client.rpc === "function";
+    if (!canRpc) {
+      return {
+        signature: `action-norpc:${lang}`,
+        behavior: {
+          kind: "action",
+          onPress() {
+            const targetWsId =
+              agents.get(pillAgentId)?.workspaceId ?? fallbackWorkspaceId;
+            openGraphForAgent(targetWsId, pillAgentId);
+          },
+        },
+      };
+    }
+
+    return {
+      signature: `menu:${isRelaying ? "1" : "0"}:${lang}`,
+      behavior: {
+        kind: "menu",
+        items: [
+          {
+            kind: "item",
+            id: "open-team-graph",
+            title: t.pillMenuOpenGraph,
+            icon: "Users",
+            behavior: {
+              kind: "action",
+              onPress() {
+                const targetWsId =
+                  agents.get(pillAgentId)?.workspaceId ?? fallbackWorkspaceId;
+                openGraphForAgent(targetWsId, pillAgentId);
+              },
+            },
+          },
+          {
+            kind: "item",
+            id: "fresh-coordinator",
+            title: t.pillMenuFreshCoordinator,
+            icon: "RefreshCw",
+            disabled: isRelaying,
+            behavior: {
+              kind: "action",
+              async onPress() {
+                if (relayingAgents.has(pillAgentId)) return;
+                relayingAgents.add(pillAgentId);
+                syncAllPills();
+                try {
+                  await client.rpc(relayCoordinatorRpc, {
+                    agentId: pillAgentId,
+                    language: currentLang(),
+                  });
+                } catch {
+                  relayingAgents.delete(pillAgentId);
+                  syncAllPills();
+                }
+              },
+            },
+          },
+        ],
+      },
+    };
   };
 
   const syncAllPills = () => {
@@ -113,20 +240,37 @@ export function registerTeamComposerPills(
     // `for..of` const bindings are shared across iterations and corrupt deferred `onPress` closures.
     agents.forEach((info, agentId) => {
       if (info.background || !info.workspaceId) return;
+      if (info.handoffTo && relayingAgents.has(agentId)) {
+        relayingAgents.delete(agentId);
+      }
       const label = computeLabelForAgent(agentId);
       const existing = pills.get(agentId);
       if (!label) {
         if (existing) {
           existing.remove();
           pills.delete(agentId);
+          pillSignatures.delete(agentId);
         }
         return;
       }
+      const pillAgentId = agentId;
+      const fallbackWorkspaceId = info.workspaceId;
+      const isRelaying = relayingAgents.has(pillAgentId);
+      const { signature, behavior } = buildBehaviorForAgent(
+        pillAgentId,
+        fallbackWorkspaceId,
+        info,
+        isRelaying,
+      );
       if (existing) {
-        existing.update({ label, title: label });
+        if (pillSignatures.get(pillAgentId) !== signature) {
+          pillSignatures.set(pillAgentId, signature);
+          existing.update({ label, title: label, behavior });
+        } else {
+          existing.update({ label, title: label });
+        }
       } else {
-        const pillAgentId = agentId;
-        const fallbackWorkspaceId = info.workspaceId;
+        pillSignatures.set(pillAgentId, signature);
         pills.set(
           pillAgentId,
           client.addComposerPill({
@@ -137,34 +281,7 @@ export function registerTeamComposerPills(
               title: label,
               icon: "Users",
               label,
-              behavior: {
-                kind: "action",
-                onPress() {
-                  const targetWsId =
-                    agents.get(pillAgentId)?.workspaceId ?? fallbackWorkspaceId;
-                  if (typeof client.openScreen === "function") {
-                    client.openScreen({
-                      screenId: "team-conversation",
-                      params: {
-                        workspaceId: targetWsId,
-                        agentId: pillAgentId,
-                      },
-                    });
-                    return;
-                  }
-                  if (useAgentPanel) {
-                    client.openPanel("team-agent-graph", {
-                      workspaceId: targetWsId,
-                      agentId: pillAgentId,
-                    });
-                  } else {
-                    focusWorkspaceGraphAgent(targetWsId, pillAgentId);
-                    client.openPanel("team-graph", {
-                      workspaceId: targetWsId,
-                    });
-                  }
-                },
-              },
+              behavior,
             },
           }),
         );
@@ -175,6 +292,8 @@ export function registerTeamComposerPills(
   const removeAll = () => {
     for (const pill of pills.values()) pill.remove();
     pills.clear();
+    pillSignatures.clear();
+    relayingAgents.clear();
     agents.clear();
   };
 
@@ -312,6 +431,8 @@ export function registerTeamComposerPills(
             if (update.kind === "remove") {
               pills.get(update.agentId)?.remove();
               pills.delete(update.agentId);
+              pillSignatures.delete(update.agentId);
+              relayingAgents.delete(update.agentId);
               agents.delete(update.agentId);
               syncAllPills();
             }

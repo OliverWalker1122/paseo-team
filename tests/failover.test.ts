@@ -34,6 +34,7 @@ import {
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
+  TEAM_SUBAGENT_METADATA_KEY,
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
   TEAM_WAVE_LABEL_KEY,
@@ -2494,4 +2495,209 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
   // Re-flushing after delivery is a strict no-op (zero duplicate wakeups)
   await reloadedManager.flushPendingDeliveries(flakyPaseo as never);
   assert.equal(env.sentMessages.length, 2);
+});
+
+test("startFreshCoordinatorRelay asks original coordinator for lossless checklist and spawns same-model fresh coordinator on completion even when quota failover is off", async (t) => {
+  const env = createFailoverEnv(t);
+
+  // Quota failover explicitly OFF: manual fresh coordinator relay must STILL work!
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-5.4" },
+        expert: { model: "claude/claude-opus-4-6" },
+        codeReviewers: [{ model: "claude/claude-opus-4-6" }],
+        planReviewers: [{ model: "claude/claude-opus-4-6" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "off",
+      fallbacks: [],
+    },
+  });
+
+  env.agents.set("coord-long", {
+    id: "coord-long",
+    workspaceId: "wks_fresh",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    currentModeId: "full-access",
+    thinkingOptionId: "high",
+    status: "idle",
+    title: "Phase 2 性能优化",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("dev-alive", {
+    id: "dev-alive",
+    workspaceId: "wks_fresh",
+    cwd: env.cwd,
+    parentAgentId: "coord-long",
+    provider: "codex",
+    model: "gpt-5.4",
+    status: "running",
+    title: "Developer",
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    labels: {
+      "paseo.parent-agent-id": "coord-long",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  // Subagents cannot start fresh coordinator relay
+  await assert.rejects(
+    manager.startFreshCoordinatorRelay(env.paseo as never, {
+      agentId: "dev-alive",
+      language: "zh",
+    }),
+    /主控/,
+  );
+
+  const started = await manager.startFreshCoordinatorRelay(env.paseo as never, {
+    agentId: "coord-long",
+    language: "zh",
+  });
+  assert.equal(started.status, "started");
+  assert.equal(manager.isFreshRelayPending("coord-long"), true);
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /\[Team 换新主控交接清单请求\]/);
+
+  // Duplicate trigger while checklist is still generating is rejected cleanly
+  await assert.rejects(
+    manager.startFreshCoordinatorRelay(env.paseo as never, {
+      agentId: "coord-long",
+      language: "zh",
+    }),
+    /正在为当前主控生成交接清单/,
+  );
+
+  // Earlier in-flight turn finishing BEFORE our queued checklist prompt must NOT trigger creation
+  env.timelines.set("coord-long", [
+    { item: { type: "user_message", text: "之前的问题" } },
+    { item: { type: "assistant_message", text: "之前的回复" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-long",
+        workspaceId: "wks_fresh",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Phase 2 性能优化",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "turn-old",
+      outcome: { kind: "completed" },
+    },
+    env.paseo as never,
+  );
+  assert.equal(manager.isFreshRelayPending("coord-long"), true);
+  assert.equal(env.createdAgents.length, 0);
+
+  // Earlier in-flight turn finishing AFTER Paseo already appended our queued
+  // checklist user_message at the tail (zero items after marker yet) must ALSO
+  // keep waiting instead of consuming the pending relay prematurely!
+  env.timelines.set("coord-long", [
+    { item: { type: "user_message", text: "之前的问题" } },
+    { item: { type: "assistant_message", text: "之前的回复" } },
+    { item: { type: "user_message", text: env.sentMessages[0].text } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-long",
+        workspaceId: "wks_fresh",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Phase 2 性能优化",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "turn-old-race",
+      outcome: { kind: "completed" },
+    },
+    env.paseo as never,
+  );
+  assert.equal(manager.isFreshRelayPending("coord-long"), true);
+  assert.equal(env.createdAgents.length, 0);
+
+  // Now the checklist turn completes with the original coordinator's verbatim checklist
+  const verbatimChecklist = [
+    "1. 目标：完成 Phase 2 性能优化并进入 Phase 3。",
+    "2. 约束：不改 UI，不删用户原有 6 个改动文件。",
+    "3. 锚点：src/engine.ts:42-110 已验证通过。",
+  ].join("\n");
+  env.timelines.set("coord-long", [
+    { item: { type: "user_message", text: env.sentMessages[0].text } },
+    { item: { type: "assistant_message", text: verbatimChecklist } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-long",
+        workspaceId: "wks_fresh",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Phase 2 性能优化",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "turn-checklist",
+      outcome: { kind: "completed" },
+    },
+    env.paseo as never,
+  );
+
+  assert.equal(manager.isFreshRelayPending("coord-long"), false);
+  assert.equal(env.createdAgents.length, 1);
+  const freshOpts = env.createdAgents[0].options as {
+    config: {
+      provider?: string;
+      modeId?: string;
+      thinkingOptionId?: string;
+    };
+    title?: string;
+  };
+  assert.equal(freshOpts.config.provider, "antigravity/gemini-4-neon");
+  assert.equal(freshOpts.config.modeId, "full-access");
+  assert.equal(freshOpts.config.thinkingOptionId, "high");
+  assert.equal(freshOpts.title, "Phase 2 性能优化 (新主控)");
+
+  const newCoordId = (
+    env.agents.get("coord-long")?.metadata as Record<string, unknown>
+  )?.[TEAM_HANDOFF_TO_METADATA_KEY] as string;
+  assert.ok(newCoordId);
+
+  // Verbatim checklist + preserved running subagent delivered to the fresh coordinator
+  const sentToFresh = env.coordinatorStarts.get(newCoordId);
+  assert.ok(sentToFresh);
+  assert.ok(sentToFresh.includes(verbatimChecklist));
+  assert.match(sentToFresh, /dev-alive/);
+  assert.match(sentToFresh, /等待用户下一步指令/);
+
+  // Original coordinator received a "fresh" handoff timeline card
+  const oldCard = env.appendedItems.find(
+    (entry) =>
+      entry.agentId === "coord-long" &&
+      entry.item.type === "plugin" &&
+      entry.item.kind === COORDINATOR_HANDOFF_TIMELINE_KIND,
+  );
+  assert.ok(oldCard);
+  const cardData = oldCard.item.data as {
+    reason?: string;
+    toAgentId?: string;
+  };
+  assert.equal(cardData.reason, "fresh");
+  assert.equal(cardData.toAgentId, newCoordId);
 });

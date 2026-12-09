@@ -522,9 +522,28 @@ function createClientMock(options?: {
     screenId: string;
     params?: Record<string, string>;
   }> = [];
+  const clientRpcCalls: Array<{ name: string; input: unknown }> = [];
+  type PillBehaviorLike =
+    | { kind: "action"; onPress: () => void | Promise<void> }
+    | {
+        kind: "menu";
+        items: Array<{
+          kind: "item";
+          id: string;
+          title: string;
+          disabled?: boolean;
+          behavior: { kind: "action"; onPress: () => void | Promise<void> };
+        }>;
+      };
   const pills = new Map<
     string,
-    { workspaceId: string; agentId: string; label: string; onPress: () => void }
+    {
+      workspaceId: string;
+      agentId: string;
+      label: string;
+      behavior: PillBehaviorLike;
+      onPress: () => void | Promise<void>;
+    }
   >();
   let released = false;
 
@@ -542,6 +561,10 @@ function createClientMock(options?: {
 
   const client = {
     i18n: { locale: "zh-CN" },
+    async rpc(contract: { name: string }, input: unknown) {
+      clientRpcCalls.push({ name: contract.name, input });
+      return { fromAgentId: "team-root", status: "started", message: "ok" };
+    },
     paseo: {
       agents: {
         async list() {
@@ -592,19 +615,30 @@ function createClientMock(options?: {
       button: {
         title: string;
         label?: string;
-        behavior: { onPress: () => void };
+        behavior: PillBehaviorLike;
       };
     }) {
+      const resolveDefaultPress = (b: PillBehaviorLike) =>
+        b.kind === "action" ? b.onPress : () => b.items[0]?.behavior.onPress();
       const rec = {
         workspaceId: c.workspaceId,
         agentId: c.agentId,
         label: c.button.label ?? c.button.title,
-        onPress: c.button.behavior.onPress,
+        behavior: c.button.behavior,
+        onPress: resolveDefaultPress(c.button.behavior),
       };
       pills.set(c.agentId, rec);
       return {
-        update(patch: { label?: string; title?: string }) {
+        update(patch: {
+          label?: string;
+          title?: string;
+          behavior?: PillBehaviorLike;
+        }) {
           if (patch.label) rec.label = patch.label;
+          if (patch.behavior) {
+            rec.behavior = patch.behavior;
+            rec.onPress = resolveDefaultPress(patch.behavior);
+          }
         },
         remove() {
           pills.delete(c.agentId);
@@ -663,6 +697,7 @@ function createClientMock(options?: {
     openedPanels,
     openedScreens,
     pills,
+    clientRpcCalls,
     isStreamReleased: () => released,
     pushAgentSnapshot(agents: Array<Record<string, unknown>>) {
       agentSubCallbacks!.snapshot({
@@ -820,7 +855,41 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   mock.pushAgentRemove("dev-old");
   mock.pushAgentRemove("dev-new");
 
-  // Slash command routes: setup, status, and task start
+  // Active Team coordinator pill exposes 2-item native menu (Open Team graph + Fresh Coordinator);
+  // subagent pills stay simple single-click action buttons.
+  const rootPill = mock.pills.get("team-root")!;
+  assert.equal(rootPill.behavior.kind, "menu");
+  if (rootPill.behavior.kind === "menu") {
+    assert.deepEqual(
+      rootPill.behavior.items.map((it) => it.id),
+      ["open-team-graph", "fresh-coordinator"],
+    );
+    await rootPill.behavior.items[1].behavior.onPress();
+    assert.equal(mock.pills.get("team-root")?.label, "团队 · 生成交接清单…");
+    assert.equal(mock.clientRpcCalls.length, 1);
+    assert.equal(mock.clientRpcCalls[0].name, "paseo_team.coordinator.relay");
+  }
+  // Once handed off, coordinator pill flips to handed-off single-click button focused on new coordinator
+  mock.pushAgentUpsert({
+    id: "team-root",
+    workspaceId: "wks_demo",
+    status: "idle",
+    metadata: {
+      "paseo-team.enabled": true,
+      "paseo-team.handoffTo": "team-root-fresh",
+    },
+  });
+  assert.equal(mock.pills.get("team-root")?.label, "团队 · 已换新主控");
+  assert.equal(mock.pills.get("team-root")?.behavior.kind, "action");
+  // Restore non-handed-off state for slash command checks below
+  mock.pushAgentUpsert({
+    id: "team-root",
+    workspaceId: "wks_demo",
+    status: "idle",
+    metadata: { "paseo-team.enabled": true },
+  });
+
+  // Slash command routes: setup, status, fresh, handoff, and task start
   const slash = mock.slashCommands[0] as {
     onSubmit: (ctx: Record<string, unknown>) => Promise<void>;
   };
@@ -835,6 +904,8 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     rpc: async (_c: unknown, input: unknown) => {
       rpcCalls.push(input);
       return {
+        fromAgentId: "team-root",
+        status: "started",
         toAgentId: "backup-1",
         toModel: "codex/gpt-6.2-astra",
         preservedSubagentCount: 1,
@@ -844,6 +915,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   };
   await slash.onSubmit({ ...baseCtx, args: "setup" });
   await slash.onSubmit({ ...baseCtx, args: "status" });
+  await slash.onSubmit({ ...baseCtx, args: "fresh" });
   await slash.onSubmit({ ...baseCtx, args: "handoff codex/gpt-6.2-astra" });
   await slash.onSubmit({ ...baseCtx, args: "新增暗色模式" });
   assert.equal(openedScreens.length, 3);
@@ -855,8 +927,12 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     screenId: "team-conversation",
     params: { workspaceId: "wks_demo", agentId: "backup-1" },
   });
-  assert.equal(rpcCalls.length, 2);
+  assert.equal(rpcCalls.length, 3);
   assert.deepEqual(rpcCalls[0], {
+    agentId: "team-root",
+    language: "zh",
+  });
+  assert.deepEqual(rpcCalls[1], {
     agentId: "team-root",
     targetModel: "codex/gpt-6.2-astra",
   });

@@ -19,6 +19,7 @@ import {
   controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
   handoffCoordinatorRpc,
+  relayCoordinatorRpc,
   saveConfigRpc,
   startTeamTaskRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
@@ -1321,4 +1322,41 @@ test("subagent question events route to active coordinator and scoped respond_to
   assert.equal(h.permissionResponses.length, prevPerms + 2);
   assert.equal(h.permissionResponses[prevPerms].behavior, "allow");
   assert.equal(h.permissionResponses[prevPerms + 1].behavior, "allow");
+
+  // 7. Fresh coordinator relay RPC sends lossless checklist request and blocks
+  //    subagent dispatches while the checklist turn is in progress.
+  const relayRes = (await h.invokeRpc(relayCoordinatorRpc.name, {
+    agentId: "coord-q-next",
+    language: "zh",
+  })) as { fromAgentId: string; status: string };
+  assert.equal(relayRes.fromAgentId, "coord-q-next");
+  assert.equal(relayRes.status, "started");
+  assert.match(
+    h.sentMessages.at(-1)?.text ?? "",
+    /\[Team 换新主控交接清单请求\]/,
+  );
+
+  const beforeDeny = h.permissionResponses.length;
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q-next",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "coord-relay-block-dispatch",
+      kind: "tool",
+      name: "call_mcp_tool",
+      input: {
+        ServerName: "paseo",
+        ToolName: "paseo_team_dispatch",
+        Arguments: { role: "developer", prompt: "should not dispatch" },
+      },
+      actions: [{ id: "deny", behavior: "deny" }],
+    },
+  });
+  assert.equal(h.permissionResponses.length, beforeDeny + 1);
+  assert.equal(h.permissionResponses[beforeDeny].behavior, "deny");
 });

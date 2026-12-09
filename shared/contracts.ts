@@ -180,7 +180,7 @@ export const CoordinatorHandoffTimelineDataSchema = z.object({
   toAgentId: z.string(),
   fromModel: z.string(),
   toModel: z.string(),
-  reason: z.enum(["quota", "overload", "manual"]),
+  reason: z.enum(["quota", "overload", "manual", "fresh"]),
   reasonDetail: z.string().optional(),
   preservedSubagents: z.array(
     z.object({
@@ -291,6 +291,19 @@ export const handoffCoordinatorRpc = defineRpc({
     toAgentId: z.string(),
     toModel: z.string(),
     preservedSubagentCount: z.number().int(),
+    message: z.string(),
+  }),
+});
+
+export const relayCoordinatorRpc = defineRpc({
+  name: "paseo_team.coordinator.relay",
+  input: z.object({
+    agentId: z.string().min(1),
+    language: UiLanguageSchema.optional(),
+  }),
+  output: z.object({
+    fromAgentId: z.string(),
+    status: z.enum(["started"]),
     message: z.string(),
   }),
 });

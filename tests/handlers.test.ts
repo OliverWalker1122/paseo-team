@@ -1,13 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -34,10 +26,6 @@ import {
   toLiveAgentRecord,
   unsetRoles,
 } from "../server/handlers.ts";
-import {
-  appendCodeReviewDiffContext,
-  isSensitiveReviewPath,
-} from "../server/review-context.ts";
 import {
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
@@ -2115,96 +2103,95 @@ test("createTeamDispatchTool resumes unarchived persisted closed subagents, reje
   assert.match(readErr.text ?? "", /daemon unavailable/i);
 });
 
-test("appendCodeReviewDiffContext attaches read-only R1 diff index and R1->R2 incremental delta while excluding .env files", async (t) => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-revctx-"));
-  const repoDir = path.join(tmp, "repo");
-  const cfgDir = path.join(tmp, "cfg");
-  mkdirSync(repoDir, { recursive: true });
-  t.after(() => rmSync(tmp, { recursive: true, force: true }));
-
-  assert.equal(isSensitiveReviewPath(".env.local"), true);
-  assert.equal(isSensitiveReviewPath("sub/.env"), true);
-  assert.equal(isSensitiveReviewPath("certs/server.key"), true);
-  assert.equal(isSensitiveReviewPath("src/app.ts"), false);
-
-  execFileSync("git", ["init"], { cwd: repoDir });
-  execFileSync("git", ["config", "user.email", "test@example.com"], {
-    cwd: repoDir,
+test("createTeamDispatchTool forwards code-reviewer prompt verbatim without auto-attaching diff index", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-verbatim-rev-"));
+  const cwd = path.join(dir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = dir;
+  t.after(() => {
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+    rmSync(dir, { recursive: true, force: true });
   });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
-  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
-  execFileSync("git", ["add", "app.ts"], { cwd: repoDir });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
 
-  // Clean repo -> untouched prompt
-  const cleanRes = await appendCodeReviewDiffContext({
-    cwd: repoDir,
-    treeKey: "tree-1",
-    prompt: "Original review instructions.",
-    lang: "zh",
-    configDir: cfgDir,
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-5.4" },
+        expert: { model: "claude/claude-opus-4-6" },
+        codeReviewers: [{ model: "claude/claude-opus-4-6" }],
+        planReviewers: [{ model: "claude/claude-opus-4-6" }],
+      },
+    },
+    projects: {},
   });
-  assert.equal(cleanRes.attached, false);
-  assert.equal(cleanRes.prompt, "Original review instructions.");
 
-  // R1 changes: modify app.ts, add untracked helper.ts, add secret .env.local (MUST be excluded!)
-  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
-  writeFileSync(
-    path.join(repoDir, "helper.ts"),
-    "export const h = true;\n",
-    "utf8",
+  const sentPrompts: string[] = [];
+  const fakePaseo = {
+    providers: { list: async () => ({ providers: [] }) },
+    agents: {
+      list: async () => ({ entries: [] }),
+      ref: (id: string) => ({
+        id,
+        refresh: async () => ({
+          agent: {
+            id,
+            cwd,
+            workspaceId: "ws-1",
+            provider: "claude",
+            status: "idle",
+            metadata: {},
+            labels: {},
+            capabilities: { supportsSessionPersistence: true },
+          },
+        }),
+        send: async (prompt: string) => {
+          sentPrompts.push(prompt);
+        },
+      }),
+      create: async (payload: { prompt?: string }) => {
+        if (payload.prompt) sentPrompts.push(payload.prompt);
+        return { id: "rev-new-1" };
+      },
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (payload: { prompt?: string }) => {
+            if (payload.prompt) sentPrompts.push(payload.prompt);
+            return { id: "rev-new-1" };
+          },
+        },
+      }),
+    },
+  };
+
+  const tool = createTeamDispatchTool();
+  const originalPrompt = "请独立全量审查本次改动，不要遗漏边界。";
+  await tool.execute({ role: "code-reviewer", prompt: originalPrompt }, {
+    paseo: fakePaseo as never,
+    agent: {
+      id: "coord-1",
+      cwd,
+      workspaceId: "ws-1",
+      provider: "claude",
+    } as never,
+  } as never);
+  await tool.execute(
+    { role: "code-reviewer", agentId: "rev-new-1", prompt: "请复审 R2。" },
+    {
+      paseo: fakePaseo as never,
+      agent: {
+        id: "coord-1",
+        cwd,
+        workspaceId: "ws-1",
+        provider: "claude",
+      } as never,
+    } as never,
   );
-  writeFileSync(
-    path.join(repoDir, ".env.local"),
-    "SECRET_TOKEN=must-never-appear\n",
-    "utf8",
-  );
 
-  const r1 = await appendCodeReviewDiffContext({
-    cwd: repoDir,
-    treeKey: "tree-1",
-    prompt: "请做 R1 全量代码审查。",
-    lang: "zh",
-    configDir: cfgDir,
-  });
-  assert.equal(r1.attached, true);
-  assert.equal(r1.isIncremental, false);
-  assert.ok(r1.prompt.startsWith("请做 R1 全量代码审查。"));
-  assert.match(r1.prompt, /app\.ts/);
-  assert.match(r1.prompt, /helper\.ts/);
-  assert.doesNotMatch(r1.prompt, /\.env\.local|must-never-appear/);
-
-  // R2 fix: only edit app.ts; helper.ts unchanged
-  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 3;\n", "utf8");
-  const r2a = await appendCodeReviewDiffContext({
-    cwd: repoDir,
-    treeKey: "tree-1",
-    prompt: "请做 R2 复审。",
-    isReuse: true,
-    lang: "zh",
-    configDir: cfgDir,
-  });
-  assert.equal(r2a.attached, true);
-  assert.equal(r2a.isIncremental, true);
-  assert.match(r2a.prompt, /第 2 轮复审增量参考/);
-  assert.match(r2a.prompt, /app\.ts/);
-  const deltaMatch = /增量 Diff 文件：`([^`]+)`/.exec(r2a.prompt);
-  assert.ok(deltaMatch && existsSync(deltaMatch[1]));
-  const deltaContent = readFileSync(deltaMatch[1], "utf8");
-  assert.match(deltaContent, /-export const v = 2;/);
-  assert.match(deltaContent, /\+export const v = 3;/);
-  assert.doesNotMatch(deltaContent, /must-never-appear/);
-
-  // Parallel sibling R2 reviewer sees the exact same R1->R2 delta!
-  const r2b = await appendCodeReviewDiffContext({
-    cwd: repoDir,
-    treeKey: "tree-1",
-    prompt: "请做 R2 复审 #2。",
-    isReuse: true,
-    lang: "zh",
-    configDir: cfgDir,
-  });
-  assert.equal(r2b.isIncremental, true);
-  assert.match(r2b.prompt, /app\.ts/);
-  assert.ok(r2b.prompt.includes(deltaMatch[1]));
+  assert.deepEqual(sentPrompts, [originalPrompt, "请复审 R2。"]);
 });

@@ -11,6 +11,7 @@ export const hostTitles = defineTranslations({
       openGraph: "Open team",
       openSetup: "Team setup: models and presets",
       handoffCoordinator: "Team: switch coordinator to backup model",
+      freshCoordinator: "Team: start fresh coordinator",
     },
     zh: {
       team: "团队",
@@ -19,6 +20,7 @@ export const hostTitles = defineTranslations({
       openGraph: "打开团队",
       openSetup: "团队配置：模型与预设",
       handoffCoordinator: "团队：切换主控到备用模型",
+      freshCoordinator: "团队：换新主控",
     },
   },
 });
