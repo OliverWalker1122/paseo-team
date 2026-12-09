@@ -7,10 +7,14 @@ import contribute, {
   extractToolName,
   isAutoAllowedTeamPermission,
   isNativeAgentDispatchTool,
+  isRespondToPermissionTool,
   isSubagentBlockedPaseoTool,
 } from "../index.server.ts";
 import { saveConfig } from "../server/config-store.ts";
-import { COORDINATOR_ROSTER_HINT } from "../server/prompts.ts";
+import {
+  buildCoordinatorRosterHint,
+  COORDINATOR_ROSTER_HINT,
+} from "../server/prompts.ts";
 import {
   controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
@@ -349,7 +353,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
     undefined,
   );
 
-  // 2. Normal top-level chat gets tiny 1-line hint + `paseo_team_roster` & `paseo_team_dispatch`
+  // 2. Normal top-level chat gets tiny 1-line provider-adapted hint + `paseo_team_roster` & `paseo_team_dispatch`
   const normalOut = (await h.invokeHook("agent.open.before", {
     request: {
       ...baseReq,
@@ -358,7 +362,14 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       title: "普通问题",
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.deepEqual(normalOut.appendSystemPrompt, [COORDINATOR_ROSTER_HINT]);
+  assert.deepEqual(normalOut.appendSystemPrompt, [
+    buildCoordinatorRosterHint("claude"),
+  ]);
+  assert.ok(COORDINATOR_ROSTER_HINT.includes("paseo_team_roster"));
+  assert.equal(
+    isRespondToPermissionTool("mcp_paseo_respond_to_permission"),
+    true,
+  );
   assert.deepEqual(
     normalOut.tools.map((x) => x.name),
     ["paseo_team_roster", "paseo_team_dispatch"],
@@ -1088,4 +1099,226 @@ test("Team subagents are auto-denied stray Paseo management tools and trigger co
   });
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(h.sentMessages.length, 1);
+});
+
+test("subagent question events route to active coordinator and scoped respond_to_permission auto-allows ONLY pending subagent questions", async (t) => {
+  const h = createServerHarness(t);
+
+  h.agentDirectory.set("coord-q", {
+    id: "coord-q",
+    workspaceId: "wks_q",
+    parentAgentId: null,
+    provider: "antigravity",
+    title: "延迟口径对齐",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  h.agentDirectory.set("dev-q", {
+    id: "dev-q",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "codex",
+    title: "Developer",
+    status: "running",
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [
+      {
+        id: "perm-q-1",
+        kind: "question",
+        name: "request_user_input_async",
+      },
+      {
+        id: "perm-tool-1",
+        kind: "tool",
+        name: "shell",
+      },
+    ],
+  });
+
+  // 1. Subagent raises question -> active coordinator receives provider-adapted formal answer notice
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "dev-q",
+      parentAgentId: "coord-q",
+      provider: "codex",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-q-1",
+      kind: "question",
+      name: "request_user_input_async",
+      input: {
+        questions: [{ header: "Question 1", title: "Pick delay model" }],
+      },
+    },
+  });
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].agentId, "coord-q");
+  assert.match(h.sentMessages[0].text, /\[Team 子会话提问\]/);
+  assert.match(h.sentMessages[0].text, /perm-q-1/);
+  assert.match(h.sentMessages[0].text, /mcp_paseo_respond_to_permission/);
+
+  // 2. Duplicate question hook firing is deduped
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "dev-q",
+      parentAgentId: "coord-q",
+      provider: "codex",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-q-1",
+      kind: "question",
+      name: "request_user_input_async",
+      input: {
+        questions: [{ header: "Question 1", title: "Pick delay model" }],
+      },
+    },
+  });
+  assert.equal(h.sentMessages.length, 1);
+
+  // 3. Active coordinator calling respond_to_permission for its own subagent's pending QUESTION -> auto-allowed!
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "coord-perm-1",
+      kind: "tool",
+      toolName: "mcp_paseo_respond_to_permission",
+      input: { agentId: "dev-q", requestId: "perm-q-1" },
+      actions: [{ id: "allow-1", behavior: "allow" }],
+    },
+  });
+  assert.equal(h.permissionResponses.length, 1);
+  assert.equal(h.permissionResponses[0].behavior, "allow");
+
+  // 4. Active coordinator calling respond_to_permission for a TOOL permission -> NOT auto-allowed!
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "coord-perm-2",
+      kind: "tool",
+      toolName: "mcp_paseo_respond_to_permission",
+      input: { agentId: "dev-q", requestId: "perm-tool-1" },
+      actions: [{ id: "allow-2", behavior: "allow" }],
+    },
+  });
+  assert.equal(h.permissionResponses.length, 1);
+
+  // 5. After handoff, new questions route ONLY to the new active coordinator
+  h.agentDirectory.set("coord-q-next", {
+    id: "coord-q-next",
+    workspaceId: "wks_q",
+    parentAgentId: null,
+    provider: "codex",
+    title: "延迟口径对齐",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  (h.agentDirectory.get("coord-q")!.metadata as Record<string, unknown>)[
+    TEAM_HANDOFF_TO_METADATA_KEY
+  ] = "coord-q-next";
+  (
+    h.agentDirectory.get("dev-q")!.pendingPermissions as Array<
+      Record<string, unknown>
+    >
+  ).push({
+    id: "perm-q-2",
+    kind: "question",
+    name: "request_user_input_async",
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "dev-q",
+      parentAgentId: "coord-q",
+      provider: "codex",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-q-2",
+      kind: "question",
+      name: "request_user_input_async",
+      input: { questions: [{ header: "Question 2", title: "Confirm format" }] },
+    },
+  });
+  assert.equal(h.sentMessages.length, 2);
+  assert.equal(h.sentMessages[1].agentId, "coord-q-next");
+  assert.match(h.sentMessages[1].text, /mcp__paseo__respond_to_permission/);
+
+  // 6. Antigravity lazy `call_mcp_tool` wrapper unwraps cleanly for auto-allow,
+  //    native dispatch deny, and scoped question `respond_to_permission`.
+  assert.equal(
+    extractToolName({
+      name: "call_mcp_tool",
+      input: { ServerName: "paseo", ToolName: "paseo_team_dispatch" },
+    }),
+    "mcp_paseo_paseo_team_dispatch",
+  );
+  const prevPerms = h.permissionResponses.length;
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q-next",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "coord-lazy-dispatch",
+      kind: "tool",
+      name: "call_mcp_tool",
+      input: {
+        ServerName: "paseo",
+        ToolName: "paseo_team_dispatch",
+        Arguments: { role: "code-reviewer", prompt: "review" },
+      },
+      actions: [{ id: "allow", behavior: "allow" }],
+    },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q-next",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
+      id: "coord-lazy-answer-q",
+      kind: "tool",
+      name: "call_mcp_tool",
+      input: {
+        ServerName: "paseo",
+        ToolName: "respond_to_permission",
+        Arguments: { agentId: "dev-q", requestId: "perm-q-2" },
+      },
+      actions: [{ id: "allow", behavior: "allow" }],
+    },
+  });
+  assert.equal(h.permissionResponses.length, prevPerms + 2);
+  assert.equal(h.permissionResponses[prevPerms].behavior, "allow");
+  assert.equal(h.permissionResponses[prevPerms + 1].behavior, "allow");
 });

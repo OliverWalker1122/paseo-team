@@ -26,6 +26,7 @@ import {
   createTeamDispatchTool,
   fetchLiveAgentMapOrNull,
   inferTeamRole,
+  isResumableClosedAgent,
   listActiveTreesFromMap,
   type LiveAgentRecord,
   notifyConfigChanges,
@@ -37,25 +38,73 @@ import {
   toLiveAgentRecord,
 } from "./server/handlers.ts";
 import {
+  buildCoordinatorRosterHint,
   buildCoordinatorSubagentPermissionNotice,
+  buildCoordinatorSubagentQuestionNotice,
   buildDeveloperPrompt,
   buildExpertPrompt,
   buildReviewerPrompt,
   buildSupersededCoordinatorNotice,
-  COORDINATOR_ROSTER_HINT,
 } from "./server/prompts.ts";
+import { redactSensitiveText } from "./server/quota.ts";
+import { formatPaseoToolName } from "./server/tool-names.ts";
 
 export function extractToolName(req: unknown): string | null {
   if (!req || typeof req !== "object") return null;
   const r = req as Record<string, unknown>;
-  if (typeof r.toolName === "string" && r.toolName) return r.toolName;
-  if (typeof r.name === "string" && r.name) return r.name;
-  if (r.tool && typeof r.tool === "object") {
+  let rawName: string | null = null;
+  if (typeof r.toolName === "string" && r.toolName) rawName = r.toolName;
+  else if (typeof r.name === "string" && r.name) rawName = r.name;
+  else if (r.tool && typeof r.tool === "object") {
     const t = r.tool as Record<string, unknown>;
-    if (typeof t.name === "string" && t.name) return t.name;
+    if (typeof t.name === "string" && t.name) rawName = t.name;
+  } else if (typeof r.title === "string" && r.title) rawName = r.title;
+
+  // Unwrap Antigravity's lazy MCP wrapper `call_mcp_tool({ ServerName: "paseo", ToolName: "..." })`
+  // so auto-allow, native-dispatch fencing, subagent blocking, and scoped question answers all work.
+  if (rawName && /(?:^|__|_|\/|:|\.)call_mcp_tool$/.test(rawName)) {
+    const inp =
+      r.input && typeof r.input === "object"
+        ? (r.input as Record<string, unknown>)
+        : null;
+    const serverName =
+      typeof inp?.ServerName === "string"
+        ? inp.ServerName.trim().toLowerCase()
+        : typeof inp?.serverName === "string"
+          ? inp.serverName.trim().toLowerCase()
+          : "";
+    const innerTool =
+      typeof inp?.ToolName === "string"
+        ? inp.ToolName.trim()
+        : typeof inp?.toolName === "string"
+          ? inp.toolName.trim()
+          : "";
+    if (innerTool && (!serverName || serverName === "paseo")) {
+      return `mcp_paseo_${innerTool}`;
+    }
   }
-  if (typeof r.title === "string" && r.title) return r.title;
-  return null;
+  return rawName;
+}
+
+export function extractToolInput(req: unknown): Record<string, unknown> | null {
+  if (!req || typeof req !== "object") return null;
+  const r = req as Record<string, unknown>;
+  const rawInput =
+    r.input && typeof r.input === "object" && !Array.isArray(r.input)
+      ? (r.input as Record<string, unknown>)
+      : null;
+  if (!rawInput) return null;
+  const rawName =
+    (typeof r.toolName === "string" && r.toolName) ||
+    (typeof r.name === "string" && r.name) ||
+    "";
+  if (/(?:^|__|_|\/|:|\.)call_mcp_tool$/.test(rawName)) {
+    const args = rawInput.Arguments ?? rawInput.arguments;
+    if (args && typeof args === "object" && !Array.isArray(args)) {
+      return args as Record<string, unknown>;
+    }
+  }
+  return rawInput;
 }
 
 class NativeTeamCreateBlockedError extends Error {
@@ -68,6 +117,11 @@ class NativeTeamCreateBlockedError extends Error {
 export function isNativeAgentDispatchTool(toolName: string | null): boolean {
   if (!toolName) return false;
   return /(?:^|__|_|\/|:|\.)(?:create_agent|send_agent_prompt)$/.test(toolName);
+}
+
+export function isRespondToPermissionTool(toolName: string | null): boolean {
+  if (!toolName) return false;
+  return /(?:^|__|_|\/|:|\.)respond_to_permission$/.test(toolName);
 }
 
 /**
@@ -736,6 +790,7 @@ export default function contribute(
         let parentSnapCache:
           | {
               workspaceId?: string;
+              provider?: string;
               title?: string;
               metadata?: Record<string, unknown>;
             }
@@ -755,6 +810,7 @@ export default function contribute(
             (fetched?.agent as
               | {
                   workspaceId?: string;
+                  provider?: string;
                   title?: string;
                   metadata?: Record<string, unknown>;
                 }
@@ -781,8 +837,12 @@ export default function contribute(
             hasTeamSlashPrefix(parentSnap?.title ?? ""),
           );
           if (sameWorkspace && parentIsTeamOrSuperseded) {
+            const parentDispatchTool = formatPaseoToolName(
+              "paseo_team_dispatch",
+              parentSnap?.provider,
+            );
             throw new NativeTeamCreateBlockedError(
-              "In Paseo Team mode, dispatch subagents via `paseo_team_dispatch` instead of native `create_agent`.",
+              `In Paseo Team mode, dispatch subagents via \`${parentDispatchTool}\` instead of native \`create_agent\`.`,
             );
           }
         }
@@ -926,6 +986,7 @@ export default function contribute(
             parsed.goal || request.title || "",
             "en",
           );
+          const rosterHint = buildCoordinatorRosterHint(request.provider);
           try {
             const resolved = await resolveTeamGuideForCwd(paseo, request.cwd, {
               teamOverride,
@@ -936,19 +997,25 @@ export default function contribute(
               codeReviewerCount,
               planReviewerCount,
               parallelDevelopers,
-              providerCooldowns: failover.getProviderCooldowns(),
+              provider: request.provider,
+              // Keep appendSystemPrompt prefix 100% static across reopens;
+              // live quota failover still runs dynamically inside paseo_team_dispatch.
+              includeLiveQuotaStatus: false,
               lang,
             });
             if (!existingPrompts.includes(resolved.guide)) {
               promptsToAppend.push(resolved.guide);
             }
           } catch {
-            if (!existingPrompts.includes(COORDINATOR_ROSTER_HINT)) {
-              promptsToAppend.push(COORDINATOR_ROSTER_HINT);
+            if (!existingPrompts.includes(rosterHint)) {
+              promptsToAppend.push(rosterHint);
             }
           }
-        } else if (!existingPrompts.includes(COORDINATOR_ROSTER_HINT)) {
-          promptsToAppend.push(COORDINATOR_ROSTER_HINT);
+        } else {
+          const rosterHint = buildCoordinatorRosterHint(request.provider);
+          if (!existingPrompts.includes(rosterHint)) {
+            promptsToAppend.push(rosterHint);
+          }
         }
 
         if (hasRosterTool && hasDispatchTool && promptsToAppend.length === 0) {
@@ -983,6 +1050,126 @@ export default function contribute(
       "agent.permission.before",
       async ({ agent, request }, { paseo }) => {
         try {
+          const isTeamSubagent = Boolean(
+            agent.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
+            (agent.parentAgentId && inferTeamRole({ title: agent.title })),
+          );
+
+          // 0. Native subagent questions (`request.kind === "question"`): route the
+          //    original question ID & payload to the current active coordinator so
+          //    it can formally answer and close the question card via Paseo.
+          if (request.kind === "question") {
+            if (!isTeamSubagent) return;
+            const childSnap = (
+              await paseo.agents
+                .ref(agent.id)
+                .refresh()
+                .catch(() => null)
+            )?.agent as
+              | {
+                  id?: string;
+                  parentAgentId?: string | null;
+                  title?: string | null;
+                  archivedAt?: string | null;
+                  labels?: Record<string, string>;
+                  pendingPermissions?: Array<{ id?: string; kind?: string }>;
+                }
+              | undefined;
+            if (
+              !childSnap ||
+              childSnap.archivedAt ||
+              !Array.isArray(childSnap.pendingPermissions) ||
+              !childSnap.pendingPermissions.some((p) => p?.id === request.id)
+            ) {
+              return;
+            }
+            const rawParentId =
+              agent.parentAgentId ||
+              childSnap.parentAgentId ||
+              childSnap.labels?.["paseo.parent-agent-id"] ||
+              null;
+            if (!rawParentId) return;
+
+            const activeCoordId = await failover.resolveCurrentCoordinatorId(
+              paseo,
+              rawParentId,
+            );
+            if (!activeCoordId || activeCoordId === agent.id) return;
+
+            const questionKey = `question:${agent.id}:${request.id}`;
+            if (notifiedPermissions.has(questionKey)) return;
+
+            const coordSnap = (
+              await paseo.agents
+                .ref(activeCoordId)
+                .refresh()
+                .catch(() => null)
+            )?.agent as
+              | {
+                  id?: string;
+                  provider?: string;
+                  title?: string | null;
+                  status?: string;
+                  archivedAt?: string | null;
+                  capabilities?: { supportsSessionPersistence?: boolean };
+                  persistence?: {
+                    sessionId?: string | null;
+                    nativeHandle?: string | null;
+                  };
+                }
+              | undefined;
+            if (
+              !coordSnap ||
+              coordSnap.archivedAt ||
+              (coordSnap.status === "closed" &&
+                !isResumableClosedAgent(coordSnap))
+            ) {
+              return;
+            }
+            if (
+              coordSnap.provider &&
+              failover.getProviderCooldowns().has(coordSnap.provider)
+            ) {
+              return;
+            }
+
+            const role =
+              inferTeamRole({
+                labels: childSnap.labels,
+                title: childSnap.title ?? agent.title,
+              }) ?? "subagent";
+            const lang = detectPromptLanguage(
+              `${coordSnap.title ?? ""} ${childSnap.title ?? agent.title ?? ""}`,
+              "en",
+            );
+            const rawInputJson = redactSensitiveText(
+              JSON.stringify(
+                (request as { input?: unknown }).input ?? {},
+                null,
+                2,
+              ),
+            );
+            const notice = buildCoordinatorSubagentQuestionNotice({
+              role,
+              agentId: agent.id,
+              title: childSnap.title ?? agent.title ?? role,
+              requestId: request.id,
+              inputJson: rawInputJson,
+              coordinatorProvider: coordSnap.provider,
+              lang,
+            });
+            await paseo.agents.ref(activeCoordId).send(notice, {
+              activeTurnBehavior: "queue",
+              messageId: `paseo-team:${questionKey}`,
+            });
+            notifiedPermissions.add(questionKey);
+            if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
+              const first = notifiedPermissions.values().next().value;
+              if (first) notifiedPermissions.delete(first);
+            }
+            return;
+          }
+
           if (request.kind !== "tool" && request.kind !== "other") return;
           const toolName = extractToolName(request);
 
@@ -1016,10 +1203,6 @@ export default function contribute(
             return;
           }
 
-          const isTeamSubagent = Boolean(
-            agent.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
-            (agent.parentAgentId && inferTeamRole({ title: agent.title })),
-          );
           const isTeamCoordinator =
             agent.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
             hasTeamSlashPrefix(agent.title ?? "");
@@ -1053,14 +1236,17 @@ export default function contribute(
             const denyAction = Array.isArray(request.actions)
               ? request.actions.find((a) => a.behavior === "deny")
               : undefined;
+            const dispatchToolName = formatPaseoToolName(
+              "paseo_team_dispatch",
+              agent.provider,
+            );
             await paseo.agents
               .ref(agent.id)
               .respondToPermission({
                 requestId: request.id,
                 response: {
                   behavior: "deny",
-                  message:
-                    "Use `paseo_team_dispatch` instead of native `create_agent` / `send_agent_prompt` in Paseo Team mode.",
+                  message: `Use \`${dispatchToolName}\` instead of native \`create_agent\` / \`send_agent_prompt\` in Paseo Team mode.`,
                   ...(denyAction?.id
                     ? { selectedActionId: denyAction.id }
                     : {}),
@@ -1093,6 +1279,85 @@ export default function contribute(
               })
               .catch(() => {});
             return;
+          }
+
+          // Scoped auto-allow: let an active Team coordinator formally answer
+          // a pending `question` raised by one of its own team subagents via
+          // `respond_to_permission` — NEVER auto-allow tool permission approvals!
+          if (
+            isTeamCoordinator &&
+            !isTeamSubagent &&
+            isRespondToPermissionTool(toolName)
+          ) {
+            const inputObj = extractToolInput(request);
+            const targetAgentId =
+              typeof inputObj?.agentId === "string"
+                ? inputObj.agentId.trim()
+                : "";
+            const targetRequestId =
+              typeof inputObj?.requestId === "string"
+                ? inputObj.requestId.trim()
+                : "";
+            if (targetAgentId && targetRequestId) {
+              const targetSnap = (
+                await paseo.agents
+                  .ref(targetAgentId)
+                  .refresh()
+                  .catch(() => null)
+              )?.agent as
+                | {
+                    parentAgentId?: string | null;
+                    archivedAt?: string | null;
+                    labels?: Record<string, string>;
+                    metadata?: Record<string, unknown>;
+                    pendingPermissions?: Array<{ id?: string; kind?: string }>;
+                  }
+                | undefined;
+              const targetParentId =
+                targetSnap?.parentAgentId ||
+                targetSnap?.labels?.["paseo.parent-agent-id"] ||
+                null;
+              const targetOwnerId = targetParentId
+                ? await failover.resolveCurrentCoordinatorId(
+                    paseo,
+                    targetParentId,
+                  )
+                : null;
+              const isOwnSubagent = Boolean(
+                targetSnap &&
+                !targetSnap.archivedAt &&
+                targetOwnerId === agent.id &&
+                (targetSnap.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
+                  targetSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] ===
+                    true ||
+                  Boolean(inferTeamRole({ labels: targetSnap.labels }))),
+              );
+              const isPendingQuestion = Boolean(
+                isOwnSubagent &&
+                Array.isArray(targetSnap?.pendingPermissions) &&
+                targetSnap.pendingPermissions.some(
+                  (p) => p?.id === targetRequestId && p?.kind === "question",
+                ),
+              );
+              if (isPendingQuestion) {
+                const allowAction = Array.isArray(request.actions)
+                  ? request.actions.find((a) => a.behavior === "allow")
+                  : undefined;
+                await paseo.agents
+                  .ref(agent.id)
+                  .respondToPermission({
+                    requestId: request.id,
+                    response: {
+                      behavior: "allow",
+                      ...(allowAction?.id
+                        ? { selectedActionId: allowAction.id }
+                        : {}),
+                    },
+                  })
+                  .catch(() => {});
+                return;
+              }
+            }
           }
 
           // If a Team subagent still hits a manual approval prompt, notify the
@@ -1160,12 +1425,18 @@ export default function contribute(
                         title?: string | null;
                         status?: string;
                         archivedAt?: string | null;
+                        capabilities?: { supportsSessionPersistence?: boolean };
+                        persistence?: {
+                          sessionId?: string | null;
+                          nativeHandle?: string | null;
+                        };
                       }
                     | undefined;
                   if (
                     !coordSnap ||
                     coordSnap.archivedAt ||
-                    coordSnap.status === "closed"
+                    (coordSnap.status === "closed" &&
+                      !isResumableClosedAgent(coordSnap))
                   ) {
                     return;
                   }
@@ -1234,16 +1505,16 @@ export default function contribute(
   );
 
   cleanups.push(
-    server.addHook("agent.close.after", async ({ agent }) => {
+    server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
       clearPermissionTimersForAgent(agent.id);
-      failover.onAgentClosedOrArchived(agent.id);
+      failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );
 
   cleanups.push(
-    server.addHook("agent.archive.after", async ({ agent }) => {
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
       clearPermissionTimersForAgent(agent.id);
-      failover.onAgentClosedOrArchived(agent.id);
+      failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );
 

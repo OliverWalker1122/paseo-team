@@ -97,10 +97,14 @@ export function normalizeCoordinatorFailover(
 /** Stored marker for a role with no model picked yet; tasks refuse to start until it is set. */
 export const AUTO_MODEL = "auto";
 
-export function defaultConfigPath(): string {
+export function resolveConfigDir(): string {
   const xdg = process.env.XDG_CONFIG_HOME?.trim();
   const base = xdg ? path.resolve(xdg) : path.join(os.homedir(), ".config");
-  return path.join(base, "paseo-team", "config.json");
+  return path.join(base, "paseo-team");
+}
+
+export function defaultConfigPath(): string {
+  return path.join(resolveConfigDir(), "config.json");
 }
 
 // Resolves the main repository root so all git worktrees share one project key.

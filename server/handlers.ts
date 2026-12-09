@@ -45,6 +45,47 @@ import {
 } from "./config-store.ts";
 import { buildCoordinatorTeamGuide, buildKickoffPrompt } from "./prompts.ts";
 import { isFallbackProviderEligible } from "./quota.ts";
+import { appendCodeReviewDiffContext } from "./review-context.ts";
+import { formatPaseoToolName } from "./tool-names.ts";
+
+/**
+ * Identifies non-blocking asynchronous Codex/Paseo question cards so they do not
+ * falsely mask a running subagent as blocked on tool approval.
+ */
+export function isAsyncQuestionPermission(permission: unknown): boolean {
+  if (!permission || typeof permission !== "object") return false;
+  const rec = permission as Record<string, unknown>;
+  return rec.kind === "question" && rec.name === "request_user_input_async";
+}
+
+/**
+ * Returns true when an unarchived `closed` agent has persisted session state
+ * that Paseo can natively resume via `send()` while keeping its original ID
+ * and conversation history. Archived agents are NEVER resumable.
+ */
+export function isResumableClosedAgent(snap: unknown): boolean {
+  if (!snap || typeof snap !== "object") return false;
+  const a = snap as Record<string, unknown>;
+  if (a.archivedAt || a.status !== "closed") return false;
+  const caps = a.capabilities as Record<string, unknown> | undefined;
+  if (caps?.supportsSessionPersistence === true) return true;
+  const persistence = a.persistence as Record<string, unknown> | undefined;
+  if (persistence && typeof persistence === "object") {
+    if (
+      typeof persistence.sessionId === "string" &&
+      persistence.sessionId.trim()
+    ) {
+      return true;
+    }
+    if (
+      typeof persistence.nativeHandle === "string" &&
+      persistence.nativeHandle.trim()
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
@@ -677,6 +718,8 @@ export async function resolveTeamGuideForCwd(
     planReviewerCount?: number | "all";
     parallelDevelopers?: number | boolean;
     providerCooldowns?: ReadonlyMap<string, number>;
+    provider?: string | null;
+    includeLiveQuotaStatus?: boolean;
     lang?: UiLanguage;
   },
 ): Promise<{
@@ -755,6 +798,10 @@ export async function resolveTeamGuideForCwd(
         : `- Plan reviewers for this round: dispatch the first **${used}** plan reviewer(s) (of ${total} configured).`,
     );
   }
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options?.provider,
+  );
   if (options?.parallelDevelopers === false) {
     userConstraints.push(
       zh
@@ -764,19 +811,24 @@ export async function resolveTeamGuideForCwd(
   } else if (typeof options?.parallelDevelopers === "number") {
     userConstraints.push(
       zh
-        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`paseo_team_dispatch\` 时传入各自 \`scope\` 与共享 \`group\`）。`
-        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`group\` to \`paseo_team_dispatch\`).`,
+        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`${dispatchTool}\` 时传入各自 \`scope\` 与共享 \`group\`）。`
+        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`group\` to \`${dispatchTool}\`).`,
     );
   } else if (options?.parallelDevelopers === true) {
     userConstraints.push(
       zh
-        ? "- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 `paseo_team_dispatch` 时传入各自 `scope` 与共享 `group`）。"
-        : "- User requested **parallel Developers** along disjoint module file boundaries (pass each module's `scope` and shared `group` to `paseo_team_dispatch`).",
+        ? `- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 \`${dispatchTool}\` 时传入各自 \`scope\` 与共享 \`group\`）。`
+        : `- User requested **parallel Developers** along disjoint module file boundaries (pass each module's \`scope\` and shared \`group\` to \`${dispatchTool}\`).`,
     );
   }
 
+  const includeLiveQuotaStatus = options?.includeLiveQuotaStatus !== false;
   let usageResponse: unknown = null;
-  if (unset.length === 0 && typeof paseo.providers?.listUsage === "function") {
+  if (
+    includeLiveQuotaStatus &&
+    unset.length === 0 &&
+    typeof paseo.providers?.listUsage === "function"
+  ) {
     usageResponse = await paseo.providers.listUsage().catch(() => null);
   }
 
@@ -789,8 +841,12 @@ export async function resolveTeamGuideForCwd(
           skipReview: options?.skipReview,
           codeReviewerCount: options?.codeReviewerCount,
           planReviewerCount: options?.planReviewerCount,
-          usageResponse,
-          providerCooldowns: options?.providerCooldowns,
+          ...(includeLiveQuotaStatus
+            ? {
+                usageResponse,
+                providerCooldowns: options?.providerCooldowns,
+              }
+            : {}),
         })
       : [];
 
@@ -803,6 +859,7 @@ export async function resolveTeamGuideForCwd(
     unsetRoles: unset,
     userConstraints,
     autoFailoverEnabled,
+    provider: options?.provider,
     lang,
   });
 
@@ -848,6 +905,19 @@ export async function startTeamTask(
   const promptLang = detectPromptLanguage(parsed.goal, input.language ?? "en");
   const zh = promptLang === "zh";
 
+  const coordHandle = paseo.agents.ref(input.agentId);
+  const refreshed = await coordHandle.refresh().catch(() => null);
+  const coordAgent = refreshed?.agent as
+    { status?: string; provider?: string } | undefined;
+  const status = coordAgent?.status;
+  if (status === "running" || status === "initializing") {
+    throw new Error(
+      zh
+        ? "当前对话正在运行中，请等本轮回复结束后再运行 /paseo-team。"
+        : "This chat is currently running a turn. Wait for it to finish before running /paseo-team.",
+    );
+  }
+
   const resolved = await resolveTeamGuideForCwd(paseo, input.cwd, {
     teamOverride: parsed.teamOverride,
     useExpert: parsed.useExpert,
@@ -858,6 +928,7 @@ export async function startTeamTask(
     planReviewerCount: parsed.planReviewerCount,
     parallelDevelopers: parsed.parallelDevelopers,
     providerCooldowns: input.providerCooldowns,
+    provider: coordAgent?.provider,
     lang: promptLang,
   });
 
@@ -869,23 +940,13 @@ export async function startTeamTask(
     );
   }
 
-  const coordHandle = paseo.agents.ref(input.agentId);
-  const refreshed = await coordHandle.refresh().catch(() => null);
-  const status = (refreshed?.agent as { status?: string } | undefined)?.status;
-  if (status === "running" || status === "initializing") {
-    throw new Error(
-      zh
-        ? "当前对话正在运行中，请等本轮回复结束后再运行 /paseo-team。"
-        : "This chat is currently running a turn. Wait for it to finish before running /paseo-team.",
-    );
-  }
-
   const kickoffPrompt = buildKickoffPrompt({
     goal: parsed.goal,
     teamName: resolved.teamName,
     rosterLines: resolved.rosterLines,
     userConstraints: resolved.userConstraints,
     autoFailoverEnabled: resolved.autoFailoverEnabled,
+    provider: coordAgent?.provider,
     lang: promptLang,
   });
 
@@ -983,6 +1044,7 @@ export function createRosterTool(options?: {
           planReviewerCount: parsed?.planReviewerCount,
           parallelDevelopers: parsed?.parallelDevelopers,
           providerCooldowns: options?.getProviderCooldowns?.(),
+          provider: context?.agent?.provider,
           lang,
         });
         const agentId = context?.agent?.id?.trim();
@@ -1177,6 +1239,11 @@ export function createTeamDispatchTool(
             "en",
           );
           const zh = lang === "zh";
+          const treeKeyRaw = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+          const treeKey =
+            typeof treeKeyRaw === "string" && treeKeyRaw.trim()
+              ? treeKeyRaw.trim()
+              : caller.id;
 
           // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
@@ -1191,25 +1258,46 @@ export function createTeamDispatchTool(
               };
             }
 
+            type TargetSnap = {
+              id?: string;
+              workspaceId?: string | null;
+              status?: string;
+              archivedAt?: string | null;
+              capabilities?: { supportsSessionPersistence?: boolean } | null;
+              persistence?: {
+                sessionId?: string | null;
+                nativeHandle?: string | null;
+              } | null;
+              metadata?: Record<string, unknown>;
+            };
+
+            const loadTargetSnap = async (
+              ref: ReturnType<PaseoApi["agents"]["ref"]>,
+            ): Promise<{ snap?: TargetSnap; error?: string }> => {
+              try {
+                const res = await ref.refresh();
+                return { snap: res?.agent as TargetSnap | undefined };
+              } catch (err) {
+                return {
+                  error: err instanceof Error ? err.message : String(err),
+                };
+              }
+            };
+
             let targetRef = paseo.agents.ref(targetId);
-            let targetSnap = (await targetRef.refresh().catch(() => null))
-              ?.agent as
-              | {
-                  id?: string;
-                  workspaceId?: string | null;
-                  status?: string;
-                  archivedAt?: string | null;
-                  metadata?: Record<string, unknown>;
-                }
-              | undefined;
+            let { snap: targetSnap, error: refreshError } =
+              await loadTargetSnap(targetRef);
+
+            const isUsableSnap = (snap: TargetSnap | undefined): boolean =>
+              Boolean(
+                snap &&
+                !snap.archivedAt &&
+                (snap.status !== "closed" || isResumableClosedAgent(snap)),
+              );
 
             // Prefix resolution & self-healing candidate list when exact ID misses
             let reusableCandidates: LiveAgentRecord[] = [];
-            if (
-              !targetSnap ||
-              targetSnap.archivedAt ||
-              targetSnap.status === "closed"
-            ) {
+            if (!isUsableSnap(targetSnap)) {
               const liveMap = await fetchLiveAgentMapOrNull(paseo);
               if (liveMap && liveMap.size > 0) {
                 const callerGroupRaw =
@@ -1231,7 +1319,7 @@ export function createTeamDispatchTool(
                     rec.id !== caller.id &&
                     !rec.background &&
                     !rec.archivedAt &&
-                    rec.status !== "closed" &&
+                    (rec.status !== "closed" || rec.resumableClosed === true) &&
                     !rec.handoffTo &&
                     Boolean(
                       rec.parentAgentId && groupCoordIds.has(rec.parentAgentId),
@@ -1249,18 +1337,15 @@ export function createTeamDispatchTool(
                       ? await options.resolveCurrentSubagentId(paseo, matchedId)
                       : matchedId;
                     targetRef = paseo.agents.ref(targetId);
-                    targetSnap = (await targetRef.refresh().catch(() => null))
-                      ?.agent as typeof targetSnap;
+                    const loaded = await loadTargetSnap(targetRef);
+                    targetSnap = loaded.snap;
+                    refreshError = loaded.error;
                   }
                 }
               }
             }
 
-            if (
-              !targetSnap ||
-              targetSnap.archivedAt ||
-              targetSnap.status === "closed"
-            ) {
+            if (!isUsableSnap(targetSnap)) {
               const sorted = [...reusableCandidates].sort((a, b) => {
                 const aRole = inferTeamRole({
                   labels: a.labels,
@@ -1279,7 +1364,11 @@ export function createTeamDispatchTool(
                 const roleLabel =
                   inferTeamRole({ labels: rec.labels, title: rec.title }) ??
                   "subagent";
-                return `- \`${rec.id}\` | ${roleLabel} | ${rec.status} | ${rec.title || roleLabel}`;
+                const statusTag =
+                  rec.status === "closed" && rec.resumableClosed
+                    ? "closed (resumable)"
+                    : rec.status;
+                return `- \`${rec.id}\` | ${roleLabel} | ${statusTag} | ${rec.title || roleLabel}`;
               });
               const hint =
                 candidateLines.length > 0
@@ -1287,17 +1376,25 @@ export function createTeamDispatchTool(
                     ? `\n当前团队中可复用的子会话：\n${candidateLines.join("\n")}\n请改用上方正确 \`agentId\` 重试（或省略 \`agentId\` 新建）。`
                     : `\nReusable subagents in this team:\n${candidateLines.join("\n")}\nRetry with one of the IDs above (or omit \`agentId\` to create a new one).`
                   : "";
+              const reasonText = targetSnap?.archivedAt
+                ? `Subagent ${targetId} is archived and cannot be reused.`
+                : targetSnap?.status === "closed"
+                  ? `Subagent ${targetId} is closed and cannot be resumed (session persistence unavailable).`
+                  : refreshError
+                    ? `Failed to read subagent ${targetId}: ${refreshError}.`
+                    : `Subagent ${targetId} was not found or is no longer active.`;
               return {
-                text: `Subagent ${targetId} was not found or is no longer active.${hint}`,
+                text: `${reasonText}${hint}`,
                 isError: true,
               };
             }
 
+            const usableSnap = targetSnap!;
             const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
             if (
               callerWs &&
-              targetSnap.workspaceId &&
-              targetSnap.workspaceId !== callerWs
+              usableSnap.workspaceId &&
+              usableSnap.workspaceId !== callerWs
             ) {
               return {
                 text: `Subagent ${targetId} belongs to a different workspace.`,
@@ -1306,8 +1403,8 @@ export function createTeamDispatchTool(
             }
 
             if (
-              targetSnap.status === "running" ||
-              targetSnap.status === "initializing"
+              usableSnap.status === "running" ||
+              usableSnap.status === "initializing"
             ) {
               return {
                 text: zh
@@ -1318,7 +1415,7 @@ export function createTeamDispatchTool(
             }
 
             if (
-              targetSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true &&
+              usableSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true &&
               typeof targetRef.setMetadata === "function"
             ) {
               await targetRef
@@ -1329,15 +1426,43 @@ export function createTeamDispatchTool(
                 .catch(() => {});
             }
 
-            await targetRef.send(args.prompt, { activeTurnBehavior: "queue" });
+            const resumedFromClosed = usableSnap.status === "closed";
+            let promptToSend = args.prompt;
+            if (args.role === "code-reviewer") {
+              const enriched = await appendCodeReviewDiffContext({
+                cwd,
+                treeKey,
+                prompt: args.prompt,
+                isReuse: true,
+                lang,
+              });
+              promptToSend = enriched.prompt;
+            }
+
+            try {
+              await targetRef.send(promptToSend, {
+                activeTurnBehavior: "queue",
+              });
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              return {
+                text: resumedFromClosed
+                  ? zh
+                    ? `恢复已关闭子会话 \`${targetId}\` 失败：${detail}。可省略 \`agentId\` 新建会话继续。`
+                    : `Failed to resume closed subagent \`${targetId}\`: ${detail}. Omit \`agentId\` to create a fresh subagent if needed.`
+                  : detail,
+                isError: true,
+              };
+            }
             return {
               text: zh
-                ? `已向 ${args.role} 子会话 \`${targetId}\` 发送任务。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
-                : `Sent follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+                ? `已${resumedFromClosed ? "恢复并" : ""}向 ${args.role} 子会话 \`${targetId}\` 发送任务。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
+                : `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
               structuredContent: {
                 agentId: targetId,
                 role: args.role,
                 mode: "reused",
+                ...(resumedFromClosed ? { resumedFromClosed: true } : {}),
               },
             };
           }
@@ -1430,6 +1555,18 @@ export function createTeamDispatchTool(
                   : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
           const resolvedTitle = args.title?.trim() || defaultTitle;
 
+          let createPrompt = args.prompt;
+          if (args.role === "code-reviewer") {
+            const enriched = await appendCodeReviewDiffContext({
+              cwd,
+              treeKey,
+              prompt: args.prompt,
+              isReuse: false,
+              lang,
+            });
+            createPrompt = enriched.prompt;
+          }
+
           const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
           const createPayload = {
             parent: callerRef,
@@ -1446,7 +1583,7 @@ export function createTeamDispatchTool(
               [TEAM_SUBAGENT_METADATA_KEY]: true,
               [TEAM_DISPATCHED_METADATA_KEY]: true,
             } as unknown as Record<string, never>,
-            prompt: args.prompt,
+            prompt: createPrompt,
           };
 
           const createdHandle =
@@ -1562,6 +1699,7 @@ export interface LiveAgentRecord {
   handoffTo?: string | null;
   scopeLabel?: string | null;
   waveId?: string | null;
+  resumableClosed?: boolean;
   background: boolean;
   archivedAt: string | null;
   createdAt: string;
@@ -1584,12 +1722,12 @@ export function toLiveAgentRecord(
     a.metadata && typeof a.metadata === "object"
       ? (a.metadata as Record<string, unknown>)
       : {};
-  const pendingCount = Array.isArray(a.pendingPermissions)
-    ? a.pendingPermissions.length
+  const blockingPendingCount = Array.isArray(a.pendingPermissions)
+    ? a.pendingPermissions.filter((p) => !isAsyncQuestionPermission(p)).length
     : 0;
   const rawStatus = String(a.status ?? "idle");
   let status: LiveAgentStatusDto = "idle";
-  if (pendingCount > 0) {
+  if (blockingPendingCount > 0) {
     status = "awaiting_permission";
   } else if (
     rawStatus === "initializing" ||
@@ -1653,6 +1791,7 @@ export function toLiveAgentRecord(
       labels[TEAM_WAVE_LABEL_KEY].trim()
         ? labels[TEAM_WAVE_LABEL_KEY].trim()
         : null,
+    resumableClosed: isResumableClosedAgent(rawAgent),
     background: Boolean(a.background),
     archivedAt: typeof a.archivedAt === "string" ? a.archivedAt : null,
     createdAt,

@@ -1,0 +1,480 @@
+import { createHash } from "node:crypto";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import type { UiLanguage } from "../shared/i18n.ts";
+import { resolveConfigDir } from "./config-store.ts";
+import { redactSensitiveText } from "./quota.ts";
+
+export const INLINE_FULL_REPLY_MAX_CHARS = 4_000;
+const EXCERPT_LEAD_CHARS = 1_600;
+const MAX_DELIVERED_IDS = 200;
+const MAX_PENDING_AGE_MS = 24 * 60 * 60 * 1_000;
+const MAX_REPORT_AGE_MS = 7 * 24 * 60 * 60 * 1_000;
+
+export interface FormattedSubagentReply {
+  summary: string;
+  reportPath?: string;
+  verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  hasBlockingItems: boolean;
+  fullChars: number;
+}
+
+export interface BufferedBatchResult {
+  deliveryItemKey: string;
+  childAgentId: string;
+  role: string;
+  title: string;
+  outcomeKind: "completed" | "failed" | "canceled";
+  summary: string;
+  reportPath?: string;
+  verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  hasBlockingItems: boolean;
+  extraHint?: string;
+  completedAt: string;
+}
+
+export interface PendingDeliveryRecord {
+  deliveryId: string;
+  messageId: string;
+  itemDeliveryKeys?: string[];
+  treeKey: string;
+  targetCoordinatorId: string;
+  prompt: string;
+  attempts: number;
+  createdAt: string;
+  lastAttemptAt?: string;
+  lastError?: string;
+}
+
+export interface BufferedBatchState {
+  batchKey: string;
+  treeKey: string;
+  parentId: string;
+  role: string;
+  groupId?: string;
+  createdAt: string;
+  items: BufferedBatchResult[];
+}
+
+interface OutboxFileSchema {
+  version: 1;
+  deliveredIds: string[];
+  pendingDeliveries: PendingDeliveryRecord[];
+  bufferedBatches: Record<string, BufferedBatchState>;
+}
+
+function resolveOutboxPath(configDir = resolveConfigDir()): string {
+  return path.join(configDir, "delivery-outbox.json");
+}
+
+function resolveReportsDir(configDir = resolveConfigDir()): string {
+  return path.join(configDir, "reports");
+}
+
+function sanitizeFilenamePart(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 64) || "item";
+}
+
+export function detectReplyVerdict(
+  text: string,
+): "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null {
+  const firstNonEmpty = text
+    .split("\n")
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!firstNonEmpty) return null;
+  const cleaned = firstNonEmpty.replace(/^[#>*`\s-]+/, "").trim();
+  if (/^APPROVE\b/i.test(cleaned)) return "APPROVE";
+  if (/^REQUEST_CHANGES\b/i.test(cleaned)) return "REQUEST_CHANGES";
+  if (/^BLOCKED\b/i.test(cleaned)) return "BLOCKED";
+  return null;
+}
+
+export function extractBlockingLines(text: string): string[] {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let inBlocking = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:[-*+]\s+|\d+\.\s+)?`?blocking\s*:/i.test(trimmed)) {
+      inBlocking = true;
+      out.push(line.trimEnd());
+      continue;
+    }
+    if (inBlocking) {
+      if (!trimmed) {
+        inBlocking = false;
+        continue;
+      }
+      if (
+        /^(?:[-*+]\s+|\d+\.\s+|#+\s+)/.test(trimmed) &&
+        !/^\s{2,}/.test(line)
+      ) {
+        inBlocking = false;
+        continue;
+      }
+      if (/^(?:[-*+]\s+|\d+\.\s+)?`?advice\s*:/i.test(trimmed)) {
+        inBlocking = false;
+        continue;
+      }
+      out.push(line.trimEnd());
+    }
+  }
+  return out;
+}
+
+function extractVerificationLines(text: string): string[] {
+  const lines = text.split("\n");
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (
+      /(?:npm run|cargo |pytest|vitest|jest|node --test|git diff|tests?\s+\d|pass(?:ed)?\s*\d|fail(?:ed)?\s*\d|通过\s*\d|测试|检查命令|检验结果)/i.test(
+        trimmed,
+      )
+    ) {
+      out.push(trimmed);
+      if (out.length >= 8) break;
+    }
+  }
+  return out;
+}
+
+function pruneOldReports(dir: string, nowMs: number): void {
+  try {
+    for (const entry of readdirSync(dir)) {
+      const full = path.join(dir, entry);
+      try {
+        const st = statSync(full);
+        if (st.isFile() && nowMs - st.mtimeMs > MAX_REPORT_AGE_MS) {
+          unlinkSync(full);
+        }
+      } catch {
+        // Ignore individual prune errors
+      }
+    }
+  } catch {
+    // Ignore missing directory
+  }
+}
+
+export function saveFullSubagentReport(options: {
+  agentId: string;
+  turnKey: string;
+  fullText: string;
+  configDir?: string;
+  nowMs?: number;
+}): string | undefined {
+  const configDir = options.configDir ?? resolveConfigDir();
+  const reportsDir = resolveReportsDir(configDir);
+  const nowMs = options.nowMs ?? Date.now();
+  try {
+    mkdirSync(reportsDir, { recursive: true, mode: 0o700 });
+    pruneOldReports(reportsDir, nowMs);
+    const hash = createHash("sha256")
+      .update(`${options.agentId}:${options.turnKey}`)
+      .digest("hex")
+      .slice(0, 12);
+    const filename = `reply-${sanitizeFilenamePart(options.agentId.slice(0, 12))}-${hash}.md`;
+    const filePath = path.join(reportsDir, filename);
+    writeFileSync(filePath, `${options.fullText}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    return filePath;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Formats a subagent reply without blind 2,400-char slicing:
+ * - Replies <= 4,000 chars are kept 100% verbatim inline.
+ * - Longer replies save the full redacted text to disk and keep verdict,
+ *   all `blocking:` items, verification lines, and a leading excerpt inline,
+ *   plus the exact path to the full report file.
+ */
+export function formatSubagentDeliverySummary(options: {
+  agentId: string;
+  turnKey: string;
+  rawText: string;
+  lang?: UiLanguage;
+  configDir?: string;
+  nowMs?: number;
+  inlineMaxChars?: number;
+}): FormattedSubagentReply {
+  const normalized = redactSensitiveText(options.rawText)
+    .replace(/\r\n/g, "\n")
+    .trim();
+  const verdict = detectReplyVerdict(normalized);
+  const blockingLines = extractBlockingLines(normalized);
+  const hasBlockingItems = blockingLines.length > 0;
+  const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;
+
+  if (normalized.length <= maxInline) {
+    return {
+      summary: normalized,
+      verdict,
+      hasBlockingItems,
+      fullChars: normalized.length,
+    };
+  }
+
+  const reportPath = saveFullSubagentReport({
+    agentId: options.agentId,
+    turnKey: options.turnKey,
+    fullText: normalized,
+    configDir: options.configDir,
+    nowMs: options.nowMs,
+  });
+
+  const lead = normalized.slice(0, EXCERPT_LEAD_CHARS).trimEnd();
+  const sections: string[] = [lead];
+
+  const missingBlocking = blockingLines.filter((line) => !lead.includes(line));
+  if (missingBlocking.length > 0) {
+    sections.push(
+      options.lang === "zh"
+        ? "【完整阻塞项（未截断）】\n" + missingBlocking.join("\n")
+        : "[All Blocking Items (Preserved in Full)]\n" +
+            missingBlocking.join("\n"),
+    );
+  }
+
+  const verifyLines = extractVerificationLines(normalized).filter(
+    (line) => !lead.includes(line) && !missingBlocking.includes(line),
+  );
+  if (verifyLines.length > 0) {
+    sections.push(
+      options.lang === "zh"
+        ? "【验证与检查摘录】\n" + verifyLines.join("\n")
+        : "[Verification Highlights]\n" + verifyLines.join("\n"),
+    );
+  }
+
+  if (reportPath) {
+    sections.push(
+      options.lang === "zh"
+        ? `完整原文（共 ${normalized.length} 字符）已保存至：\`${reportPath}\`（按需直接读取，无内容截断）。`
+        : `Full reply (${normalized.length} chars) saved to: \`${reportPath}\` (read directly if full details are needed; nothing was discarded).`,
+    );
+  }
+
+  return {
+    summary: sections.join("\n\n"),
+    ...(reportPath ? { reportPath } : {}),
+    verdict,
+    hasBlockingItems,
+    fullChars: normalized.length,
+  };
+}
+
+/**
+ * Lightweight, atomic, self-pruning persistent outbox for subagent-to-coordinator
+ * deliveries and parallel-batch buffers. Ensures plugin reloads and transient
+ * daemon send failures never drop or duplicate subagent completion reports.
+ */
+export class DeliveryOutboxStore {
+  private readonly filePath: string;
+  private readonly now: () => number;
+  private deliveredIds: string[] = [];
+  private deliveredSet = new Set<string>();
+  private pendingDeliveries = new Map<string, PendingDeliveryRecord>();
+  private bufferedBatches = new Map<string, BufferedBatchState>();
+
+  constructor(options?: { configDir?: string; now?: () => number }) {
+    this.filePath = resolveOutboxPath(options?.configDir);
+    this.now = options?.now ?? (() => Date.now());
+    this.load();
+  }
+
+  private load(): void {
+    try {
+      const raw = readFileSync(this.filePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<OutboxFileSchema>;
+      if (!parsed || typeof parsed !== "object") return;
+      const nowMs = this.now();
+
+      if (Array.isArray(parsed.deliveredIds)) {
+        for (const id of parsed.deliveredIds) {
+          if (typeof id === "string" && id && !this.deliveredSet.has(id)) {
+            this.deliveredIds.push(id);
+            this.deliveredSet.add(id);
+          }
+        }
+        while (this.deliveredIds.length > MAX_DELIVERED_IDS) {
+          const old = this.deliveredIds.shift();
+          if (old) this.deliveredSet.delete(old);
+        }
+      }
+
+      if (Array.isArray(parsed.pendingDeliveries)) {
+        for (const rec of parsed.pendingDeliveries) {
+          if (
+            !rec ||
+            typeof rec.deliveryId !== "string" ||
+            typeof rec.targetCoordinatorId !== "string" ||
+            typeof rec.prompt !== "string"
+          ) {
+            continue;
+          }
+          const createdMs = Date.parse(rec.createdAt ?? "");
+          if (
+            Number.isFinite(createdMs) &&
+            nowMs - createdMs > MAX_PENDING_AGE_MS
+          ) {
+            continue;
+          }
+          if (!this.deliveredSet.has(rec.deliveryId)) {
+            this.pendingDeliveries.set(rec.deliveryId, rec);
+          }
+        }
+      }
+
+      if (
+        parsed.bufferedBatches &&
+        typeof parsed.bufferedBatches === "object"
+      ) {
+        for (const [key, batch] of Object.entries(parsed.bufferedBatches)) {
+          if (!batch || !Array.isArray(batch.items) || batch.items.length === 0)
+            continue;
+          const createdMs = Date.parse(batch.createdAt ?? "");
+          if (
+            Number.isFinite(createdMs) &&
+            nowMs - createdMs > MAX_PENDING_AGE_MS
+          ) {
+            continue;
+          }
+          this.bufferedBatches.set(key, batch);
+        }
+      }
+    } catch {
+      // Fresh outbox
+    }
+  }
+
+  private persist(): void {
+    try {
+      const dir = path.dirname(this.filePath);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const payload: OutboxFileSchema = {
+        version: 1,
+        deliveredIds: this.deliveredIds,
+        pendingDeliveries: [...this.pendingDeliveries.values()],
+        bufferedBatches: Object.fromEntries(this.bufferedBatches.entries()),
+      };
+      const tmp = `${this.filePath}.${process.pid}.${this.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify(payload, null, 2), {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(tmp, this.filePath);
+    } catch {
+      // Never crash daemon hook on disk write failure; in-memory state remains intact
+    }
+  }
+
+  hasDelivered(id: string): boolean {
+    return this.deliveredSet.has(id);
+  }
+
+  markDelivered(ids: string | string[]): void {
+    const list = Array.isArray(ids) ? ids : [ids];
+    let changed = false;
+    for (const id of list) {
+      if (!id) continue;
+      if (this.pendingDeliveries.delete(id)) changed = true;
+      if (!this.deliveredSet.has(id)) {
+        this.deliveredIds.push(id);
+        this.deliveredSet.add(id);
+        changed = true;
+      }
+    }
+    while (this.deliveredIds.length > MAX_DELIVERED_IDS) {
+      const old = this.deliveredIds.shift();
+      if (old) this.deliveredSet.delete(old);
+      changed = true;
+    }
+    if (changed) this.persist();
+  }
+
+  upsertPendingDelivery(record: PendingDeliveryRecord): void {
+    this.pendingDeliveries.set(record.deliveryId, record);
+    this.persist();
+  }
+
+  recordDeliveryFailure(deliveryId: string, errorMessage: string): void {
+    const existing = this.pendingDeliveries.get(deliveryId);
+    if (!existing) return;
+    existing.attempts += 1;
+    existing.lastAttemptAt = new Date(this.now()).toISOString();
+    existing.lastError = errorMessage.slice(0, 300);
+    this.persist();
+  }
+
+  removePendingDelivery(deliveryId: string): void {
+    if (this.pendingDeliveries.delete(deliveryId)) {
+      this.persist();
+    }
+  }
+
+  listPendingDeliveries(): PendingDeliveryRecord[] {
+    return [...this.pendingDeliveries.values()];
+  }
+
+  addBufferedItem(
+    batchMeta: Omit<BufferedBatchState, "items" | "createdAt">,
+    item: BufferedBatchResult,
+  ): BufferedBatchState {
+    let batch = this.bufferedBatches.get(batchMeta.batchKey);
+    if (!batch) {
+      batch = {
+        ...batchMeta,
+        createdAt: new Date(this.now()).toISOString(),
+        items: [],
+      };
+      this.bufferedBatches.set(batchMeta.batchKey, batch);
+    }
+    const existingIdx = batch.items.findIndex(
+      (i) => i.childAgentId === item.childAgentId,
+    );
+    if (existingIdx >= 0) {
+      batch.items[existingIdx] = item;
+    } else {
+      batch.items.push(item);
+    }
+    this.persist();
+    return batch;
+  }
+
+  getBufferedBatch(batchKey: string): BufferedBatchState | undefined {
+    return this.bufferedBatches.get(batchKey);
+  }
+
+  listBufferedBatches(): BufferedBatchState[] {
+    return [...this.bufferedBatches.values()];
+  }
+
+  listBufferedBatchesForTree(treeKey: string): BufferedBatchState[] {
+    return [...this.bufferedBatches.values()].filter(
+      (b) => b.treeKey === treeKey,
+    );
+  }
+
+  takeBufferedBatch(batchKey: string): BufferedBatchState | undefined {
+    const batch = this.bufferedBatches.get(batchKey);
+    if (!batch) return undefined;
+    this.bufferedBatches.delete(batchKey);
+    this.persist();
+    return batch;
+  }
+}

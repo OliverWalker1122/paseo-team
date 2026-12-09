@@ -3,17 +3,21 @@ import test from "node:test";
 import {
   buildBridgedSubagentResultPrompt,
   buildCoordinatorHandoffPrompt,
+  buildCoordinatorRosterHint,
   buildCoordinatorSubagentPermissionNotice,
+  buildCoordinatorSubagentQuestionNotice,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
   buildCoordinatorTeamGuide,
   buildDeveloperPrompt,
   buildExpertPrompt,
   buildKickoffPrompt,
+  buildMergedBatchResultPrompt,
   buildReviewerPrompt,
   buildSubagentHandoffPrompt,
   COORDINATOR_ROSTER_HINT,
 } from "../server/prompts.ts";
+import { formatPaseoToolName } from "../server/tool-names.ts";
 
 process.env.SKIP_DOTENV = "true";
 process.env.DOTENV_CONFIG_PATH = "/dev/null";
@@ -419,4 +423,127 @@ test("bridged subagent result injects pragmatic adjudication anchor only when th
         : /All reviewers for this round have reported/,
     );
   }
+});
+
+test("provider-adapted tool names render exact callable MCP names across Antigravity, Claude, Codex, and default", () => {
+  assert.equal(
+    formatPaseoToolName("paseo_team_dispatch", "antigravity"),
+    "mcp_paseo_paseo_team_dispatch",
+  );
+  assert.equal(
+    formatPaseoToolName("paseo_team_dispatch", "claude/claude-opus-5-5"),
+    "mcp__paseo__paseo_team_dispatch",
+  );
+  assert.equal(
+    formatPaseoToolName("respond_to_permission", "codex"),
+    "mcp__paseo__respond_to_permission",
+  );
+  assert.equal(
+    formatPaseoToolName("paseo_team_dispatch"),
+    "paseo_team_dispatch",
+  );
+
+  const agyHint = buildCoordinatorRosterHint("antigravity");
+  assert.match(agyHint, /mcp_paseo_paseo_team_roster/);
+  assert.match(agyHint, /mcp_paseo_paseo_team_dispatch/);
+  assert.match(agyHint, /call_mcp_tool/);
+
+  const claudeGuide = buildCoordinatorTeamGuide({
+    teamName: "Standard",
+    rosterLines: ['- Developer: `role="developer"`'],
+    provider: "claude",
+    lang: "zh",
+  });
+  assert.match(claudeGuide, /mcp__paseo__paseo_team_dispatch/);
+  assert.match(claudeGuide, /mcp__paseo__paseo_team_roster/);
+  assert.match(claudeGuide, /mcp__paseo__get_agent_activity/);
+
+  const agyQuestion = buildCoordinatorSubagentQuestionNotice({
+    role: "developer",
+    agentId: "dev-1",
+    title: "Developer",
+    requestId: "req-q1",
+    inputJson: '{"questions":[{"title":"Pick one"}]}',
+    coordinatorProvider: "antigravity",
+    lang: "zh",
+  });
+  assert.match(agyQuestion, /mcp_paseo_respond_to_permission/);
+  assert.match(agyQuestion, /req-q1/);
+  assert.match(agyQuestion, /不要改用 `mcp_paseo_paseo_team_dispatch`/);
+});
+
+test("buildMergedBatchResultPrompt preserves every member entry and highlights ALL APPROVED when unanimous", () => {
+  const allApprovedZh = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "rev-1",
+        role: "code-reviewer",
+        title: "Code Reviewer #1",
+        outcomeKind: "completed",
+        summary: "APPROVE\nLooks clean.",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+      },
+      {
+        childAgentId: "rev-2",
+        role: "code-reviewer",
+        title: "Code Reviewer #2",
+        outcomeKind: "completed",
+        summary: "APPROVE\nadvice: minor rename",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+      },
+    ],
+    remainingInFlightIds: [],
+    lang: "zh",
+  });
+  assert.match(allApprovedZh, /\[Team 并行结果汇总\]/);
+  assert.match(allApprovedZh, /全部 APPROVE/);
+  assert.match(allApprovedZh, /rev-1/);
+  assert.match(allApprovedZh, /rev-2/);
+
+  const mixedEn = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "rev-1",
+        role: "code-reviewer",
+        title: "Code Reviewer #1",
+        outcomeKind: "completed",
+        summary: "APPROVE",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+      },
+      {
+        childAgentId: "rev-2",
+        role: "code-reviewer",
+        title: "Code Reviewer #2",
+        outcomeKind: "completed",
+        summary: "REQUEST_CHANGES\nblocking: src/a.ts:9 null crash",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+      },
+    ],
+    remainingInFlightIds: [],
+    lang: "en",
+  });
+  assert.doesNotMatch(mixedEn, /ALL APPROVED/);
+  assert.match(mixedEn, /All reviewers for this round have reported/);
+  assert.match(mixedEn, /null crash/);
+
+  const timeoutFlush = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "dev-1",
+        role: "developer",
+        title: "Developer A",
+        outcomeKind: "completed",
+        summary: "Module A done.",
+      },
+    ],
+    remainingInFlightIds: ["dev-2"],
+    flushReason: "timeout",
+    lang: "zh",
+  });
+  assert.match(timeoutFlush, /等待超时/);
+  assert.match(timeoutFlush, /`dev-2`/);
 });

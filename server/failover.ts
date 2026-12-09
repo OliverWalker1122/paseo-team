@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import type {
   PluginHookAgent,
@@ -35,8 +36,16 @@ import {
   resolveEffectiveTeam,
 } from "./config-store.ts";
 import {
+  type BufferedBatchResult,
+  type BufferedBatchState,
+  DeliveryOutboxStore,
+  formatSubagentDeliverySummary,
+  type PendingDeliveryRecord,
+} from "./delivery.ts";
+import {
   fetchLiveAgentMap,
   inferTeamRole,
+  isResumableClosedAgent,
   type LiveAgentRecord,
   readProviderCatalog,
 } from "./handlers.ts";
@@ -45,6 +54,7 @@ import {
   buildCoordinatorHandoffPrompt,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
+  buildMergedBatchResultPrompt,
   buildSubagentHandoffPrompt,
   type HandoffSubagentBrief,
 } from "./prompts.ts";
@@ -63,14 +73,16 @@ import {
   type TimelineEntryLike,
   type TimelinePageLike,
 } from "./quota.ts";
+import { formatPaseoToolName } from "./tool-names.ts";
 
 const DEFAULT_CONTINUE_PROMPT_ZH = "继续当前未完成的任务。";
 const DEFAULT_CONTINUE_PROMPT_EN = "Continue the unfinished task.";
 const MAX_TRANSCRIPT_EXCERPTS = 10;
 const MAX_EXCERPT_CHARS = 700;
 const MAX_SUBAGENT_SUMMARY_CHARS = 600;
-const MAX_BRIDGED_SUMMARY_CHARS = 2400;
-const MAX_BRIDGED_DEDUPE_KEYS = 200;
+const DEFAULT_PARALLEL_WAIT_TIMEOUT_MS = 10 * 60 * 1_000;
+const DEFAULT_DELIVERY_RETRY_BASE_MS = 3_000;
+const MAX_DELIVERY_RETRY_ATTEMPTS = 5;
 
 interface WaitRuntimeState {
   agentId: string;
@@ -94,6 +106,10 @@ export interface FailoverManagerOptions {
   random?: () => number;
   resetGraceMs?: number;
   fallbackCheckIntervalMs?: number;
+  parallelWaitTimeoutMs?: number;
+  deliveryRetryBaseMs?: number;
+  inlineReplyMaxChars?: number;
+  configDir?: string;
   onStateChange?: () => void;
 }
 
@@ -163,6 +179,13 @@ function extractLatestAssistantSummary(
   page: TimelinePageLike | null | undefined,
   maxChars: number,
 ): string {
+  const full = extractLatestAssistantFullText(page);
+  return full ? truncateClean(full, maxChars) : "";
+}
+
+function extractLatestAssistantFullText(
+  page: TimelinePageLike | null | undefined,
+): string {
   const entries = Array.isArray(page?.entries) ? page.entries : [];
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const item = entries[i]?.item;
@@ -171,14 +194,14 @@ function extractLatestAssistantSummary(
       typeof item.text === "string" &&
       item.text.trim()
     ) {
-      return truncateClean(item.text, maxChars);
+      return item.text;
     }
     if (
       item?.type === "error" &&
       typeof item.message === "string" &&
       item.message.trim()
     ) {
-      return truncateClean(`Error: ${item.message}`, maxChars);
+      return `Error: ${item.message}`;
     }
   }
   return "";
@@ -328,6 +351,10 @@ export class CoordinatorFailoverManager {
   private readonly random: () => number;
   private readonly resetGraceMs: number;
   private readonly fallbackCheckIntervalMs: number;
+  private readonly parallelWaitTimeoutMs: number;
+  private readonly deliveryRetryBaseMs: number;
+  private readonly inlineReplyMaxChars?: number;
+  private readonly configDir?: string;
   private readonly onStateChange?: () => void;
 
   private readonly waitStates = new Map<string, WaitRuntimeState>();
@@ -339,9 +366,18 @@ export class CoordinatorFailoverManager {
   private readonly handedOffTo = new Map<string, string>();
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
-  private readonly bridgedTurns = new Set<string>();
   private readonly handledNotices = new Map<string, string>();
   private readonly treeLocks = new Map<string, Promise<void>>();
+  private readonly batchFlushTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly deliveryRetryTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
+  private readonly outbox: DeliveryOutboxStore;
+  private recoveredOutbox = false;
   private disposed = false;
 
   constructor(options: FailoverManagerOptions = {}) {
@@ -350,7 +386,17 @@ export class CoordinatorFailoverManager {
     this.resetGraceMs = options.resetGraceMs ?? RESET_GRACE_MS;
     this.fallbackCheckIntervalMs =
       options.fallbackCheckIntervalMs ?? FALLBACK_CHECK_INTERVAL_MS;
+    this.parallelWaitTimeoutMs =
+      options.parallelWaitTimeoutMs ?? DEFAULT_PARALLEL_WAIT_TIMEOUT_MS;
+    this.deliveryRetryBaseMs =
+      options.deliveryRetryBaseMs ?? DEFAULT_DELIVERY_RETRY_BASE_MS;
+    this.inlineReplyMaxChars = options.inlineReplyMaxChars;
+    this.configDir = options.configDir;
     this.onStateChange = options.onStateChange;
+    this.outbox = new DeliveryOutboxStore({
+      configDir: options.configDir,
+      now: this.now,
+    });
   }
 
   private emitStateChange(): void {
@@ -553,8 +599,390 @@ export class CoordinatorFailoverManager {
     }
   }
 
-  onAgentClosedOrArchived(agentId: string): void {
+  onAgentClosedOrArchived(agentId: string, paseo?: PaseoApi): void {
     this.clearWaitTimer(agentId, true);
+    if (!paseo || this.disposed) return;
+    const batches = this.outbox.listBufferedBatches();
+    if (batches.length === 0) return;
+    void this.reconcileBufferedBatches(paseo, "complete").catch(() => {});
+  }
+
+  /**
+   * Flushes any pending outbox deliveries or orphaned parallel-batch buffers
+   * persisted before a plugin reload. Safe to call repeatedly.
+   */
+  async flushPendingDeliveries(paseo: PaseoApi): Promise<void> {
+    if (this.disposed) return;
+    const pending = this.outbox.listPendingDeliveries();
+    for (const rec of pending) {
+      if (this.disposed) return;
+      if (this.outbox.hasDelivered(rec.deliveryId)) {
+        this.outbox.removePendingDelivery(rec.deliveryId);
+        continue;
+      }
+      await this.withTreeLock(rec.treeKey, async () => {
+        if (this.disposed || this.outbox.hasDelivered(rec.deliveryId)) return;
+        await this.attemptPendingDeliveryLocked(paseo, rec);
+      });
+    }
+    await this.reconcileBufferedBatches(paseo, "complete");
+  }
+
+  private clearBatchFlushTimer(batchKey: string): void {
+    const timer = this.batchFlushTimers.get(batchKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.batchFlushTimers.delete(batchKey);
+    }
+  }
+
+  private clearDeliveryRetryTimer(deliveryId: string): void {
+    const timer = this.deliveryRetryTimers.get(deliveryId);
+    if (timer) {
+      clearTimeout(timer);
+      this.deliveryRetryTimers.delete(deliveryId);
+    }
+  }
+
+  private makeDeliveryId(keys: string[]): string {
+    const sorted = [...new Set(keys)].sort().join("|");
+    if (sorted.length <= 80 && !/[^a-zA-Z0-9:_-]/.test(sorted)) {
+      return sorted;
+    }
+    return createHash("sha256").update(sorted).digest("hex").slice(0, 24);
+  }
+
+  private scheduleDeliveryRetry(paseo: PaseoApi, deliveryId: string): void {
+    if (this.disposed || this.deliveryRetryTimers.has(deliveryId)) return;
+    const rec = this.outbox
+      .listPendingDeliveries()
+      .find((item) => item.deliveryId === deliveryId);
+    if (!rec || rec.attempts >= MAX_DELIVERY_RETRY_ATTEMPTS) return;
+    const delayMs = Math.min(
+      60_000,
+      this.deliveryRetryBaseMs * 2 ** Math.max(0, rec.attempts - 1),
+    );
+    const timer = setTimeout(() => {
+      this.deliveryRetryTimers.delete(deliveryId);
+      if (this.disposed) return;
+      const latest = this.outbox
+        .listPendingDeliveries()
+        .find((item) => item.deliveryId === deliveryId);
+      if (!latest || this.outbox.hasDelivered(deliveryId)) return;
+      void this.withTreeLock(latest.treeKey, async () => {
+        if (this.disposed || this.outbox.hasDelivered(deliveryId)) return;
+        await this.attemptPendingDeliveryLocked(paseo, latest);
+      }).catch(() => {});
+    }, delayMs);
+    if (typeof timer.unref === "function") timer.unref();
+    this.deliveryRetryTimers.set(deliveryId, timer);
+  }
+
+  private async attemptPendingDeliveryLocked(
+    paseo: PaseoApi,
+    rec: PendingDeliveryRecord,
+    itemDeliveryKeys: string[] = [],
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    if (this.outbox.hasDelivered(rec.deliveryId)) {
+      this.outbox.removePendingDelivery(rec.deliveryId);
+      this.clearDeliveryRetryTimer(rec.deliveryId);
+      return true;
+    }
+
+    const activeCoordId = await this.resolveCurrentCoordinatorId(
+      paseo,
+      rec.targetCoordinatorId,
+    );
+    const activeSnap = (
+      await paseo.agents
+        .ref(activeCoordId)
+        .refresh()
+        .catch(() => null)
+    )?.agent;
+    if (
+      !activeSnap ||
+      activeSnap.archivedAt ||
+      (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
+    ) {
+      this.outbox.removePendingDelivery(rec.deliveryId);
+      this.clearDeliveryRetryTimer(rec.deliveryId);
+      return false;
+    }
+
+    try {
+      await paseo.agents.ref(activeCoordId).send(rec.prompt, {
+        activeTurnBehavior: "queue",
+        messageId: rec.messageId,
+      });
+      this.clearDeliveryRetryTimer(rec.deliveryId);
+      const keysToMark = [
+        rec.deliveryId,
+        ...(rec.itemDeliveryKeys ?? []),
+        ...itemDeliveryKeys,
+      ];
+      this.outbox.markDelivered(keysToMark);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(
+        "[paseo-team] failed to deliver subagent result to coordinator (scheduled retry):",
+        err,
+      );
+      this.outbox.recordDeliveryFailure(rec.deliveryId, msg);
+      this.scheduleDeliveryRetry(paseo, rec.deliveryId);
+      return false;
+    }
+  }
+
+  private armBatchFlushTimer(batchKey: string, paseo: PaseoApi): void {
+    if (this.disposed || this.batchFlushTimers.has(batchKey)) return;
+    if (this.parallelWaitTimeoutMs <= 0) return;
+    const timer = setTimeout(() => {
+      this.batchFlushTimers.delete(batchKey);
+      if (this.disposed) return;
+      const batch = this.outbox.getBufferedBatch(batchKey);
+      if (!batch) return;
+      void this.withTreeLock(batch.treeKey, async () => {
+        if (this.disposed) return;
+        await this.flushBufferedBatchLocked(paseo, batchKey, "timeout");
+      }).catch(() => {});
+    }, this.parallelWaitTimeoutMs);
+    if (typeof timer.unref === "function") timer.unref();
+    this.batchFlushTimers.set(batchKey, timer);
+  }
+
+  private findHealthyParallelPeers(options: {
+    liveMap: Map<string, LiveAgentRecord>;
+    groupCoordIds: Set<string>;
+    excludeAgentIds: Set<string>;
+    role: string;
+    groupId?: string;
+  }): LiveAgentRecord[] {
+    const peers: LiveAgentRecord[] = [];
+    for (const rec of options.liveMap.values()) {
+      if (
+        options.excludeAgentIds.has(rec.id) ||
+        rec.background ||
+        rec.archivedAt ||
+        rec.handoffTo
+      ) {
+        continue;
+      }
+      if (!rec.parentAgentId || !options.groupCoordIds.has(rec.parentAgentId)) {
+        continue;
+      }
+      if (rec.status !== "running" && rec.status !== "initializing") {
+        continue;
+      }
+      if (options.groupId) {
+        if (rec.waveId === options.groupId) {
+          peers.push(rec);
+        }
+      } else {
+        if (rec.waveId) continue;
+        const peerRole =
+          inferTeamRole({ labels: rec.labels, title: rec.title }) ?? "subagent";
+        if (peerRole === options.role) {
+          peers.push(rec);
+        }
+      }
+    }
+    return peers;
+  }
+
+  private async reconcileBufferedBatches(
+    paseo: PaseoApi,
+    reason: "complete" | "urgent" | "timeout",
+  ): Promise<void> {
+    const batches = this.outbox.listBufferedBatches();
+    if (batches.length === 0) return;
+    const liveMap = await fetchLiveAgentMap(paseo);
+    for (const batch of batches) {
+      if (this.disposed) return;
+      await this.withTreeLock(batch.treeKey, async () => {
+        if (this.disposed) return;
+        const current = this.outbox.getBufferedBatch(batch.batchKey);
+        if (!current || current.items.length === 0) return;
+        const activeCoordId = await this.resolveCurrentCoordinatorId(
+          paseo,
+          current.parentId,
+          liveMap,
+        );
+        const groupCoordIds = this.collectGroupCoordinatorIds(
+          liveMap,
+          current.parentId,
+          activeCoordId,
+        );
+        const bufferedIds = new Set(current.items.map((i) => i.childAgentId));
+        const healthyPeers = this.findHealthyParallelPeers({
+          liveMap,
+          groupCoordIds,
+          excludeAgentIds: bufferedIds,
+          role: current.role,
+          groupId: current.groupId,
+        });
+        const createdMs = Date.parse(current.createdAt);
+        const timedOut =
+          Number.isFinite(createdMs) &&
+          this.parallelWaitTimeoutMs > 0 &&
+          this.now() - createdMs >= this.parallelWaitTimeoutMs;
+        if (healthyPeers.length === 0 || timedOut || reason === "urgent") {
+          await this.flushBufferedBatchLocked(
+            paseo,
+            current.batchKey,
+            timedOut ? "timeout" : reason,
+            liveMap,
+          );
+        } else {
+          this.armBatchFlushTimer(current.batchKey, paseo);
+        }
+      });
+    }
+  }
+
+  async flushBufferedBatchesForTree(
+    paseo: PaseoApi,
+    treeKey: string,
+    reason: "complete" | "urgent" | "timeout" = "urgent",
+  ): Promise<void> {
+    if (this.disposed) return;
+    const batches = this.outbox.listBufferedBatchesForTree(treeKey);
+    if (batches.length === 0) return;
+    await this.withTreeLock(treeKey, async () => {
+      if (this.disposed) return;
+      const liveMap = await fetchLiveAgentMap(paseo);
+      for (const batch of this.outbox.listBufferedBatchesForTree(treeKey)) {
+        await this.flushBufferedBatchLocked(
+          paseo,
+          batch.batchKey,
+          reason,
+          liveMap,
+        );
+      }
+    });
+  }
+
+  private collectGroupCoordinatorIds(
+    liveMap: Map<string, LiveAgentRecord>,
+    parentId: string,
+    activeCoordId: string,
+  ): Set<string> {
+    const groupId =
+      liveMap.get(activeCoordId)?.handoffGroup ??
+      liveMap.get(parentId)?.handoffGroup ??
+      parentId;
+    const groupCoordIds = new Set<string>([parentId, activeCoordId]);
+    for (const rec of liveMap.values()) {
+      if (rec.handoffGroup && rec.handoffGroup === groupId) {
+        groupCoordIds.add(rec.id);
+      }
+    }
+    return groupCoordIds;
+  }
+
+  private async flushBufferedBatchLocked(
+    paseo: PaseoApi,
+    batchKey: string,
+    flushReason: "complete" | "urgent" | "timeout",
+    existingLiveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<void> {
+    this.clearBatchFlushTimer(batchKey);
+    const batch: BufferedBatchState | undefined =
+      this.outbox.takeBufferedBatch(batchKey);
+    if (!batch || batch.items.length === 0) return;
+
+    const liveMap = existingLiveMap ?? (await fetchLiveAgentMap(paseo));
+    const activeCoordId = await this.resolveCurrentCoordinatorId(
+      paseo,
+      batch.parentId,
+      liveMap,
+    );
+    const activeSnap = (
+      await paseo.agents
+        .ref(activeCoordId)
+        .refresh()
+        .catch(() => null)
+    )?.agent;
+    if (
+      !activeSnap ||
+      activeSnap.archivedAt ||
+      (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
+    ) {
+      return;
+    }
+
+    const groupCoordIds = this.collectGroupCoordinatorIds(
+      liveMap,
+      batch.parentId,
+      activeCoordId,
+    );
+    const completedIds = new Set(batch.items.map((i) => i.childAgentId));
+    const remainingInFlightIds: string[] = [];
+    for (const rec of liveMap.values()) {
+      if (completedIds.has(rec.id) || rec.background || rec.archivedAt)
+        continue;
+      if (rec.parentAgentId && groupCoordIds.has(rec.parentAgentId)) {
+        if (
+          rec.status === "running" ||
+          rec.status === "initializing" ||
+          rec.status === "awaiting_permission"
+        ) {
+          remainingInFlightIds.push(rec.id);
+        }
+      }
+    }
+
+    const lang = detectPromptLanguage(
+      `${activeSnap.title ?? ""} ${batch.items.map((i) => `${i.title} ${i.summary}`).join(" ")}`,
+      "en",
+    );
+    const prompt =
+      batch.items.length === 1
+        ? buildBridgedSubagentResultPrompt({
+            childAgentId: batch.items[0].childAgentId,
+            role: batch.items[0].role,
+            title: batch.items[0].title,
+            outcomeKind: batch.items[0].outcomeKind,
+            summary: batch.items[0].summary,
+            remainingInFlightIds,
+            ...(batch.items[0].extraHint
+              ? { extraHint: batch.items[0].extraHint }
+              : {}),
+            coordinatorProvider: activeSnap.provider,
+            lang,
+          })
+        : buildMergedBatchResultPrompt({
+            members: batch.items.map((item) => ({
+              childAgentId: item.childAgentId,
+              role: item.role,
+              title: item.title,
+              outcomeKind: item.outcomeKind,
+              summary: item.summary,
+              verdict: item.verdict,
+              hasBlockingItems: item.hasBlockingItems,
+              ...(item.extraHint ? { extraHint: item.extraHint } : {}),
+            })),
+            remainingInFlightIds,
+            flushReason,
+            coordinatorProvider: activeSnap.provider,
+            lang,
+          });
+
+    const itemKeys = batch.items.map((i) => i.deliveryItemKey);
+    const deliveryId = this.makeDeliveryId(itemKeys);
+    const pendingRec: PendingDeliveryRecord = {
+      deliveryId,
+      messageId: `paseo-team:delivery:${deliveryId}`,
+      itemDeliveryKeys: itemKeys,
+      treeKey: batch.treeKey,
+      targetCoordinatorId: activeCoordId,
+      prompt,
+      attempts: 0,
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    this.outbox.upsertPendingDelivery(pendingRec);
+    await this.attemptPendingDeliveryLocked(paseo, pendingRec, itemKeys);
   }
 
   private readFailoverConfig(): CoordinatorFailoverConfigDto {
@@ -643,22 +1071,45 @@ export class CoordinatorFailoverManager {
     outcome: PluginTurnOutcome,
     turnId: string | null,
     paseo: PaseoApi,
+    treeKey: string,
   ): Promise<void> {
     const parentId = extractParentAgentId(agent);
     if (!parentId || agent.background) return;
 
     const childMeta = asMetadataRecord(agent.metadata);
     const isPluginDispatched = childMeta[TEAM_DISPATCHED_METADATA_KEY] === true;
-    if (isPluginDispatched && outcome.kind === "canceled") {
-      return;
-    }
-
     const liveMap = await fetchLiveAgentMap(paseo);
 
     const activeCoordId = isPluginDispatched
       ? await this.resolveCurrentCoordinatorId(paseo, parentId, liveMap)
       : await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap);
     if (!activeCoordId || activeCoordId === agent.id) return;
+
+    const childRec = liveMap.get(agent.id);
+    const role =
+      inferTeamRole({
+        labels: childRec?.labels,
+        title: agent.title,
+      }) ?? "subagent";
+    const groupLabel = childRec?.waveId?.trim() || undefined;
+    const batchKey =
+      isPluginDispatched &&
+      (groupLabel ||
+        role === "code-reviewer" ||
+        role === "plan-reviewer" ||
+        role === "developer")
+        ? groupLabel
+          ? `${treeKey}:group:${groupLabel}`
+          : `${treeKey}:role:${role}`
+        : null;
+
+    if (isPluginDispatched && outcome.kind === "canceled") {
+      // If canceled member had buffered parallel siblings waiting on it, flush them now.
+      if (batchKey && this.outbox.getBufferedBatch(batchKey)) {
+        await this.flushBufferedBatchLocked(paseo, batchKey, "urgent", liveMap);
+      }
+      return;
+    }
 
     const activeSnap = (
       await paseo.agents
@@ -668,8 +1119,8 @@ export class CoordinatorFailoverManager {
     )?.agent;
     if (
       !activeSnap ||
-      activeSnap.status === "closed" ||
-      activeSnap.archivedAt
+      activeSnap.archivedAt ||
+      (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
     ) {
       this.pendingBridgeChildren.delete(agent.id);
       return;
@@ -692,17 +1143,11 @@ export class CoordinatorFailoverManager {
       if (!isPendingBridge) return;
     }
 
-    const dedupeKey = `${agent.id}:${turnId ?? outcome.kind}:${this.now() >> 12}`;
-    const stableKey = turnId ? `${agent.id}:${turnId}` : dedupeKey;
-    if (this.bridgedTurns.has(stableKey)) return;
-    this.bridgedTurns.add(stableKey);
-    if (this.bridgedTurns.size > MAX_BRIDGED_DEDUPE_KEYS) {
-      const first = this.bridgedTurns.values().next().value;
-      if (first) this.bridgedTurns.delete(first);
-    }
+    const turnKey = turnId ?? `${outcome.kind}:${this.now() >> 12}`;
+    const itemDeliveryKey = `${agent.id}:${turnKey}`;
+    if (this.outbox.hasDelivered(itemDeliveryKey)) return;
 
-    // Consume one-shot bridge registration BEFORE sending so future rework turns
-    // dispatched by the new coordinator do not get double-notified.
+    // Consume one-shot legacy bridge registration before preparing message.
     this.pendingBridgeChildren.delete(agent.id);
     if (persistedBridgeIds.includes(agent.id)) {
       const remainingPersisted = persistedBridgeIds.filter(
@@ -723,28 +1168,127 @@ export class CoordinatorFailoverManager {
     const page = (await childHandle.timeline
       ?.refetch?.({ direction: "tail", limit: 8, wholeTurns: true })
       .catch(() => null)) as TimelinePageLike | null;
-    let summary = extractLatestAssistantSummary(
-      page,
-      MAX_BRIDGED_SUMMARY_CHARS,
-    );
-    if (!summary && outcome.kind === "failed") {
-      summary = truncateClean(
-        `Error: ${outcome.error.message}`,
-        MAX_BRIDGED_SUMMARY_CHARS,
-      );
+    let rawReply = extractLatestAssistantFullText(page);
+    if (!rawReply && outcome.kind === "failed") {
+      rawReply = `Error: ${outcome.error.message}`;
     }
 
-    // Find sibling subagents in the same handoff group still running
-    const groupId =
-      liveMap.get(activeCoordId)?.handoffGroup ??
-      liveMap.get(parentId)?.handoffGroup ??
-      parentId;
-    const groupCoordIds = new Set<string>([parentId, activeCoordId]);
-    for (const rec of liveMap.values()) {
-      if (rec.handoffGroup && rec.handoffGroup === groupId) {
-        groupCoordIds.add(rec.id);
+    const lang = detectPromptLanguage(
+      `${activeSnap.title ?? ""} ${agent.title ?? ""} ${rawReply.slice(0, 600)}`,
+      "en",
+    );
+
+    const formatted = formatSubagentDeliverySummary({
+      agentId: agent.id,
+      turnKey,
+      rawText: rawReply,
+      lang,
+      configDir: this.configDir,
+      nowMs: this.now(),
+      inlineMaxChars: this.inlineReplyMaxChars,
+    });
+
+    let extraHint: string | undefined;
+    if (
+      outcome.kind === "failed" &&
+      (role === "code-reviewer" || role === "plan-reviewer") &&
+      isQuotaFailureMessage(
+        `${formatted.summary} ${outcome.error?.message ?? ""}`.trim(),
+      )
+    ) {
+      extraHint = this.buildQuotaFallbackReviewerHint({
+        cwd: childRec?.cwd || agent.cwd || activeSnap.cwd || "",
+        role,
+        failedSlotRaw: childRec?.labels?.[TEAM_SLOT_LABEL_KEY],
+        failedProvider: childRec?.provider || agent.provider,
+        coordinatorMetadata: activeMeta,
+        coordinatorProvider: activeSnap.provider,
+        lang,
+      });
+    }
+
+    const groupCoordIds = this.collectGroupCoordinatorIds(
+      liveMap,
+      parentId,
+      activeCoordId,
+    );
+
+    const currentItem: BufferedBatchResult = {
+      deliveryItemKey: itemDeliveryKey,
+      childAgentId: agent.id,
+      role,
+      title: agent.title || role,
+      outcomeKind: outcome.kind,
+      summary: formatted.summary,
+      ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
+      verdict: formatted.verdict,
+      hasBlockingItems: formatted.hasBlockingItems,
+      ...(extraHint ? { extraHint } : {}),
+      completedAt: new Date(this.now()).toISOString(),
+    };
+
+    // Parallel fan-in: if healthy peer subagents in the same parallel batch are still
+    // running and this member finished cleanly without BLOCKED, persist & wait until all arrive.
+    if (batchKey) {
+      const existingBatch = this.outbox.getBufferedBatch(batchKey);
+      const alreadyDoneIds = new Set<string>([
+        agent.id,
+        ...(existingBatch?.items.map((i) => i.childAgentId) ?? []),
+      ]);
+      const healthyPeers = this.findHealthyParallelPeers({
+        liveMap,
+        groupCoordIds,
+        excludeAgentIds: alreadyDoneIds,
+        role,
+        groupId: groupLabel,
+      });
+
+      const canHoldForPeers =
+        outcome.kind === "completed" &&
+        formatted.verdict !== "BLOCKED" &&
+        healthyPeers.length > 0;
+
+      if (canHoldForPeers) {
+        this.outbox.addBufferedItem(
+          {
+            batchKey,
+            treeKey,
+            parentId,
+            role,
+            ...(groupLabel ? { groupId: groupLabel } : {}),
+          },
+          currentItem,
+        );
+        this.armBatchFlushTimer(batchKey, paseo);
+        return;
+      }
+
+      // Ready to flush: combine any previously buffered siblings with this finishing member.
+      if (existingBatch && existingBatch.items.length > 0) {
+        this.outbox.addBufferedItem(
+          {
+            batchKey,
+            treeKey,
+            parentId,
+            role,
+            ...(groupLabel ? { groupId: groupLabel } : {}),
+          },
+          currentItem,
+        );
+        const flushReason =
+          outcome.kind !== "completed" || formatted.verdict === "BLOCKED"
+            ? "urgent"
+            : "complete";
+        await this.flushBufferedBatchLocked(
+          paseo,
+          batchKey,
+          flushReason,
+          liveMap,
+        );
+        return;
       }
     }
+
     const remainingInFlightIds: string[] = [];
     for (const rec of liveMap.values()) {
       if (rec.id === agent.id || rec.background || rec.archivedAt) continue;
@@ -759,53 +1303,33 @@ export class CoordinatorFailoverManager {
       }
     }
 
-    const childRec = liveMap.get(agent.id);
-    const role =
-      inferTeamRole({
-        labels: childRec?.labels,
-        title: agent.title,
-      }) ?? "subagent";
-    const lang = detectPromptLanguage(
-      `${activeSnap.title ?? ""} ${agent.title ?? ""} ${summary}`,
-      "en",
-    );
-
-    let extraHint: string | undefined;
-    if (
-      outcome.kind === "failed" &&
-      (role === "code-reviewer" || role === "plan-reviewer") &&
-      isQuotaFailureMessage(`${summary} ${outcome.error?.message ?? ""}`.trim())
-    ) {
-      extraHint = this.buildQuotaFallbackReviewerHint({
-        cwd: childRec?.cwd || agent.cwd || activeSnap.cwd || "",
-        role,
-        failedSlotRaw: childRec?.labels?.[TEAM_SLOT_LABEL_KEY],
-        failedProvider: childRec?.provider || agent.provider,
-        coordinatorMetadata: activeMeta,
-        lang,
-      });
-    }
-
     const prompt = buildBridgedSubagentResultPrompt({
       childAgentId: agent.id,
       role,
       title: agent.title || role,
       outcomeKind: outcome.kind,
-      summary,
+      summary: formatted.summary,
       remainingInFlightIds,
       ...(extraHint ? { extraHint } : {}),
+      coordinatorProvider: activeSnap.provider,
       lang,
     });
 
-    await paseo.agents
-      .ref(activeCoordId)
-      .send(prompt, { activeTurnBehavior: "queue" })
-      .catch((err) => {
-        console.error(
-          "[paseo-team] failed to bridge subagent result to new coordinator:",
-          err,
-        );
-      });
+    const deliveryId = this.makeDeliveryId([itemDeliveryKey]);
+    const pendingRec: PendingDeliveryRecord = {
+      deliveryId,
+      messageId: `paseo-team:delivery:${deliveryId}`,
+      itemDeliveryKeys: [itemDeliveryKey],
+      treeKey,
+      targetCoordinatorId: activeCoordId,
+      prompt,
+      attempts: 0,
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    this.outbox.upsertPendingDelivery(pendingRec);
+    await this.attemptPendingDeliveryLocked(paseo, pendingRec, [
+      itemDeliveryKey,
+    ]);
   }
 
   /**
@@ -822,6 +1346,10 @@ export class CoordinatorFailoverManager {
     paseo: PaseoApi,
   ): Promise<void> {
     if (this.disposed) return;
+    if (!this.recoveredOutbox) {
+      this.recoveredOutbox = true;
+      void this.flushPendingDeliveries(paseo).catch(() => {});
+    }
     const { agent } = event;
     if (agent.background) return;
 
@@ -855,7 +1383,13 @@ export class CoordinatorFailoverManager {
         treeKey,
       );
       if (handledByFailover) return;
-      await this.maybeBridgeSubagentCompletion(agent, outcome, turnId, paseo);
+      await this.maybeBridgeSubagentCompletion(
+        agent,
+        outcome,
+        turnId,
+        paseo,
+        treeKey,
+      );
       return;
     }
 
@@ -1253,6 +1787,7 @@ export class CoordinatorFailoverManager {
     failedSlotRaw?: string;
     failedProvider?: string;
     coordinatorMetadata?: Record<string, unknown>;
+    coordinatorProvider?: string | null;
     lang: UiLanguage;
   }): string | undefined {
     try {
@@ -1282,12 +1817,16 @@ export class CoordinatorFailoverManager {
         alternatives.push({ slot: idx + 1, model });
       });
       if (alternatives.length === 0) return undefined;
+      const dispatchTool = formatPaseoToolName(
+        "paseo_team_dispatch",
+        options.coordinatorProvider,
+      );
       const formatted = alternatives
         .map((a) => `slot=${a.slot} · \`${a.model}\``)
         .join(options.lang === "zh" ? "、" : ", ");
       return options.lang === "zh"
-        ? `提示：当前未自动切换备用模型；可直接用 \`paseo_team_dispatch\` 改派花名册中其他审查员（${formatted}），无需再查花名册。`
-        : `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`paseo_team_dispatch\` (${formatted}) without querying the roster again.`;
+        ? `提示：当前未自动切换备用模型；可直接用 \`${dispatchTool}\` 改派花名册中其他审查员（${formatted}），无需再查花名册。`
+        : `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`${dispatchTool}\` (${formatted}) without querying the roster again.`;
     } catch {
       return undefined;
     }
@@ -1564,6 +2103,7 @@ export class CoordinatorFailoverManager {
           oldModel: fromModel,
           newModel: launch.provider,
           ...(scopeLabel ? { scopeLabel } : {}),
+          coordinatorProvider: activeCoordSnap.provider,
           lang,
         });
         await paseo.agents
@@ -2071,6 +2611,7 @@ export class CoordinatorFailoverManager {
         recentTranscript: excerpts,
         preservedSubagents,
         inFlightSubagentIds,
+        targetProvider: launch.provider,
         lang,
       });
 
@@ -2490,13 +3031,20 @@ export class CoordinatorFailoverManager {
     for (const state of this.waitStates.values()) {
       if (state.timer) clearTimeout(state.timer);
     }
+    for (const timer of this.batchFlushTimers.values()) {
+      clearTimeout(timer);
+    }
+    for (const timer of this.deliveryRetryTimers.values()) {
+      clearTimeout(timer);
+    }
     this.waitStates.clear();
+    this.batchFlushTimers.clear();
+    this.deliveryRetryTimers.clear();
     this.recoverySnapshots.clear();
     this.inFlightHandoffs.clear();
     this.handedOffTo.clear();
     this.pendingBridgeChildren.clear();
     this.providerCooldownUntil.clear();
-    this.bridgedTurns.clear();
     this.handledNotices.clear();
     this.treeLocks.clear();
   }

@@ -1,12 +1,30 @@
 import type { UiLanguage } from "../shared/i18n.ts";
+import {
+  formatPaseoToolName,
+  formatProviderToolAliasNote,
+} from "./tool-names.ts";
+
+/**
+ * Builds the tiny static hint attached once on normal top-level chats so direct
+ * `/paseo-team` messages know the exact provider-exposed roster & dispatch tools.
+ */
+export function buildCoordinatorRosterHint(provider?: string | null): string {
+  const rosterTool = formatPaseoToolName("paseo_team_roster", provider);
+  const dispatchTool = formatPaseoToolName("paseo_team_dispatch", provider);
+  const aliasNote = formatProviderToolAliasNote(
+    "paseo_team_dispatch",
+    provider,
+    "en",
+  );
+  return `Paseo Team: if a user message starts with \`/paseo-team\` (without a \`[Team 任务启动]\` / \`[Team Kickoff]\` block), call the read-only \`${rosterTool}\` tool first to fetch the configured role models and team protocol, then dispatch members via \`${dispatchTool}\`${aliasNote} — never edit repository files directly or claim \`/paseo-team\` is uninstalled.`;
+}
 
 /**
  * Tiny static hint attached once on normal top-level chats so direct `/paseo-team`
  * messages (e.g. with attachments or cross-worktree spawns) know to read the
  * configured team roster via the read-only `paseo_team_roster` tool.
  */
-export const COORDINATOR_ROSTER_HINT =
-  "Paseo Team: if a user message starts with `/paseo-team` (without a `[Team 任务启动]` / `[Team Kickoff]` block), call the read-only `paseo_team_roster` tool first to fetch the configured role models and team protocol, then dispatch members via `paseo_team_dispatch` — never edit repository files directly or claim `/paseo-team` is uninstalled.";
+export const COORDINATOR_ROSTER_HINT = buildCoordinatorRosterHint();
 
 export function buildCoordinatorTeamGuide(options: {
   teamName: string;
@@ -14,9 +32,26 @@ export function buildCoordinatorTeamGuide(options: {
   unsetRoles?: string[];
   userConstraints?: string[];
   autoFailoverEnabled?: boolean;
+  provider?: string | null;
   lang?: UiLanguage;
 }): string {
   const lang = options.lang ?? "en";
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options.provider,
+  );
+  const rosterTool = formatPaseoToolName("paseo_team_roster", options.provider);
+  const activityTool = formatPaseoToolName(
+    "get_agent_activity",
+    options.provider,
+  );
+  const createTool = formatPaseoToolName("create_agent", options.provider);
+  const sendTool = formatPaseoToolName("send_agent_prompt", options.provider);
+  const aliasNote = formatProviderToolAliasNote(
+    "paseo_team_dispatch",
+    options.provider,
+    lang,
+  );
   if (options.unsetRoles && options.unsetRoles.length > 0) {
     return lang === "zh"
       ? `Paseo Team 预设「${options.teamName}」还有角色未选择模型：${options.unsetRoles.join("、")}。请先提醒用户在 Paseo 侧边栏「团队 → 配置」（或运行 \`/paseo-team setup\`）为这些角色选好模型，不要自己直接改业务代码。`
@@ -47,15 +82,15 @@ export function buildCoordinatorTeamGuide(options: {
       "",
       "### 核心规则",
       "- **主控定目标和验收标准，不替开发写实现细节**：负责问清需求、拆分任务、写明核心底线与不做什么（Non-Goals）、派发子会话、裁决审查意见并向用户汇报。**严禁主控直接修改仓库业务代码**，也**不要在未通读源码时写行级伪代码绑死 Developer**；派发简报保持精炼，不要把长篇方案或大段代码全量手抄成几千字的巨型指令（只读验证可用轻量命令或 `/tmp` 临时脚本，用完清理并停掉临时进程，保持 `git status` 干净）。**主控不重复跑测试套件**：以 Developer 报告的命令、通过数和 `git diff --stat` 为准，仅在报告缺失或与改动不符时让其补跑。",
-      "- **共用当前工作区**：`paseo_team_dispatch` 会直接在当前 Paseo 工作区创建子会话。严禁子会话自建 `.worktrees`、切分支，或在未经用户明确要求时执行 `git commit` / `git merge` / `git push`。",
-      '- **拆分任务（独立模块并行，耦合文件分步）**：① **并行开发**：改动落在互不重叠的文件模块（或用户要求并行）时，同轮并发调用 `paseo_team_dispatch`（传各自 `scope:"<模块>"` 和同一分组 `group:"dev-1"`），写明允许修改的文件白名单；**并行开发各自只跑自己模块的定向检查，不要并发抢占共享编译槽（如 `cargo`）、端口或全局测试**，全做完后复用其中 1 位跑全量检查（涉及热路径、性能或跨进程改动时，收口前补跑系统级或基准回归验证）。② **分步推进**：多项改动集中在同一批耦合文件时，拆成 2–3 个小任务逐个完成「开发 → 审查」，每步通过后再用原 `agentId` 复用同一个 Developer 做下一项。`group` 仅作内部工具分组标签，**面向用户汇报或起标题时直接用具体功能名或步骤名（如「第一步：……」）**。返工统一用 `agentId`（完整 ID 或 6 位以上唯一前缀）复用原 Developer，只给核实过的真问题和复现路径，由 Developer 结合源码选择最简洁修法。',
+      `- **共用当前工作区**：\`${dispatchTool}\`${aliasNote} 会直接在当前 Paseo 工作区创建子会话。严禁子会话自建 \`.worktrees\`、切分支，或在未经用户明确要求时执行 \`git commit\` / \`git merge\` / \`git push\`。`,
+      `- **拆分任务（独立模块并行，耦合文件分步）**：① **并行开发**：改动落在互不重叠的文件模块（或用户要求并行）时，同轮并发调用 \`${dispatchTool}\`（传各自 \`scope:"<模块>"\` 和同一分组 \`group:"dev-1"\`），写明允许修改的文件白名单；**并行开发各自只跑自己模块的定向检查，不要并发抢占共享编译槽（如 \`cargo\`）、端口或全局测试**，全做完后复用其中 1 位跑全量检查（涉及热路径、性能或跨进程改动时，收口前补跑系统级或基准回归验证）。② **分步推进**：多项改动集中在同一批耦合文件时，拆成 2–3 个小任务逐个完成「开发 → 审查」，每步通过后再用原 \`agentId\` 复用同一个 Developer 做下一项。\`group\` 仅作内部工具分组标签，**面向用户汇报或起标题时直接用具体功能名或步骤名（如「第一步：……」）**。返工统一用 \`agentId\`（完整 ID 或 6 位以上唯一前缀）复用原 Developer，只给核实过的真问题和复现路径，由 Developer 结合源码选择最简洁修法。`,
       "- **按需请专家（Expert）**：普通单模块或已拆小的任务跳过方案阶段，直接把验收标准派给 Developer。仅当涉及**跨模块改造、核心存储/接口协议变更、根因不明**或用户明确要求（如「用专家」「方案审查」）时，才先派 **Expert** 读源码定模块边界和接口方案，再并行派方案审查员检查硬伤和能否简化，通过后再交 Developer 实现。需求有歧义先问用户；不默认加用户没要的衍生功能（确有必要时合并一次提问让用户选）。",
-      "- **控上下文、审查人数与实用裁决**：子会话回传已带摘要时不重复调用 `get_agent_activity` 拉整段日志；收口核验看 `git diff --stat` 或争议片段即可。Developer 检查通过后并行派发代码审查员独立全量审查（极小单文件微调或用户免审可跳过）。配置超过 2 位审查员时，**常规任务默认只派前 2 位（`slot=1`、`slot=2`）**；仅复杂/高风险或用户说「全员评审」才追加 `#3` 及以后（方案审查同理）；中途改人数可调 `paseo_team_roster`。**裁决原则（理论上能凑出问题 ≠ 必须拦住）**：优先采纳多人共指的问题，以及正常使用或常见异常下的功能出错、数据丢失损坏、永久泄漏/死锁、真实安全漏洞或 <=10 行能顺手修净的隐患；单人提出的极端罕见连环巧合，或为了兜住极小概率边缘情况要加一堆状态位/复杂补偿逻辑（改动引入新 Bug 的风险高于原问题）的意见，**直接降级为 `advice:` 保持简洁，必要时补一行注释后直接收口**。",
+      `- **控上下文、审查人数与实用裁决**：子会话回传已带摘要时不重复调用 \`${activityTool}\` 拉整段日志；收口核验看 \`git diff --stat\` 或争议片段即可。Developer 检查通过后并行派发代码审查员独立全量审查（极小单文件微调或用户免审可跳过）。配置超过 2 位审查员时，**常规任务默认只派前 2 位（\`slot=1\`、\`slot=2\`）**；仅复杂/高风险或用户说「全员评审」才追加 \`#3\` 及以后（方案审查同理）；中途改人数可调 \`${rosterTool}\`。**裁决原则（理论上能凑出问题 ≠ 必须拦住）**：优先采纳多人共指的问题，以及正常使用或常见异常下的功能出错、数据丢失损坏、永久泄漏/死锁、真实安全漏洞或 <=10 行能顺手修净的隐患；单人提出的极端罕见连环巧合，或为了兜住极小概率边缘情况要加一堆状态位/复杂补偿逻辑（改动引入新 Bug 的风险高于原问题）的意见，**直接降级为 \`advice:\` 保持简洁，必要时补一行注释后直接收口**。`,
       "- **最多审 2 轮，仍不收敛请专家换思路**：方案审查和代码审查每一步各自最多 **2 轮**（R1 + 1 轮复审 R2；**R1 已 `APPROVE` 的审查员在局部返工 R2 中严禁重派**，只有推翻重做跨模块结构时才重审；R2 只查被采纳的 R1 阻塞项是否修好以及有无新回归）。2 轮后若核心已稳（如多数已 `APPROVE`）、只剩极端边缘项，直接降为 `advice:` 收口并注明已知边界，**不要机械重来**；仅当 R2 后仍有**核心需求或常见路径硬伤**时，**不要打第 3 轮补丁**：派 **Expert**（已有则复用原会话）结合完整源码和两轮阻塞项找共同根因，按 **① 核对需求本意 → ② 取舍非核心边缘复杂度 → ③ 调整分层/统一数据来源（让整类问题自然消失） → ④ 重构结构** 寻找更简根治方案。**只有新方案更简单（状态更少、分支更薄、不加复杂补偿机制）且保住用户核心目标时，无需问用户，直接自动推进**（方案审查 → Developer 实现 → 代码审查）；凡是为了兜住边缘角落必须明显加复杂，或涉及 ① 需求冲突、② 要砍掉用户明确要的功能，**严禁擅自上重型方案**，5 行内把「推荐的精简方案」与「全兜底重型方案（写清复杂度代价）」交用户决定。每个任务全局最多重想 1 次；再审 2 轮仍不收敛就停下交用户拍板。",
-      `- **额度限制与异步回传**：${quotaRule}**统一调用 \`paseo_team_dispatch\` 创建或复用成员**（模型、模式与标签由插件自动填充；严禁调用原生 \`create_agent\` 或 \`send_agent_prompt\` 派团队任务），派发后立刻结束本轮等待 \`[Team 子会话回传]\` 通知，不要轮询。子会话运行中不要往其 \`agentId\` 排队发新任务：先记下告知用户，等回传核验后再派。`,
+      `- **额度限制与异步回传**：${quotaRule}**统一调用 \`${dispatchTool}\` 创建或复用成员**（模型、模式与标签由插件自动填充；严禁调用原生 \`${createTool}\` 或 \`${sendTool}\` 派团队任务），派发后立刻结束本轮等待 \`[Team 子会话回传]\` 通知，不要轮询。子会话运行中不要往其 \`agentId\` 排队发新任务：先记下告知用户，等回传核验后再派。`,
       ...constraintBlock,
       "",
-      "### 成员花名册（统一调用 `paseo_team_dispatch` 派发，模型与标签由插件自动填充）",
+      `### 成员花名册（统一调用 \`${dispatchTool}\` 派发，模型与标签由插件自动填充）`,
       ...options.rosterLines,
     ].join("\n");
   }
@@ -70,15 +105,15 @@ export function buildCoordinatorTeamGuide(options: {
     "",
     "### Core Rules",
     "- **Coordinator owns goals and acceptance criteria, not line-by-line coding**: clarify requirements, split tasks, define must-hold requirements and clear Non-Goals, dispatch subagents, adjudicate review findings, and report to the user. **Never modify repository product code yourself**, and **never bind Developer with line-by-line pseudocode drafted without reading full source**; keep dispatch briefs concise rather than re-copying huge plans or code blocks into multi-thousand-character prompts (for read-only checks use lightweight commands or temporary `/tmp` scripts and clean them up so `git status` stays clean). **Never re-run test suites yourself**: rely on Developer's reported commands, pass counts, and `git diff --stat`; ask Developer to re-run only if the report is missing or contradicts the diff.",
-    "- **Work directly in the current workspace**: `paseo_team_dispatch` places subagents in this Paseo workspace. Never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested by the user.",
-    '- **Split work cleanly (parallel modules or sequential steps)**: (1) **Parallel modules**: when work cleanly splits into 2+ modules with **disjoint editable files** (or when requested), call `paseo_team_dispatch` concurrently in the same turn (passing `scope:"<module>"` and shared `group:"dev-1"`) with explicit file allowlists; **each parallel Developer runs only its own module\'s targeted checks and must not contend for shared build slots (e.g. `cargo`), ports, or full-repo suites**; once done, reuse one Developer for full checks (and add an end-to-end or benchmark regression check when hot paths, performance, or cross-process flows are touched). (2) **Sequential steps**: when multiple changes touch the **same coupled files**, break them into 2–3 small cohesive steps, finishing `Developer → Code Review` for each step before reusing the same Developer via `agentId` for the next. Treat `group` strictly as an internal grouping ID — **when talking to the user or writing titles, name the concrete feature or step directly**. For rework, reuse the matching Developer via `agentId` (full ID or unique 6+ char prefix) with verified failure paths so Developer chooses the cleanest fix.',
+    `- **Work directly in the current workspace**: \`${dispatchTool}\`${aliasNote} places subagents in this Paseo workspace. Never create \`.worktrees\`, switch Git branches, or run \`git commit\` / \`git merge\` / \`git push\` unless explicitly requested by the user.`,
+    `- **Split work cleanly (parallel modules or sequential steps)**: (1) **Parallel modules**: when work cleanly splits into 2+ modules with **disjoint editable files** (or when requested), call \`${dispatchTool}\` concurrently in the same turn (passing \`scope:"<module>"\` and shared \`group:"dev-1"\`) with explicit file allowlists; **each parallel Developer runs only its own module's targeted checks and must not contend for shared build slots (e.g. \`cargo\`), ports, or full-repo suites**; once done, reuse one Developer for full checks (and add an end-to-end or benchmark regression check when hot paths, performance, or cross-process flows are touched). (2) **Sequential steps**: when multiple changes touch the **same coupled files**, break them into 2–3 small cohesive steps, finishing \`Developer → Code Review\` for each step before reusing the same Developer via \`agentId\` for the next. Treat \`group\` strictly as an internal grouping ID — **when talking to the user or writing titles, name the concrete feature or step directly**. For rework, reuse the matching Developer via \`agentId\` (full ID or unique 6+ char prefix) with verified failure paths so Developer chooses the cleanest fix.`,
     "- **On-demand or explicit Expert**: skip up-front planning for ordinary single-module or small-step tasks and dispatch Developer directly with acceptance criteria. Dispatch **Expert** first only for **cross-module refactors, core storage/API/protocol changes, unclear root causes**, or explicit user request (`use expert`, `plan review`), so Expert reads source and defines boundaries/contracts, followed by parallel Plan Reviewers checking flaws and simplification opportunities before Developer implements. Clarify ambiguities first; do not add unrequested scope creep.",
-    "- **Context discipline, reviewer scaling & pragmatic adjudication**: when `[Team Subagent Result]` already carries a summary, do not re-fetch full `get_agent_activity` logs; verify at wrap-up with `git diff --stat` or small hunks. Once Developer's checks pass, dispatch Code Reviewers in parallel (skip only for tiny single-file tweaks or explicit waiver). With more than 2 reviewers configured, **default to dispatching only the first 2 (`slot=1`, `slot=2`)**; add `#3+` only for complex/high-risk tasks or explicit `all reviewers` requests (same for plan review); call `paseo_team_roster` if counts change mid-task. **Adjudicate by `theoretically possible != must block`**: prioritize multi-reviewer consensus defects, broken behavior/data loss/permanent leaks or deadlocks/real security flaws on normal or common failure paths, and <=10-line clean fixes; when a lone reviewer flags rare multi-fault coincidences or asks for extra state flags/complex compensation logic (where fix risk exceeds real runtime risk), **downgrade to `advice:`, keep the code simple, note the boundary if helpful, and wrap up**.",
+    `- **Context discipline, reviewer scaling & pragmatic adjudication**: when \`[Team Subagent Result]\` already carries a summary, do not re-fetch full \`${activityTool}\` logs; verify at wrap-up with \`git diff --stat\` or small hunks. Once Developer's checks pass, dispatch Code Reviewers in parallel (skip only for tiny single-file tweaks or explicit waiver). With more than 2 reviewers configured, **default to dispatching only the first 2 (\`slot=1\`, \`slot=2\`)**; add \`#3+\` only for complex/high-risk tasks or explicit \`all reviewers\` requests (same for plan review); call \`${rosterTool}\` if counts change mid-task. **Adjudicate by \`theoretically possible != must block\`**: prioritize multi-reviewer consensus defects, broken behavior/data loss/permanent leaks or deadlocks/real security flaws on normal or common failure paths, and <=10-line clean fixes; when a lone reviewer flags rare multi-fault coincidences or asks for extra state flags/complex compensation logic (where fix risk exceeds real runtime risk), **downgrade to \`advice:\`, keep the code simple, note the boundary if helpful, and wrap up**.`,
     "- **Cap reviews at 2 rounds; call Expert to rethink if still blocked**: max **2 rounds** per stage per step (R1 + 1 revision R2; **do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes** unless cross-module structure was redesigned; R2 checks only adopted R1 blocker fixes and new regressions). After R2, if core behavior is solid and only rare edge items remain, downgrade them to `advice:` and wrap up — **do not loop mechanically**. Only when real core-requirement or common-path blockers remain after R2, **stop patching**: dispatch **Expert** (reusing its session if active) to find the shared root cause in order: (1) **reconfirm requirements**; (2) **trim non-core edge complexity**; (3) **fix layering / single source of truth** so the whole bug class disappears; (4) **refactor structure**. **Auto-proceed without asking only when the new design is strictly simpler (fewer states, thinner branches, no complex compensation machinery) while preserving the user's core goal** (plan review → Developer → code review); whenever covering tail edges requires notable complexity, or involves (1) conflicting requirements or (2) cutting a requested feature, **never ship a heavy design silently** — ask the user in <=5 lines comparing the **recommended simple scoped option** vs. the **heavy full-coverage option (stating its cost)**. Run this rethink **at most once** per task; if still unresolved after 2 rounds, stop and hand the options to the user.",
-    `- **Usage limits & unified async callbacks**: ${quotaRuleEn} **Always dispatch or reuse team members via \`paseo_team_dispatch\`** (model, mode, and labels are filled automatically; never call native \`create_agent\` or \`send_agent_prompt\` for team tasks), and end your turn immediately to wait for \`[Team Subagent Result]\` without polling. While a subagent is running, do not queue a new task onto its \`agentId\`: note it for the user and dispatch after its report arrives.`,
+    `- **Usage limits & unified async callbacks**: ${quotaRuleEn} **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks), and end your turn immediately to wait for \`[Team Subagent Result]\` without polling. While a subagent is running, do not queue a new task onto its \`agentId\`: note it for the user and dispatch after its report arrives.`,
     ...constraintBlock,
     "",
-    "### Team Roster (dispatch via `paseo_team_dispatch`; model & labels are filled automatically)",
+    `### Team Roster (dispatch via \`${dispatchTool}\`; model & labels are filled automatically)`,
     ...options.rosterLines,
   ].join("\n");
 }
@@ -89,6 +124,7 @@ export function buildKickoffPrompt(options: {
   rosterLines: string[];
   userConstraints?: string[];
   autoFailoverEnabled?: boolean;
+  provider?: string | null;
   lang?: UiLanguage;
 }): string {
   const lang = options.lang ?? "en";
@@ -97,6 +133,7 @@ export function buildKickoffPrompt(options: {
     rosterLines: options.rosterLines,
     userConstraints: options.userConstraints,
     autoFailoverEnabled: options.autoFailoverEnabled,
+    provider: options.provider,
     lang,
   });
 
@@ -306,23 +343,28 @@ export function buildCoordinatorSubagentSwappedNotice(options: {
   oldModel: string;
   newModel: string;
   scopeLabel?: string;
+  coordinatorProvider?: string | null;
   lang?: UiLanguage;
 }): string {
   const zh = (options.lang ?? "en") === "zh";
   const isDeveloper = options.role === "developer";
   const scopePart = options.scopeLabel ? `（${options.scopeLabel}）` : "";
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options.coordinatorProvider,
+  );
   if (zh) {
     return [
       `[Team 自动切换备用模型] 原 ${options.role}${scopePart} \`${options.oldAgentId}\`（${options.oldModel}）因触发 5h/配额限额已自动切换到备用模型 \`${options.newModel}\`（新会话 \`${options.newAgentId}\`）。`,
       isDeveloper
-        ? `- 请勿手动重派；等待 \`${options.newAgentId}\` 回传结果，后续该模块返工请改用 \`paseo_team_dispatch\` 传入 \`agentId: "${options.newAgentId}"\`。`
+        ? `- 请勿手动重派；等待 \`${options.newAgentId}\` 回传结果，后续该模块返工请改用 \`${dispatchTool}\` 传入 \`agentId: "${options.newAgentId}"\`。`
         : `- 请勿手动重派；直接等待 \`${options.newAgentId}\` 回传结果即可。`,
     ].join("\n");
   }
   return [
     `[Team Auto Backup Switch] Previous ${options.role}${options.scopeLabel ? ` (${options.scopeLabel})` : ""} \`${options.oldAgentId}\` (${options.oldModel}) hit a 5h/usage limit and was automatically switched to \`${options.newModel}\` (new session \`${options.newAgentId}\`).`,
     isDeveloper
-      ? `- Do NOT manually re-dispatch; wait for \`${options.newAgentId}\` to finish and direct any future rework for this module to \`paseo_team_dispatch\` with \`agentId: "${options.newAgentId}"\`.`
+      ? `- Do NOT manually re-dispatch; wait for \`${options.newAgentId}\` to finish and direct any future rework for this module to \`${dispatchTool}\` with \`agentId: "${options.newAgentId}"\`.`
       : `- Do NOT manually re-dispatch; simply wait for \`${options.newAgentId}\` to complete.`,
   ].join("\n");
 }
@@ -365,6 +407,47 @@ export function buildCoordinatorSubagentPermissionNotice(options: {
   ].join("\n");
 }
 
+export function buildCoordinatorSubagentQuestionNotice(options: {
+  role: string;
+  agentId: string;
+  title: string;
+  requestId: string;
+  inputJson: string;
+  coordinatorProvider?: string | null;
+  lang?: UiLanguage;
+}): string {
+  const zh = (options.lang ?? "en") === "zh";
+  const answerTool = formatPaseoToolName(
+    "respond_to_permission",
+    options.coordinatorProvider,
+  );
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options.coordinatorProvider,
+  );
+  const aliasNote = formatProviderToolAliasNote(
+    "respond_to_permission",
+    options.coordinatorProvider,
+    options.lang ?? "en",
+  );
+
+  if (zh) {
+    return [
+      `[Team 子会话提问] \`${options.agentId}\`（${options.role} · ${options.title}）发起了正式提问（requestId: \`${options.requestId}\`）：`,
+      options.inputJson,
+      `- 仅在用户既有授权范围内裁决：请调用 \`${answerTool}\`${aliasNote}，传 \`agentId: "${options.agentId}"\`、\`requestId: "${options.requestId}"\`、\`response: { behavior: "allow", updatedInput: { answers: { "<问题 header>": "<裁决答案>" } } }\` 正式回答并关闭原问题卡。`,
+      `- 不要改用 \`${dispatchTool}\` 或普通消息发送裁决（否则原问题卡不会关闭）；若该问题已由用户回答则直接停止，不再补发；若需要用户拍板，请直接询问用户。`,
+    ].join("\n");
+  }
+
+  return [
+    `[Team Subagent Question] \`${options.agentId}\` (${options.role} · ${options.title}) raised a formal question (requestId: \`${options.requestId}\`):`,
+    options.inputJson,
+    `- Adjudicate only within existing user authorization: call \`${answerTool}\`${aliasNote} with \`agentId: "${options.agentId}"\`, \`requestId: "${options.requestId}"\`, and \`response: { behavior: "allow", updatedInput: { answers: { "<question header>": "<answer>" } } }\` to deliver the answer and close the question card.`,
+    `- Do NOT send an ordinary \`${dispatchTool}\` follow-up instead (it leaves the question pending); if the user already answered it, stop without re-sending; if it requires a user decision, ask the user directly.`,
+  ].join("\n");
+}
+
 export function buildCoordinatorHandoffPrompt(options: {
   fromAgentId: string;
   fromModel: string;
@@ -374,10 +457,15 @@ export function buildCoordinatorHandoffPrompt(options: {
   recentTranscript: string[];
   preservedSubagents: HandoffSubagentBrief[];
   inFlightSubagentIds: string[];
+  targetProvider?: string | null;
   lang?: UiLanguage;
 }): string {
   const lang = options.lang ?? "en";
   const zh = lang === "zh";
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options.targetProvider,
+  );
   const reasonLabel =
     options.reason === "quota"
       ? zh
@@ -443,7 +531,9 @@ export function buildCoordinatorHandoffPrompt(options: {
       "",
       "### 接管硬性规则（仅更换主控，保留原有 Developer / Reviewer）",
       "- 你现在是本工作区团队协作的**唯一活跃主控**，继续严格遵守系统提示词中的 Paseo Team 协议（严禁主控自己修改业务代码或跑测试套件）。",
-      "- **复用原班子会话**：下方列出的原有 Developer（含并行开发各模块） / Expert / Reviewer 会话全部有效。如需让 Developer 返工或向已有成员追问，**必须按对应模块使用 `paseo_team_dispatch` 传入其原 `agentId`**，不要重开重复的 Developer 会话。",
+      "- **复用原班子会话**：下方列出的原有 Developer（含并行开发各模块） / Expert / Reviewer 会话全部有效。如需让 Developer 返工或向已有成员追问，**必须按对应模块使用 `" +
+        dispatchTool +
+        "` 传入其原 `agentId`**，不要重开重复的 Developer 会话。",
       "- 已经给出 `APPROVE` 的 Reviewer 在局部定向返工 R2 中严禁重复派发（仅推翻重做跨模块核心结构时才重审）；仍在运行中的子会话等待插件自动回传结果，切勿重复创建。",
       "",
       "### 保留的原班子会话清单",
@@ -463,7 +553,9 @@ export function buildCoordinatorHandoffPrompt(options: {
     "",
     "### Takeover Rules (Coordinator-Only Switch; Preserve Existing Developer & Reviewers)",
     "- You are now the **sole active Coordinator** for this workspace. Follow the Paseo Team protocol in your system prompt (never edit product code or run test suites yourself).",
-    "- **Reuse existing subagent sessions**: all Developer (including parallel module Developers), Expert, and Reviewer sessions listed below remain live. For Developer rework or follow-ups, **call `paseo_team_dispatch` with the matching existing `agentId`** instead of creating a duplicate Developer.",
+    "- **Reuse existing subagent sessions**: all Developer (including parallel module Developers), Expert, and Reviewer sessions listed below remain live. For Developer rework or follow-ups, **call `" +
+      dispatchTool +
+      "` with the matching existing `agentId`** instead of creating a duplicate Developer.",
     "- Do NOT re-dispatch Reviewers that already `APPROVE`d in R1 for localized R2 fixes (re-review only if cross-module structure was redesigned); wait for in-flight subagents to finish rather than duplicating them.",
     "",
     "### Preserved Subagent Roster",
@@ -483,9 +575,14 @@ export function buildBridgedSubagentResultPrompt(options: {
   summary: string;
   remainingInFlightIds: string[];
   extraHint?: string;
+  coordinatorProvider?: string | null;
   lang?: UiLanguage;
 }): string {
   const zh = (options.lang ?? "en") === "zh";
+  const activityTool = formatPaseoToolName(
+    "get_agent_activity",
+    options.coordinatorProvider,
+  );
   const statusText =
     options.outcomeKind === "completed"
       ? zh
@@ -521,7 +618,7 @@ export function buildBridgedSubagentResultPrompt(options: {
       `[Team 子会话回传] \`${options.childAgentId}\`（${options.role} · ${options.title}）${statusText}`,
       "",
       options.summary ||
-        "（该子会话未输出文本摘要，如有需要可调用 `get_agent_activity` 查看。）",
+        `（该子会话未输出文本摘要，如有需要可调用 \`${activityTool}\` 查看。）`,
       extraLine,
       remainingLine,
     ]
@@ -533,10 +630,117 @@ export function buildBridgedSubagentResultPrompt(options: {
     `[Team Subagent Result] \`${options.childAgentId}\` (${options.role} · ${options.title}) ${statusText}`,
     "",
     options.summary ||
-      "(No text summary returned; call `get_agent_activity` if needed.)",
+      `(No text summary returned; call \`${activityTool}\` if needed.)`,
     extraLine,
     remainingLine,
   ]
     .filter(Boolean)
     .join("\n");
+}
+
+export interface MergedBatchMemberEntry {
+  childAgentId: string;
+  role: string;
+  title: string;
+  outcomeKind: "completed" | "failed" | "canceled";
+  summary: string;
+  verdict?: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  hasBlockingItems?: boolean;
+  extraHint?: string;
+}
+
+export function buildMergedBatchResultPrompt(options: {
+  members: MergedBatchMemberEntry[];
+  remainingInFlightIds: string[];
+  flushReason?: "complete" | "urgent" | "timeout";
+  coordinatorProvider?: string | null;
+  lang?: UiLanguage;
+}): string {
+  const zh = (options.lang ?? "en") === "zh";
+  const activityTool = formatPaseoToolName(
+    "get_agent_activity",
+    options.coordinatorProvider,
+  );
+  const allReviewers =
+    options.members.length > 0 &&
+    options.members.every(
+      (m) => m.role === "code-reviewer" || m.role === "plan-reviewer",
+    );
+  const allCompleted = options.members.every(
+    (m) => m.outcomeKind === "completed",
+  );
+  const allApproved =
+    allReviewers &&
+    allCompleted &&
+    options.remainingInFlightIds.length === 0 &&
+    options.members.every(
+      (m) => m.verdict === "APPROVE" && !m.hasBlockingItems,
+    );
+
+  const header = zh
+    ? `[Team 并行结果汇总] 已收齐 ${options.members.length} 个子会话回传${allApproved ? "（全部 APPROVE，无 blocking 项）" : ""}`
+    : `[Team Parallel Results] ${options.members.length} subagent results collected${allApproved ? " (ALL APPROVED, no blocking items)" : ""}`;
+
+  const sections = options.members.map((m, idx) => {
+    const statusText =
+      m.outcomeKind === "completed"
+        ? zh
+          ? "已完成"
+          : "completed"
+        : m.outcomeKind === "failed"
+          ? zh
+            ? "执行失败"
+            : "failed"
+          : zh
+            ? "已取消"
+            : "canceled";
+    const body =
+      m.summary ||
+      (zh
+        ? `（该子会话未输出文本摘要，如有需要可调用 \`${activityTool}\` 查看。）`
+        : `(No text summary returned; call \`${activityTool}\` if needed.)`);
+    const extra = m.extraHint?.trim() ? `\n${m.extraHint.trim()}` : "";
+    return [
+      `### ${idx + 1}. \`${m.childAgentId}\`（${m.role} · ${m.title}）${statusText}`,
+      body + extra,
+    ].join("\n");
+  });
+
+  const footerLines: string[] = [];
+  if (options.remainingInFlightIds.length > 0) {
+    const reasonTag =
+      options.flushReason === "timeout"
+        ? zh
+          ? "等待超时，先汇总已到达结果；"
+          : "Wait timeout reached; flushing arrived results first. "
+        : options.flushReason === "urgent"
+          ? zh
+            ? "存在异常或阻塞，先立即通知；"
+            : "Immediate flush triggered by failure or blocker. "
+          : "";
+    footerLines.push(
+      zh
+        ? `${reasonTag}其余仍在运行中的子会话：${options.remainingInFlightIds.map((id) => `\`${id}\``).join("、")}。`
+        : `${reasonTag}Other subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")}.`,
+    );
+  } else if (allApproved) {
+    footerLines.push(
+      zh
+        ? "本轮审查全部给出 `APPROVE` 且无阻塞项：如需保留 `advice:` 建议可直接简洁汇总并向用户收口。"
+        : "All reviewers gave `APPROVE` with zero blocking items: summarize any helpful `advice:` notes and wrap up for the user.",
+    );
+  } else if (allReviewers && allCompleted) {
+    footerLines.push(
+      zh
+        ? "本轮审查已全部回传：请按「事实真伪」和「实际风险 vs 改动代价」裁决——靠多重罕见巧合才触发的瞬态微偏，或要加一堆复杂状态/补偿代码才能兜住的孤立边缘项，直接降级为 `advice:` 收口（不要硬打复杂补丁，也不要机械重来）；仅对简单可修的真缺陷返工，且 R1 已 `APPROVE` 的审查员在局部返工 R2 中不要重派。"
+        : "All reviewers for this round have reported: adjudicate by **factual validity** and **real risk vs. fix complexity** — downgrade isolated rare-coincidence deviations or edge cases needing complex state/compensation branches to `advice:` and wrap up (do not stack complex patches or trigger Expert rethink mechanically); send rework only for real defects with clean fixes, and do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes.",
+    );
+  }
+
+  return [
+    header,
+    "",
+    ...sections,
+    ...(footerLines.length > 0 ? ["", ...footerLines] : []),
+  ].join("\n");
 }

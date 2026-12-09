@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -13,6 +21,8 @@ import {
   createRosterTool,
   createTeamDispatchTool,
   inferTeamRole,
+  isAsyncQuestionPermission,
+  isResumableClosedAgent,
   listActiveTrees,
   listActiveTreesFromMap,
   type LiveAgentRecord,
@@ -21,8 +31,13 @@ import {
   resolveTeamGuideForCwd,
   startTeamTask,
   subscribeConfigChanges,
+  toLiveAgentRecord,
   unsetRoles,
 } from "../server/handlers.ts";
+import {
+  appendCodeReviewDiffContext,
+  isSensitiveReviewPath,
+} from "../server/review-context.ts";
 import {
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
@@ -1824,4 +1839,372 @@ test("createTeamDispatchTool resolves unique 6+ char ID prefixes and returns reu
   const devPos = (typoRes.text ?? "").indexOf(devId);
   assert.ok(expertPos >= 0 && devPos > expertPos);
   assert.equal(sentPrompts.length, 1);
+});
+
+test("toLiveAgentRecord keeps running status for request_user_input_async while flagging blocking permissions", () => {
+  const asyncQuestion = {
+    id: "permission-case-1",
+    kind: "question",
+    name: "request_user_input_async",
+  };
+  const blockingTool = {
+    id: "perm-tool-1",
+    kind: "tool",
+    name: "shell",
+  };
+  assert.equal(isAsyncQuestionPermission(asyncQuestion), true);
+  assert.equal(isAsyncQuestionPermission(blockingTool), false);
+
+  const runningWithAsyncQ = toLiveAgentRecord({
+    id: "dev-1",
+    status: "running",
+    provider: "codex",
+    pendingPermissions: [asyncQuestion],
+  });
+  assert.equal(runningWithAsyncQ?.status, "running");
+
+  const runningWithBlocking = toLiveAgentRecord({
+    id: "dev-2",
+    status: "running",
+    provider: "codex",
+    pendingPermissions: [asyncQuestion, blockingTool],
+  });
+  assert.equal(runningWithBlocking?.status, "awaiting_permission");
+});
+
+test("createTeamDispatchTool resumes unarchived persisted closed subagents, rejects archived/non-resumable, and supports static guide mode", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-closed-reuse-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: {
+          model: "claude/claude-opus-5-5",
+          fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+      },
+    },
+    projects: {},
+  });
+
+  const resumableId = "0a0edc72-5082-455c-a0f3-bacbcd915a85";
+  const archivedId = "11111111-2222-3333-4444-555555555555";
+  const nonPersistId = "22222222-3333-4444-5555-666666666666";
+
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        status: "running",
+        provider: "antigravity",
+        title: "任务测试",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+    [
+      resumableId,
+      {
+        id: resumableId,
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        status: "closed",
+        archivedAt: null,
+        capabilities: { supportsSessionPersistence: true },
+        persistence: { provider: "antigravity", sessionId: "sess-1" },
+        title: "Expert",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "expert" },
+        metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+      },
+    ],
+    [
+      archivedId,
+      {
+        id: archivedId,
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        status: "closed",
+        archivedAt: "2026-12-06T12:00:00Z",
+        capabilities: { supportsSessionPersistence: true },
+        title: "Archived Expert",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "expert" },
+      },
+    ],
+    [
+      nonPersistId,
+      {
+        id: nonPersistId,
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        status: "closed",
+        archivedAt: null,
+        capabilities: { supportsSessionPersistence: false },
+        title: "Ephemeral Expert",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "expert" },
+      },
+    ],
+  ]);
+
+  assert.equal(isResumableClosedAgent(agents.get(resumableId)), true);
+  assert.equal(isResumableClosedAgent(agents.get(archivedId)), false);
+  assert.equal(isResumableClosedAgent(agents.get(nonPersistId)), false);
+
+  const sent: Array<{ agentId: string; text: string }> = [];
+  let failResumeOnce = false;
+  let usageCalls = 0;
+
+  const paseoMock = {
+    providers: {
+      async snapshot() {
+        return {
+          entries: [
+            {
+              provider: "claude",
+              label: "Claude",
+              status: "ready",
+              modes: ["auto"],
+              models: [],
+            },
+            {
+              provider: "codex",
+              label: "Codex",
+              status: "ready",
+              modes: ["auto"],
+              models: [],
+            },
+          ],
+        };
+      },
+      async listUsage() {
+        usageCalls += 1;
+        return {
+          providers: [
+            {
+              providerId: "claude",
+              status: "available",
+              windows: [{ id: "5h", usedPct: 100 }],
+            },
+          ],
+        };
+      },
+    },
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(agentId: string) {
+        return {
+          id: agentId,
+          async refresh() {
+            if (agentId === "err-read") throw new Error("daemon unavailable");
+            const a = agents.get(agentId);
+            return a ? { agent: a } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const a = agents.get(agentId);
+            if (a)
+              a.metadata = {
+                ...((a.metadata as Record<string, unknown>) ?? {}),
+                ...patch,
+              };
+          },
+          async send(text: string) {
+            if (failResumeOnce) {
+              failResumeOnce = false;
+              throw new Error("provider session corrupt");
+            }
+            sent.push({ agentId, text });
+          },
+        };
+      },
+    },
+  };
+
+  // Static guide mode (used in agent.open.before) skips live quota churn and adapts provider tool names
+  const staticGuide = await resolveTeamGuideForCwd(paseoMock as never, cwd, {
+    provider: "antigravity",
+    providerCooldowns: new Map([["claude", Date.now() + 60_000]]),
+    includeLiveQuotaStatus: false,
+    lang: "zh",
+  });
+  assert.equal(usageCalls, 0);
+  assert.doesNotMatch(staticGuide.guide, /限额中/);
+  assert.match(staticGuide.guide, /mcp_paseo_paseo_team_dispatch/);
+
+  const tool = createTeamDispatchTool();
+  const ctx = {
+    agent: {
+      id: "coord-1",
+      workspaceId: "wks_1",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd,
+      title: "任务测试",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    paseo: paseoMock,
+  } as never;
+
+  // 1. Exact ID resumes persisted closed subagent cleanly
+  const resumed = await tool.execute(
+    { role: "expert", agentId: resumableId, prompt: "继续修订方案" },
+    ctx,
+  );
+  assert.notEqual(resumed.isError, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].agentId, resumableId);
+  assert.equal(
+    (resumed.structuredContent as { resumedFromClosed?: boolean })
+      ?.resumedFromClosed,
+    true,
+  );
+
+  // 2. Prefix match also finds resumable closed subagent
+  const resumedByPrefix = await tool.execute(
+    { role: "expert", agentId: "0a0edc72", prompt: "按前缀续做" },
+    ctx,
+  );
+  assert.notEqual(resumedByPrefix.isError, true);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].agentId, resumableId);
+
+  // 3. Recovery failure returns actionable error without silent crash
+  failResumeOnce = true;
+  const resumeErr = await tool.execute(
+    { role: "expert", agentId: resumableId, prompt: "触发恢复失败" },
+    ctx,
+  );
+  assert.equal(resumeErr.isError, true);
+  assert.match(resumeErr.text ?? "", /provider session corrupt/);
+
+  // 4. Archived, non-resumable closed, and refresh-failed return distinct reasons
+  const archErr = await tool.execute(
+    { role: "expert", agentId: archivedId, prompt: "续做归档" },
+    ctx,
+  );
+  assert.equal(archErr.isError, true);
+  assert.match(archErr.text ?? "", /archived/i);
+
+  const nonPersistErr = await tool.execute(
+    { role: "expert", agentId: nonPersistId, prompt: "续做非持久化" },
+    ctx,
+  );
+  assert.equal(nonPersistErr.isError, true);
+  assert.match(nonPersistErr.text ?? "", /persistence unavailable/i);
+
+  const readErr = await tool.execute(
+    { role: "expert", agentId: "err-read", prompt: "读取失败" },
+    ctx,
+  );
+  assert.equal(readErr.isError, true);
+  assert.match(readErr.text ?? "", /daemon unavailable/i);
+});
+
+test("appendCodeReviewDiffContext attaches read-only R1 diff index and R1->R2 incremental delta while excluding .env files", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-revctx-"));
+  const repoDir = path.join(tmp, "repo");
+  const cfgDir = path.join(tmp, "cfg");
+  mkdirSync(repoDir, { recursive: true });
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  assert.equal(isSensitiveReviewPath(".env.local"), true);
+  assert.equal(isSensitiveReviewPath("sub/.env"), true);
+  assert.equal(isSensitiveReviewPath("certs/server.key"), true);
+  assert.equal(isSensitiveReviewPath("src/app.ts"), false);
+
+  execFileSync("git", ["init"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], {
+    cwd: repoDir,
+  });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
+  execFileSync("git", ["add", "app.ts"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+
+  // Clean repo -> untouched prompt
+  const cleanRes = await appendCodeReviewDiffContext({
+    cwd: repoDir,
+    treeKey: "tree-1",
+    prompt: "Original review instructions.",
+    lang: "zh",
+    configDir: cfgDir,
+  });
+  assert.equal(cleanRes.attached, false);
+  assert.equal(cleanRes.prompt, "Original review instructions.");
+
+  // R1 changes: modify app.ts, add untracked helper.ts, add secret .env.local (MUST be excluded!)
+  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 2;\n", "utf8");
+  writeFileSync(
+    path.join(repoDir, "helper.ts"),
+    "export const h = true;\n",
+    "utf8",
+  );
+  writeFileSync(
+    path.join(repoDir, ".env.local"),
+    "SECRET_TOKEN=must-never-appear\n",
+    "utf8",
+  );
+
+  const r1 = await appendCodeReviewDiffContext({
+    cwd: repoDir,
+    treeKey: "tree-1",
+    prompt: "请做 R1 全量代码审查。",
+    lang: "zh",
+    configDir: cfgDir,
+  });
+  assert.equal(r1.attached, true);
+  assert.equal(r1.isIncremental, false);
+  assert.ok(r1.prompt.startsWith("请做 R1 全量代码审查。"));
+  assert.match(r1.prompt, /app\.ts/);
+  assert.match(r1.prompt, /helper\.ts/);
+  assert.doesNotMatch(r1.prompt, /\.env\.local|must-never-appear/);
+
+  // R2 fix: only edit app.ts; helper.ts unchanged
+  writeFileSync(path.join(repoDir, "app.ts"), "export const v = 3;\n", "utf8");
+  const r2a = await appendCodeReviewDiffContext({
+    cwd: repoDir,
+    treeKey: "tree-1",
+    prompt: "请做 R2 复审。",
+    isReuse: true,
+    lang: "zh",
+    configDir: cfgDir,
+  });
+  assert.equal(r2a.attached, true);
+  assert.equal(r2a.isIncremental, true);
+  assert.match(r2a.prompt, /第 2 轮复审增量参考/);
+  assert.match(r2a.prompt, /app\.ts/);
+  const deltaMatch = /增量 Diff 文件：`([^`]+)`/.exec(r2a.prompt);
+  assert.ok(deltaMatch && existsSync(deltaMatch[1]));
+  const deltaContent = readFileSync(deltaMatch[1], "utf8");
+  assert.match(deltaContent, /-export const v = 2;/);
+  assert.match(deltaContent, /\+export const v = 3;/);
+  assert.doesNotMatch(deltaContent, /must-never-appear/);
+
+  // Parallel sibling R2 reviewer sees the exact same R1->R2 delta!
+  const r2b = await appendCodeReviewDiffContext({
+    cwd: repoDir,
+    treeKey: "tree-1",
+    prompt: "请做 R2 复审 #2。",
+    isReuse: true,
+    lang: "zh",
+    configDir: cfgDir,
+  });
+  assert.equal(r2b.isIncremental, true);
+  assert.match(r2b.prompt, /app\.ts/);
+  assert.ok(r2b.prompt.includes(deltaMatch[1]));
 });

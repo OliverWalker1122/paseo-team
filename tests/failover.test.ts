@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { saveConfig } from "../server/config-store.ts";
+import { formatSubagentDeliverySummary } from "../server/delivery.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
 import {
   assessProviderUsage,
@@ -815,6 +822,7 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.match(env.sentMessages[0].text, /REQUEST_CHANGES/);
   assert.deepEqual(env.sentMessages[0].options, {
     activeTurnBehavior: "queue",
+    messageId: "paseo-team:delivery:rev-1:rev-turn-1",
   });
 
   // 6. Later, backup-coord-1 reuses dev-1 via send_agent_prompt -> when dev-1 finishes THAT new turn,
@@ -2257,4 +2265,233 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
   );
   assert.match(env.sentMessages[0].text, /slot=3 · `codex\/gpt-6\.2-astra`/);
   assert.doesNotMatch(env.sentMessages[0].text, /slot=1/);
+});
+
+test("formatSubagentDeliverySummary never truncates blocking items and persists long replies to disk", (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-delivery-fmt-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const longNoise = "背景分析段落。".repeat(700); // > 4,000 chars
+  const fullReply = [
+    "REQUEST_CHANGES",
+    "总体摘要：发现 2 处真实缺陷。",
+    longNoise,
+    "- blocking: server/store.ts:88 并发写入丢数据",
+    "- blocking: server/api.ts:142 未校验空数组导致崩溃",
+    "- advice: 可微调命名",
+    "测试：npm test 通过 44/44",
+  ].join("\n");
+
+  const res = formatSubagentDeliverySummary({
+    agentId: "rev-long-1",
+    turnKey: "turn-99",
+    rawText: fullReply,
+    lang: "zh",
+    configDir: tmp,
+  });
+  assert.equal(res.verdict, "REQUEST_CHANGES");
+  assert.equal(res.hasBlockingItems, true);
+  assert.ok(res.reportPath && existsSync(res.reportPath));
+  assert.match(res.summary, /server\/store\.ts:88 并发写入丢数据/);
+  assert.match(res.summary, /server\/api\.ts:142 未校验空数组导致崩溃/);
+  assert.match(res.summary, /npm test 通过 44\/44/);
+  assert.ok(res.summary.includes(res.reportPath));
+  assert.equal(readFileSync(res.reportPath, "utf8").trim(), fullReply);
+});
+
+test("parallel subagent fan-in holds until all group peers finish, flushes immediately on failure/timeout, and retries failed deliveries across reload", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-09T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    parallelWaitTimeoutMs: 60,
+    deliveryRetryBaseMs: 25,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-fan", {
+    id: "coord-fan",
+    workspaceId: "wks_fan",
+    parentAgentId: null,
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "并行审查汇聚测试",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    createdAt: "2026-12-09T09:50:00.000Z",
+    updatedAt: "2026-12-09T09:59:00.000Z",
+  });
+  env.agents.set("rev-a", {
+    id: "rev-a",
+    workspaceId: "wks_fan",
+    parentAgentId: "coord-fan",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    title: "Code Reviewer #1",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": "coord-fan",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_WAVE_LABEL_KEY]: "rev-r1",
+    },
+    metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+    createdAt: "2026-12-09T09:51:00.000Z",
+    updatedAt: "2026-12-09T09:59:10.000Z",
+  });
+  env.agents.set("rev-b", {
+    id: "rev-b",
+    workspaceId: "wks_fan",
+    parentAgentId: "coord-fan",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6-astra",
+    title: "Code Reviewer #2",
+    status: "running",
+    labels: {
+      "paseo.parent-agent-id": "coord-fan",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_WAVE_LABEL_KEY]: "rev-r1",
+    },
+    metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+    createdAt: "2026-12-09T09:51:05.000Z",
+    updatedAt: "2026-12-09T09:59:10.000Z",
+  });
+  env.timelines.set("rev-a", [
+    {
+      turnId: "ta1",
+      item: { type: "assistant_message", text: "APPROVE\n评审1通过。" },
+    },
+  ]);
+  env.timelines.set("rev-b", [
+    {
+      turnId: "tb1",
+      item: { type: "assistant_message", text: "APPROVE\n评审2通过。" },
+    },
+  ]);
+
+  // 1. Reviewer A completes while Reviewer B is still running -> buffered, 0 wakeups to coordinator!
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a",
+        workspaceId: "wks_fan",
+        parentAgentId: "coord-fan",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "ta1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+
+  // 2. Reviewer B completes -> BOTH flushed in ONE merged message with ALL APPROVED!
+  env.agents.get("rev-b")!.status = "idle";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-b",
+        workspaceId: "wks_fan",
+        parentAgentId: "coord-fan",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "tb1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-fan");
+  assert.match(env.sentMessages[0].text, /\[Team 并行结果汇总\]/);
+  assert.match(env.sentMessages[0].text, /全部 APPROVE/);
+  assert.match(env.sentMessages[0].text, /评审1通过/);
+  assert.match(env.sentMessages[0].text, /评审2通过/);
+
+  // 3. Reloaded manager with persisted outbox deduplicates already-delivered turns & recovers failed sends!
+  let failSend = true;
+  const basePaseo = env.paseo as unknown as {
+    agents: {
+      ref: (id: string) => {
+        send: (text: string, opts?: Record<string, unknown>) => Promise<void>;
+      };
+    };
+  };
+  const origRef = basePaseo.agents.ref.bind(basePaseo.agents);
+  const flakyPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const base = origRef(id);
+        return {
+          ...base,
+          async send(text: string, opts?: Record<string, unknown>) {
+            if (failSend && id === "coord-fan") {
+              throw new Error("transient ws drop");
+            }
+            return base.send(text, opts);
+          },
+        };
+      },
+    },
+  };
+
+  // Closed persistent coordinator should STILL be woken cleanly
+  env.agents.get("coord-fan")!.status = "closed";
+  env.agents.get("coord-fan")!.capabilities = {
+    supportsSessionPersistence: true,
+  };
+  env.timelines.set("rev-a", [
+    {
+      turnId: "ta2",
+      item: {
+        type: "assistant_message",
+        text: "REQUEST_CHANGES\nblocking: line 42",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a",
+        workspaceId: "wks_fan",
+        parentAgentId: "coord-fan",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "ta2",
+      outcome: { kind: "completed" },
+    },
+    flakyPaseo as never,
+  );
+  // First attempt failed -> NOT delivered yet, persisted in outbox!
+  assert.equal(env.sentMessages.length, 1);
+
+  // Simulate plugin reload with a fresh manager reading the same persisted outbox
+  manager.dispose();
+  failSend = false;
+  const reloadedManager = new CoordinatorFailoverManager({ now: () => nowMs });
+  t.after(() => reloadedManager.dispose());
+  await reloadedManager.flushPendingDeliveries(flakyPaseo as never);
+  assert.equal(env.sentMessages.length, 2);
+  assert.equal(env.sentMessages[1].agentId, "coord-fan");
+  assert.match(env.sentMessages[1].text, /blocking: line 42/);
+
+  // Re-flushing after delivery is a strict no-op (zero duplicate wakeups)
+  await reloadedManager.flushPendingDeliveries(flakyPaseo as never);
+  assert.equal(env.sentMessages.length, 2);
 });
