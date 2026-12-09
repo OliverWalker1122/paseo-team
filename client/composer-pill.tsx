@@ -14,12 +14,21 @@ import {
   TEAM_SUBAGENT_METADATA_KEY,
 } from "../shared/contracts.ts";
 import { UI_TEXT } from "../shared/i18n.ts";
+import {
+  createFreshCoordinatorPopover,
+  type FreshRelaySelection,
+} from "./FreshCoordinatorPopover.tsx";
 import { toUiLanguage } from "./locale.ts";
 import { focusWorkspaceGraphAgent } from "./TeamGraphPanel.tsx";
 
 interface TrackedAgent {
   id: string;
   workspaceId: string;
+  cwd?: string;
+  provider?: string | null;
+  model?: string | null;
+  currentModeId?: string | null;
+  thinkingOptionId?: string | null;
   parentAgentId: string | null;
   handoffGroup: string | null;
   handoffFrom: string | null;
@@ -144,6 +153,52 @@ export function registerTeamComposerPills(
     }
   };
 
+  const startRelay = async (
+    targetAgentId: string,
+    selection: FreshRelaySelection,
+  ): Promise<void> => {
+    if (relayingAgents.has(targetAgentId)) return;
+    relayingAgents.add(targetAgentId);
+    syncAllPills();
+    try {
+      await client.rpc(relayCoordinatorRpc, {
+        agentId: targetAgentId,
+        ...(selection.targetModel
+          ? { targetModel: selection.targetModel }
+          : {}),
+        ...(selection.targetModeId
+          ? { targetModeId: selection.targetModeId }
+          : {}),
+        ...(selection.targetThinkingOptionId
+          ? { targetThinkingOptionId: selection.targetThinkingOptionId }
+          : {}),
+        language: currentLang(),
+      });
+    } catch (err) {
+      relayingAgents.delete(targetAgentId);
+      syncAllPills();
+      throw err;
+    }
+  };
+
+  const FreshCoordinatorPopover = createFreshCoordinatorPopover({
+    client,
+    getAgentMeta: (id) => {
+      const a = agents.get(id);
+      if (!a) return undefined;
+      return {
+        agentId: a.id,
+        cwd: a.cwd,
+        provider: a.provider,
+        model: a.model,
+        currentModeId: a.currentModeId,
+        thinkingOptionId: a.thinkingOptionId,
+      };
+    },
+    isRelaying: (id) => relayingAgents.has(id),
+    onStartRelay: startRelay,
+  });
+
   const buildBehaviorForAgent = (
     pillAgentId: string,
     fallbackWorkspaceId: string,
@@ -208,25 +263,14 @@ export function registerTeamComposerPills(
           {
             kind: "item",
             id: "fresh-coordinator",
-            title: t.pillMenuFreshCoordinator,
+            title: isRelaying
+              ? t.freshPopoverStartingBtn
+              : t.pillMenuFreshCoordinator,
             icon: "RefreshCw",
             disabled: isRelaying,
             behavior: {
-              kind: "action",
-              async onPress() {
-                if (relayingAgents.has(pillAgentId)) return;
-                relayingAgents.add(pillAgentId);
-                syncAllPills();
-                try {
-                  await client.rpc(relayCoordinatorRpc, {
-                    agentId: pillAgentId,
-                    language: currentLang(),
-                  });
-                } catch {
-                  relayingAgents.delete(pillAgentId);
-                  syncAllPills();
-                }
-              },
+              kind: "popover",
+              Content: FreshCoordinatorPopover,
             },
           },
         ],
@@ -300,6 +344,11 @@ export function registerTeamComposerPills(
   const recordAgent = (raw: {
     id: string;
     workspaceId?: string | null;
+    cwd?: string | null;
+    provider?: string | null;
+    model?: string | null;
+    currentModeId?: string | null;
+    thinkingOptionId?: string | null;
     parentAgentId?: string | null;
     title?: string | null;
     labels?: Record<string, string> | null;
@@ -348,6 +397,13 @@ export function registerTeamComposerPills(
     agents.set(raw.id, {
       id: raw.id,
       workspaceId: raw.workspaceId,
+      ...(typeof raw.cwd === "string" && raw.cwd ? { cwd: raw.cwd } : {}),
+      provider: typeof raw.provider === "string" ? raw.provider : null,
+      model: typeof raw.model === "string" ? raw.model : null,
+      currentModeId:
+        typeof raw.currentModeId === "string" ? raw.currentModeId : null,
+      thinkingOptionId:
+        typeof raw.thinkingOptionId === "string" ? raw.thinkingOptionId : null,
       parentAgentId,
       handoffGroup,
       handoffFrom,

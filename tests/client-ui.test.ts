@@ -526,13 +526,22 @@ function createClientMock(options?: {
   type PillBehaviorLike =
     | { kind: "action"; onPress: () => void | Promise<void> }
     | {
+        kind: "popover";
+        Content: (props: Record<string, unknown>) => unknown;
+      }
+    | {
         kind: "menu";
         items: Array<{
           kind: "item";
           id: string;
           title: string;
           disabled?: boolean;
-          behavior: { kind: "action"; onPress: () => void | Promise<void> };
+          behavior:
+            | { kind: "action"; onPress: () => void | Promise<void> }
+            | {
+                kind: "popover";
+                Content: (props: Record<string, unknown>) => unknown;
+              };
         }>;
       };
   const pills = new Map<
@@ -563,6 +572,58 @@ function createClientMock(options?: {
     i18n: { locale: "zh-CN" },
     async rpc(contract: { name: string }, input: unknown) {
       clientRpcCalls.push({ name: contract.name, input });
+      if (contract.name === "paseo_team.config.get") {
+        return {
+          providers: [
+            {
+              provider: "antigravity",
+              label: "Antigravity",
+              ready: true,
+              models: [
+                {
+                  id: "gemini-4-neon",
+                  fullId: "antigravity/gemini-4-neon",
+                  label: "Gemini 4 Neon",
+                  isDefault: true,
+                  thinkingOptions: [
+                    { id: "medium", label: "medium" },
+                    { id: "high", label: "high" },
+                  ],
+                },
+              ],
+              modes: ["auto", "full-access"],
+              modeOptions: [
+                { id: "auto", label: "Auto" },
+                { id: "full-access", label: "Full access" },
+              ],
+              defaultModeId: "full-access",
+            },
+            {
+              provider: "claude",
+              label: "Claude",
+              ready: true,
+              models: [
+                {
+                  id: "claude-opus-5-5",
+                  fullId: "claude/claude-opus-5-5",
+                  label: "Claude Opus 5.5",
+                  isDefault: true,
+                  thinkingOptions: [
+                    { id: "medium", label: "medium" },
+                    { id: "high", label: "high" },
+                  ],
+                },
+              ],
+              modes: ["auto", "bypassPermissions"],
+              modeOptions: [
+                { id: "auto", label: "Auto" },
+                { id: "bypassPermissions", label: "Bypass permissions" },
+              ],
+              defaultModeId: "bypassPermissions",
+            },
+          ],
+        };
+      }
       return { fromAgentId: "team-root", status: "started", message: "ok" };
     },
     paseo: {
@@ -619,7 +680,15 @@ function createClientMock(options?: {
       };
     }) {
       const resolveDefaultPress = (b: PillBehaviorLike) =>
-        b.kind === "action" ? b.onPress : () => b.items[0]?.behavior.onPress();
+        b.kind === "action"
+          ? b.onPress
+          : b.kind === "menu" && b.items[0]?.behavior.kind === "action"
+            ? () => {
+                if (b.items[0].behavior.kind === "action") {
+                  return b.items[0].behavior.onPress();
+                }
+              }
+            : () => {};
       const rec = {
         workspaceId: c.workspaceId,
         agentId: c.agentId,
@@ -855,8 +924,19 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   mock.pushAgentRemove("dev-old");
   mock.pushAgentRemove("dev-new");
 
-  // Active Team coordinator pill exposes 2-item native menu (Open Team graph + Fresh Coordinator);
-  // subagent pills stay simple single-click action buttons.
+  // Active Team coordinator pill exposes 2-item native menu (Open Team graph + Fresh Coordinator popover);
+  // user can switch to a different Provider/Model/Thinking/Mode inside the popover before starting relay.
+  mock.pushAgentUpsert({
+    id: "team-root",
+    workspaceId: "wks_demo",
+    cwd: "/workspace/demo-app",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    currentModeId: "full-access",
+    thinkingOptionId: "high",
+    status: "idle",
+    metadata: { "paseo-team.enabled": true },
+  });
   const rootPill = mock.pills.get("team-root")!;
   assert.equal(rootPill.behavior.kind, "menu");
   if (rootPill.behavior.kind === "menu") {
@@ -864,10 +944,61 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
       rootPill.behavior.items.map((it) => it.id),
       ["open-team-graph", "fresh-coordinator"],
     );
-    await rootPill.behavior.items[1].behavior.onPress();
-    assert.equal(mock.pills.get("team-root")?.label, "团队 · 生成交接清单…");
-    assert.equal(mock.clientRpcCalls.length, 1);
-    assert.equal(mock.clientRpcCalls[0].name, "paseo_team.coordinator.relay");
+    const freshItem = rootPill.behavior.items[1];
+    assert.equal(freshItem.behavior.kind, "popover");
+    if (freshItem.behavior.kind === "popover") {
+      let closed = false;
+      const PopoverComp = freshItem.behavior.Content;
+      uiSandbox.renderer.render({
+        __vnode: true,
+        type: PopoverComp,
+        props: {
+          context: "agent",
+          workspaceId: "wks_demo",
+          agentId: "team-root",
+          theme: THEME,
+          layout: { compact: false },
+          close: () => {
+            closed = true;
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      uiSandbox.renderer.rerender();
+      const textAfterLoad = collectText(uiSandbox.renderer.root);
+      assert.match(textAfterLoad, /Antigravity/);
+      assert.match(textAfterLoad, /Claude/);
+
+      // Switch Provider -> Claude, Thinking -> Medium, Mode -> Auto, then confirm
+      const clickBtn = (label: string) => {
+        const btn = findNodes(
+          uiSandbox.renderer.root,
+          (n) => n.type === "Pressable" && collectText(n).trim() === label,
+        )[0];
+        assert.ok(btn, `expected button "${label}"`);
+        return (btn.props.onPress as () => unknown)();
+      };
+      clickBtn("Claude");
+      uiSandbox.renderer.rerender();
+      clickBtn("Medium");
+      uiSandbox.renderer.rerender();
+      clickBtn("Auto");
+      uiSandbox.renderer.rerender();
+      await clickBtn("确认换新主控");
+      assert.equal(closed, true);
+      assert.equal(mock.pills.get("team-root")?.label, "团队 · 生成交接清单…");
+      const relayCall = mock.clientRpcCalls.find(
+        (c) => c.name === "paseo_team.coordinator.relay",
+      );
+      assert.deepEqual(relayCall?.input, {
+        agentId: "team-root",
+        targetModel: "claude/claude-opus-5-5",
+        targetModeId: "auto",
+        targetThinkingOptionId: "medium",
+        language: "zh",
+      });
+      uiSandbox.renderer.unmount();
+    }
   }
   // Once handed off, coordinator pill flips to handed-off single-click button focused on new coordinator
   mock.pushAgentUpsert({
@@ -889,7 +1020,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     metadata: { "paseo-team.enabled": true },
   });
 
-  // Slash command routes: setup, status, fresh, handoff, and task start
+  // Slash command routes: setup, status, fresh [model], handoff, and task start
   const slash = mock.slashCommands[0] as {
     onSubmit: (ctx: Record<string, unknown>) => Promise<void>;
   };
@@ -915,7 +1046,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   };
   await slash.onSubmit({ ...baseCtx, args: "setup" });
   await slash.onSubmit({ ...baseCtx, args: "status" });
-  await slash.onSubmit({ ...baseCtx, args: "fresh" });
+  await slash.onSubmit({ ...baseCtx, args: "fresh claude/claude-opus-5-5" });
   await slash.onSubmit({ ...baseCtx, args: "handoff codex/gpt-6.2-astra" });
   await slash.onSubmit({ ...baseCtx, args: "新增暗色模式" });
   assert.equal(openedScreens.length, 3);
@@ -930,6 +1061,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(rpcCalls.length, 3);
   assert.deepEqual(rpcCalls[0], {
     agentId: "team-root",
+    targetModel: "claude/claude-opus-5-5",
     language: "zh",
   });
   assert.deepEqual(rpcCalls[1], {

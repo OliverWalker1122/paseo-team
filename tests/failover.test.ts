@@ -2701,3 +2701,148 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   assert.equal(cardData.reason, "fresh");
   assert.equal(cardData.toAgentId, newCoordId);
 });
+
+test("startFreshCoordinatorRelay supports switching to a different provider/model/thinking/mode with provider-adapted takeover tool names", async (t) => {
+  const env = createFailoverEnv(t);
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-5.4" },
+        expert: { model: "claude/claude-opus-4-6" },
+        codeReviewers: [{ model: "claude/claude-opus-4-6" }],
+        planReviewers: [{ model: "claude/claude-opus-4-6" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+  });
+
+  env.agents.set("coord-ag", {
+    id: "coord-ag",
+    workspaceId: "wks_cross",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    currentModeId: "full-access",
+    thinkingOptionId: "high",
+    status: "idle",
+    title: "跨厂商换主控",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  // Override provider catalog so Claude explicitly advertises bypassPermissions + medium thinking
+  const basePaseo = env.paseo as unknown as {
+    providers: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  const customPaseo = {
+    ...basePaseo,
+    providers: {
+      ...basePaseo.providers,
+      async snapshot() {
+        return {
+          entries: [
+            {
+              provider: "claude",
+              label: "Claude",
+              status: "ready",
+              modes: [{ id: "auto" }, { id: "bypassPermissions" }],
+              models: [
+                {
+                  id: "claude-opus-5-5",
+                  label: "Opus 5.5",
+                  thinkingOptions: [
+                    { id: "medium", label: "Medium" },
+                    { id: "high", label: "High" },
+                  ],
+                  defaultThinkingOptionId: "high",
+                },
+              ],
+            },
+          ],
+        };
+      },
+    },
+  };
+
+  const started = await manager.startFreshCoordinatorRelay(
+    customPaseo as never,
+    {
+      agentId: "coord-ag",
+      targetModel: "claude/claude-opus-5-5",
+      targetThinkingOptionId: "medium",
+      language: "zh",
+    },
+  );
+  assert.equal(started.status, "started");
+
+  env.timelines.set("coord-ag", [
+    { item: { type: "user_message", text: env.sentMessages[0].text } },
+    {
+      item: {
+        type: "assistant_message",
+        text: "1. 目标：切到 Claude Opus 5.5 继续 Phase 3。",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-ag",
+        workspaceId: "wks_cross",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "跨厂商换主控",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-cross",
+      outcome: { kind: "completed" },
+    },
+    customPaseo as never,
+  );
+
+  assert.equal(env.createdAgents.length, 1);
+  const freshOpts = env.createdAgents[0].options as {
+    config: {
+      provider?: string;
+      modeId?: string;
+      thinkingOptionId?: string;
+    };
+  };
+  assert.equal(freshOpts.config.provider, "claude/claude-opus-5-5");
+  // Inherited unattended permission level mapped to target provider's unattended mode
+  assert.equal(freshOpts.config.modeId, "bypassPermissions");
+  assert.equal(freshOpts.config.thinkingOptionId, "medium");
+
+  const newCoordId = (
+    env.agents.get("coord-ag")?.metadata as Record<string, unknown>
+  )?.[TEAM_HANDOFF_TO_METADATA_KEY] as string;
+  const sentToFresh = env.coordinatorStarts.get(newCoordId) ?? "";
+  assert.match(sentToFresh, /切到 Claude Opus 5\.5 继续 Phase 3/);
+  // Takeover prompt adapts dispatch tool name to the NEW provider (Claude)
+  assert.match(sentToFresh, /mcp__paseo__paseo_team_dispatch/);
+
+  const oldCard = env.appendedItems.find(
+    (entry) =>
+      entry.agentId === "coord-ag" &&
+      entry.item.type === "plugin" &&
+      entry.item.kind === COORDINATOR_HANDOFF_TIMELINE_KIND,
+  );
+  assert.ok(oldCard);
+  const cardData = oldCard.item.data as {
+    fromModel?: string;
+    toModel?: string;
+    reason?: string;
+  };
+  assert.equal(cardData.reason, "fresh");
+  assert.equal(cardData.fromModel, "antigravity/gemini-4-neon");
+  assert.equal(cardData.toModel, "claude/claude-opus-5-5");
+});

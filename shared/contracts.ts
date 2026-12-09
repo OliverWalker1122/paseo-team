@@ -299,6 +299,9 @@ export const relayCoordinatorRpc = defineRpc({
   name: "paseo_team.coordinator.relay",
   input: z.object({
     agentId: z.string().min(1),
+    targetModel: z.string().min(1).optional(),
+    targetModeId: z.string().min(1).optional(),
+    targetThinkingOptionId: z.string().min(1).optional(),
     language: UiLanguageSchema.optional(),
   }),
   output: z.object({

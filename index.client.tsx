@@ -323,7 +323,7 @@ export default function contribute(client: PluginClientContext) {
       description:
         "Start a team session with this chat as coordinator, switch coordinator (handoff), or open setup / team graph",
       argumentHint:
-        "[setup | status | fresh | handoff [provider/model] | task goal]",
+        "[setup | status | fresh [provider/model] | handoff [provider/model] | task goal]",
       context: "agent",
       async onSubmit({ args, workspace, agent, rpc, openScreen }) {
         const trimmed = args.trim();
@@ -341,9 +341,11 @@ export default function contribute(client: PluginClientContext) {
           });
           return;
         }
-        if (/^fresh$/i.test(trimmed)) {
+        const freshMatch = /^fresh(?:\s+(\S+))?$/i.exec(trimmed);
+        if (freshMatch) {
           await rpc(relayCoordinatorRpc, {
             agentId: agent.id,
+            ...(freshMatch[1] ? { targetModel: freshMatch[1] } : {}),
             language: toUiLanguage(client.i18n.locale),
           });
           return;

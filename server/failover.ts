@@ -435,6 +435,9 @@ export class CoordinatorFailoverManager {
       lang: UiLanguage;
       marker: string;
       requestedAt: number;
+      targetModel?: string;
+      targetModeId?: string;
+      targetThinkingOptionId?: string;
     }
   >();
   private readonly handedOffTo = new Map<string, string>();
@@ -2293,6 +2296,9 @@ export class CoordinatorFailoverManager {
     paseo: PaseoApi,
     input: {
       agentId: string;
+      targetModel?: string;
+      targetModeId?: string;
+      targetThinkingOptionId?: string;
       language?: UiLanguage;
     },
   ): Promise<{
@@ -2385,12 +2391,20 @@ export class CoordinatorFailoverManager {
           : FRESH_COORDINATOR_CHECKLIST_MARKER_EN;
       const checklistPrompt = buildFreshCoordinatorChecklistRequestPrompt(lang);
 
+      const targetModel = input.targetModel?.trim() || undefined;
+      const targetModeId = input.targetModeId?.trim() || undefined;
+      const targetThinkingOptionId =
+        input.targetThinkingOptionId?.trim() || undefined;
+
       this.pendingFreshRelays.set(input.agentId, {
         agentId: input.agentId,
         treeKey,
         lang,
         marker,
         requestedAt: this.now(),
+        ...(targetModel ? { targetModel } : {}),
+        ...(targetModeId ? { targetModeId } : {}),
+        ...(targetThinkingOptionId ? { targetThinkingOptionId } : {}),
       });
       this.emitStateChange();
 
@@ -2563,7 +2577,51 @@ export class CoordinatorFailoverManager {
         });
       }
 
-      const modelLabel = formatModelLabel(oldAgent);
+      const fromModel = formatModelLabel(oldAgent);
+      const requestedModel = pending.targetModel?.trim() || fromModel;
+      const isSameModel = requestedModel === fromModel;
+      const targetProviderId =
+        requestedModel.split("/")[0]?.trim() || oldAgent.provider;
+      const isSameProvider = targetProviderId === oldAgent.provider;
+
+      let launchProvider = fromModel;
+      let launchModeId: string | undefined =
+        oldAgent.currentModeId ?? undefined;
+      let launchThinkingId: string | undefined =
+        oldAgent.thinkingOptionId ?? undefined;
+
+      if (
+        !isSameModel ||
+        pending.targetModeId ||
+        pending.targetThinkingOptionId
+      ) {
+        const { providers } = await readProviderCatalog(paseo).catch(() => ({
+          providers: [],
+        }));
+        const resolved = resolveCoordinatorLaunchConfig({
+          spec: {
+            model: requestedModel,
+            ...(pending.targetModeId
+              ? { mode: pending.targetModeId }
+              : isSameProvider && oldAgent.currentModeId
+                ? { mode: oldAgent.currentModeId }
+                : {}),
+            ...(pending.targetThinkingOptionId
+              ? { thinking: pending.targetThinkingOptionId }
+              : isSameModel && oldAgent.thinkingOptionId
+                ? { thinking: oldAgent.thinkingOptionId }
+                : {}),
+          },
+          catalog: providers,
+          inheritUnattended:
+            !pending.targetModeId &&
+            UNATTENDED_MODE_IDS.has(oldAgent.currentModeId ?? ""),
+        });
+        launchProvider = resolved.provider;
+        launchModeId = resolved.modeId;
+        launchThinkingId = resolved.thinkingOptionId;
+      }
+
       const newTitle = buildFreshCoordinatorTitle(
         oldAgent.title,
         currentCount + 1,
@@ -2586,11 +2644,9 @@ export class CoordinatorFailoverManager {
 
       const createPayload = {
         config: {
-          provider: modelLabel,
-          ...(oldAgent.currentModeId ? { modeId: oldAgent.currentModeId } : {}),
-          ...(oldAgent.thinkingOptionId
-            ? { thinkingOptionId: oldAgent.thinkingOptionId }
-            : {}),
+          provider: launchProvider,
+          ...(launchModeId ? { modeId: launchModeId } : {}),
+          ...(launchThinkingId ? { thinkingOptionId: launchThinkingId } : {}),
         },
         title: newTitle,
         metadata: newMetadata as Record<string, never>,
@@ -2631,8 +2687,8 @@ export class CoordinatorFailoverManager {
       const baseCard = {
         fromAgentId: agent.id,
         toAgentId: newAgentId,
-        fromModel: modelLabel,
-        toModel: modelLabel,
+        fromModel,
+        toModel: launchProvider,
         reason: "fresh" as const,
         preservedSubagents: preservedSummaryCards,
         handoffCount: currentCount + 1,
@@ -2665,11 +2721,11 @@ export class CoordinatorFailoverManager {
 
       const takeoverPrompt = buildFreshCoordinatorTakeoverPrompt({
         fromAgentId: agent.id,
-        modelLabel,
+        modelLabel: fromModel,
         checklist,
         preservedSubagents,
         inFlightSubagentIds,
-        targetProvider: oldAgent.provider,
+        targetProvider: targetProviderId,
         lang,
       });
       await createdHandle.send(takeoverPrompt);
