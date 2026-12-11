@@ -1341,7 +1341,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.match(graphText, /开发者/);
   assert.match(graphText, /运行中/);
   // Running tree must NOT render the terminal completion node yet
-  assert.doesNotMatch(graphText, /本轮已收口/);
+  assert.doesNotMatch(graphText, /本轮已结束/);
 
   // Finished subagent cards show "已完成", and once all nodes finish the terminal "本轮已收口" node renders and jumps to Coordinator
   assert.match(graphText, /已完成/);
@@ -1361,10 +1361,10 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.renderer.rerender();
   const doneGraphText = collectText(uiSandbox.renderer.root);
   assert.match(doneGraphText, /交回主控/);
-  assert.match(doneGraphText, /本轮已收口/);
+  assert.match(doneGraphText, /本轮已结束/);
   const doneTerminalCard = findNodes(
     uiSandbox.renderer.root,
-    (n) => n.type === "Pressable" && collectText(n).includes("本轮已收口"),
+    (n) => n.type === "Pressable" && collectText(n).includes("本轮已结束"),
   )[0];
   assert.ok(doneTerminalCard);
   (doneTerminalCard.props.onPress as () => void)();
@@ -1957,7 +1957,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.renderer.rerender();
   const initialCfgText = collectText(uiSandbox.renderer.root);
   assert.match(initialCfgText, /跟随当前对话/);
-  assert.match(initialCfgText, /限额兜底策略/);
+  assert.match(initialCfgText, /限额应对策略/);
 
   // Expand standalone Coordinator Backup panel even while strategy is "off", add & remove a backup model
   const coordBackupToggle = findNodes(
@@ -2043,7 +2043,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   // Pure Quota protection policy: switching to handoff_then_wait with zero backups shows helpful hint
   const strategySelect = findNodes(
     uiSandbox.renderer.root,
-    (n) => n.type === "SettingsSelect" && n.props.label === "撞 5h 限额策略",
+    (n) => n.type === "SettingsSelect" && n.props.label === "遇到 5h 限额时",
   )[0];
   assert.ok(strategySelect);
   (strategySelect.props.onValueChange as (v: string) => void)(

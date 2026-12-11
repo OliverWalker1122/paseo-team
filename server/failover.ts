@@ -1920,7 +1920,7 @@ export class CoordinatorFailoverManager {
         .map((a) => `slot=${a.slot} · \`${a.model}\``)
         .join(options.lang === "zh" ? "、" : ", ");
       return options.lang === "zh"
-        ? `提示：当前未自动切换备用模型；可直接用 \`${dispatchTool}\` 改派花名册中其他审查员（${formatted}），无需再查花名册。`
+        ? `提示：当前未自动切换备用模型；可直接用 \`${dispatchTool}\` 改派成员名单中其他审查员（${formatted}），无需再查成员名单。`
         : `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`${dispatchTool}\` (${formatted}) without querying the roster again.`;
     } catch {
       return undefined;
@@ -2278,7 +2278,7 @@ export class CoordinatorFailoverManager {
         toModel: result.toModel,
         preservedSubagentCount: result.preservedSubagentCount,
         message: zh
-          ? `主控已切换至 ${result.toModel}，保留 ${result.preservedSubagentCount} 个原班子会话。`
+          ? `主控已切换至 ${result.toModel}，保留 ${result.preservedSubagentCount} 个原有子会话。`
           : `Coordinator switched to ${result.toModel} (${result.preservedSubagentCount} subagent(s) preserved).`,
       };
     });
@@ -2423,7 +2423,7 @@ export class CoordinatorFailoverManager {
         fromAgentId: input.agentId,
         status: "started" as const,
         message: zh
-          ? "已请求原主控整理完整交接清单，完成后会自动创建新主控会话接棒。"
+          ? "已请求原主控整理完整交接清单，完成后会自动创建新主控会话接手。"
           : "Requested a full handoff checklist from the current coordinator; a fresh coordinator will start automatically once ready.",
       };
     });

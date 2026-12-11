@@ -72,6 +72,11 @@ test("coordinator roster hint stays minimal and prompts omit out-of-domain perso
       }),
     ];
     for (const prompt of samples) {
+      assert.doesNotMatch(
+        prompt,
+        /收口|硬伤|兜底|兜住|冷启动|接棒|漏斗|花名册|拍板|班子|Non-Goals/,
+        "prompt must use plain language",
+      );
       for (const re of OUT_OF_DOMAIN_PATTERNS) {
         assert.doesNotMatch(
           prompt,
@@ -134,7 +139,7 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
     assert.match(
       guide,
       lang === "zh"
-        ? /主控定目标和验收标准[\s\S]*不要在未通读源码时写行级伪代码绑死 Developer/
+        ? /主控定目标和验收标准[\s\S]*不要在未通读源码时写逐行伪代码限死 Developer 的写法/
         : /Coordinator owns goals and acceptance criteria[\s\S]*never bind Developer with line-by-line pseudocode/,
     );
     // 2. Clean splitting: parallel disjoint modules (with shared build slot isolation) + sequential small steps + internal group isolation
@@ -148,8 +153,15 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
     assert.match(
       guide,
       lang === "zh"
-        ? /无（单开发直做）[\s\S]*轻度（单审核）[\s\S]*中度（漏斗审核）[\s\S]*重度（专家 \+ 并行多审核）/
+        ? /无（单开发直做）[\s\S]*轻度（单审核）[\s\S]*中度（先单审、按需加审）[\s\S]*重度（专家 \+ 并行多审核）/
         : /None \(Developer only\)[\s\S]*Light \(Single Review\)[\s\S]*Medium \(Funnel Review\)[\s\S]*Heavy \(Expert \+ Parallel Multi-Review\)/,
+    );
+    // Review briefs must not narrow reviews: original request, leads not checklists, independent R2 verification
+    assert.match(
+      guide,
+      lang === "zh"
+        ? /派审简报怎么写[\s\S]*用户原始需求[\s\S]*不是完整清单[\s\S]*质疑方向本身[\s\S]*请独立核验/
+        : /How to brief reviewers[\s\S]*original request[\s\S]*not a complete list[\s\S]*challenge the direction itself[\s\S]*verify independently/,
     );
     assert.match(
       guide,
@@ -195,7 +207,7 @@ test("coordinator guide and kickoff prompt use plain language, conditional failo
     assert.match(
       guide,
       lang === "zh"
-        ? /当前未开启自动切备用[\s\S]*改派花名册中其他可用成员/
+        ? /当前未开启自动切备用[\s\S]*改派成员名单中其他可用成员/
         : /automatic failover is currently off[\s\S]*re-assign another available member/,
     );
     const guideWithFailover = buildCoordinatorTeamGuide({
@@ -287,6 +299,20 @@ test("developer, expert, and reviewer prompts enforce autonomy, plain language, 
       lang === "zh"
         ? /不要读取或套用外部通用代码审查技能\/模板[\s\S]*正常使用与常见异常路径[\s\S]*改动代价[\s\S]*第 2 轮复审（R2）\*\*只核查首轮 `blocking:`/
         : /do not load or apply external generic review skills\/templates[\s\S]*normal usage and common failure paths[\s\S]*fix complexity exceeds real risk[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
+    );
+
+    // Coordinator hints are leads, not limits; plan review may challenge direction
+    assert.match(
+      planPrompt,
+      lang === "zh"
+        ? /方向本身不对[\s\S]*主控给的重点只是线索/
+        : /direction itself is wrong[\s\S]*Coordinator hints are leads, not limits/,
+    );
+    assert.match(
+      codePrompt,
+      lang === "zh"
+        ? /主控给的重点只是线索[\s\S]*待核实的声明/
+        : /Coordinator hints are leads, not limits[\s\S]*claims to verify/,
     );
 
     for (const prompt of [planPrompt, codePrompt]) {
@@ -592,7 +618,7 @@ test("fresh coordinator checklist request and takeover prompts preserve verbatim
     targetProvider: "antigravity",
     lang: "zh",
   });
-  assert.match(takeoverZh, /\[Team 新主控接棒\]/);
+  assert.match(takeoverZh, /\[Team 新主控接手\]/);
   assert.match(takeoverZh, /严禁改 UI/);
   assert.match(takeoverZh, /mcp_paseo_paseo_team_dispatch/);
   assert.match(takeoverZh, /等待用户下一步指令/);

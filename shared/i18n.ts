@@ -291,7 +291,7 @@ export const UI_TEXT = {
     planRevRoleHint: "实现前的独立全量方案审查",
     roleFallbacksBtn: (n: number) => (n > 0 ? `备用 (${n})` : "备用"),
     roleFallbacksEmpty:
-      "暂无备用模型。可添加跨 Provider 模型，在该角色撞 5h 限额时自动切换。",
+      "暂无备用模型。可添加跨 Provider 模型，在该角色遇到 5h 限额时自动切换。",
     roleFallbackSlot: (idx: number) => `备用 #${idx + 1}`,
     scopePrefix: "负责：",
     parallelLayerSuffix: (n: number) => ` · ${n} 路并行`,
@@ -329,7 +329,7 @@ export const UI_TEXT = {
       `展开早期 ${stages} 个阶段（${agents} 个会话）`,
     collapseStagesBtn: (stages: number) => `收起早期 ${stages} 个阶段`,
     terminalStage: "交回主控",
-    terminalTitle: "本轮已收口",
+    terminalTitle: "本轮已结束",
     terminalSubtitle: "全部会话已结束 · 点击回到主控查看结果",
     terminalErrorStage: "需要处理",
     terminalErrorTitle: "存在待处理项",
@@ -350,7 +350,7 @@ export const UI_TEXT = {
     pillMenuFreshCoordinator: "换新主控",
     freshPopoverTitle: "换新主控",
     freshPopoverHint:
-      "先由当前主控写出完整交接清单，再按下方选择开启干净的新主控接棒。",
+      "先由当前主控写出完整交接清单，再按下方选择开启干净的新主控接手。",
     freshPopoverProviderLabel: "提供商",
     freshPopoverModelLabel: "模型",
     freshPopoverThinkingLabel: "思考档",
@@ -374,12 +374,12 @@ export const UI_TEXT = {
     coordRoleTitle: "主控",
     coordRoleHint: "跟随当前对话模型；切换备用时保留原有开发与审查会话",
     coordCurrentChatBadge: "跟随当前对话",
-    sectionFailover: "限额兜底策略",
+    sectionFailover: "限额应对策略",
     sectionFailoverInfo:
       "全队共用的 5h / 配额限额处理策略：对上方「主控」及任意配置了「备用」模型的角色生效；旧会话一律保留在原位不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",
     failoverNoBackupsConfiguredHint:
       "尚未配置任何备用模型：请在上方「主控」或任意角色行右侧点击「备用」添加跨 Provider 模型。",
-    failoverStrategyLabel: "撞 5h 限额策略",
+    failoverStrategyLabel: "遇到 5h 限额时",
     failoverOff: "关闭",
     failoverHandoff: "自动切换备用模型（跨 Provider）",
     failoverWaitReset: "原会话等待 5h 重置后自动续跑",
@@ -390,7 +390,7 @@ export const UI_TEXT = {
     failoverMaxHandoffsLabel: "单任务最大自动切换次数",
     failoverMaxHandoffsHint: "防止多 Provider 间反复切换死循环。",
     failoverOverloadLabel: "服务过载（529）时也触发",
-    failoverOverloadHint: "将临时过载 / 容量不足纳入自动兜底触发条件。",
+    failoverOverloadHint: "临时过载或容量不足时也自动切换。",
     handoffNowBtn: "切换主控模型",
     handoffCardTitleFrom: "主控已交接至备用模型标签页",
     handoffCardTitleTo: "主控已接力接管",
@@ -399,7 +399,7 @@ export const UI_TEXT = {
     handoffReasonQuota: "触发 5h / 配额限额",
     handoffReasonOverload: "服务过载",
     handoffReasonManual: "手动切换",
-    handoffReasonFresh: "换新主控接棒",
+    handoffReasonFresh: "换新主控接手",
     handoffPreservedCount: (n: number) =>
       n === 0
         ? "尚未派发子会话"
