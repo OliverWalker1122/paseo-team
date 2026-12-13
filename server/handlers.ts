@@ -16,9 +16,11 @@ import {
   type LiveAgentStatusDto,
   type ProviderCatalogItemDto,
   type ProviderModelOptionDto,
+  readTeamGroupLabel,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
+  TEAM_GROUP_LABEL_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
@@ -26,7 +28,6 @@ import {
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
-  TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 import {
   detectPromptLanguage,
@@ -1749,7 +1750,7 @@ export function createTeamDispatchTool(
               ? { [TEAM_SLOT_LABEL_KEY]: String(slotIndex) }
               : {}),
             ...(trimmedScope ? { [TEAM_SCOPE_LABEL_KEY]: trimmedScope } : {}),
-            ...(trimmedGroup ? { [TEAM_WAVE_LABEL_KEY]: trimmedGroup } : {}),
+            ...(trimmedGroup ? { [TEAM_GROUP_LABEL_KEY]: trimmedGroup } : {}),
           };
 
           const defaultTitle =
@@ -1913,7 +1914,7 @@ export interface LiveAgentRecord {
   handoffFrom?: string | null;
   handoffTo?: string | null;
   scopeLabel?: string | null;
-  waveId?: string | null;
+  groupId?: string | null;
   resumableClosed?: boolean;
   background: boolean;
   archivedAt: string | null;
@@ -2001,11 +2002,7 @@ export function toLiveAgentRecord(
       labels[TEAM_SCOPE_LABEL_KEY].trim()
         ? labels[TEAM_SCOPE_LABEL_KEY].trim()
         : null,
-    waveId:
-      typeof labels[TEAM_WAVE_LABEL_KEY] === "string" &&
-      labels[TEAM_WAVE_LABEL_KEY].trim()
-        ? labels[TEAM_WAVE_LABEL_KEY].trim()
-        : null,
+    groupId: readTeamGroupLabel(labels),
     resumableClosed: isResumableClosedAgent(rawAgent),
     background: Boolean(a.background),
     archivedAt: typeof a.archivedAt === "string" ? a.archivedAt : null,
@@ -2208,17 +2205,17 @@ function resolveNodeSlotIndex(
   return fallbackIndex;
 }
 
-function canJoinParallelWave(
+function canJoinParallelGroup(
   prev:
     | {
         role: AgentRoleDto;
-        waveId?: string;
+        groupId?: string;
         members: LiveAgentRecord[];
       }
     | undefined,
   child: LiveAgentRecord,
   role: AgentRoleDto,
-  waveId: string | undefined,
+  groupId: string | undefined,
 ): boolean {
   if (!prev || prev.role !== role) return false;
 
@@ -2230,8 +2227,8 @@ function canJoinParallelWave(
     return true;
   }
 
-  // Wave IDs must match (either both unset or identical explicit wave strings).
-  if ((prev.waveId ?? "") !== (waveId ?? "")) return false;
+  // Group IDs must match (either both unset or identical explicit group strings).
+  if ((prev.groupId ?? "") !== (groupId ?? "")) return false;
 
   // Two active reviewers occupying the same explicit slot belong to sequential rounds.
   const childSlot = child.labels[TEAM_SLOT_LABEL_KEY]?.trim();
@@ -2246,7 +2243,7 @@ function canJoinParallelWave(
     return false;
   }
 
-  // A wave whose members all closed before this child started is an earlier finished wave.
+  // A group whose members all closed before this child started is an earlier finished stage.
   const allClosed = prev.members.every((m) => m.status === "closed");
   if (allClosed && prev.members.every((m) => m.updatedAt < child.createdAt)) {
     return false;
@@ -2427,77 +2424,83 @@ export function buildAgentTree(
     },
   ];
 
-  // Group direct children into chronological parallel waves:
-  // - Merge only into the immediately preceding wave of the same role when `waveId` matches,
-  //   slots do not collide, and the previous wave was not already closed before this child started.
-  // - Never pull a later sequential wave backward across intermediate review/expert stages.
+  // Group direct children into chronological parallel groups:
+  // - Merge only into the immediately preceding group of the same role when `groupId` matches,
+  //   slots do not collide, and the previous group was not already closed before this child started.
+  // - Never pull a later sequential group backward across intermediate review/expert stages.
   const roleLayerCounts = new Map<AgentRoleDto, number>();
-  let devWaveIndex = 0;
+  let devStageIndex = 0;
   let devopsStageIndex = 0;
   let expertStageIndex = 0;
-  let codeReviewRoundInWave = 0;
+  let codeReviewRoundInStage = 0;
   let planReviewRoundInStage = 0;
   let subagentStageIndex = 0;
-  const waves: Array<{
+  const groups: Array<{
     role: AgentRoleDto;
-    waveId?: string;
+    groupId?: string;
     members: LiveAgentRecord[];
   }> = [];
 
   for (const child of orderedDirectKids) {
     const role: AgentRoleDto =
       inferTeamRole({ labels: child.labels, title: child.title }) ?? "subagent";
-    const waveId =
-      child.waveId || child.labels[TEAM_WAVE_LABEL_KEY]?.trim() || undefined;
-    const prev = waves[waves.length - 1];
-    if (canJoinParallelWave(prev, child, role, waveId)) {
+    const groupId =
+      child.groupId || readTeamGroupLabel(child.labels) || undefined;
+    const prev = groups[groups.length - 1];
+    if (canJoinParallelGroup(prev, child, role, groupId)) {
       prev.members.push(child);
     } else {
-      waves.push({ role, ...(waveId ? { waveId } : {}), members: [child] });
+      groups.push({ role, ...(groupId ? { groupId } : {}), members: [child] });
     }
   }
 
   const allTreeAgents: LiveAgentRecord[] = [...lineage];
-  for (const wave of waves) {
-    const uniqueLayerNum = (roleLayerCounts.get(wave.role) ?? 0) + 1;
-    roleLayerCounts.set(wave.role, uniqueLayerNum);
+  for (const group of groups) {
+    const uniqueLayerNum = (roleLayerCounts.get(group.role) ?? 0) + 1;
+    roleLayerCounts.set(group.role, uniqueLayerNum);
 
     let displayStageIndex = uniqueLayerNum;
-    if (wave.role === "developer") {
-      devWaveIndex += 1;
-      codeReviewRoundInWave = 0;
+    if (group.role === "developer") {
+      devStageIndex += 1;
+      codeReviewRoundInStage = 0;
       planReviewRoundInStage = 0;
-      displayStageIndex = devWaveIndex;
-    } else if (wave.role === "devops") {
+      displayStageIndex = devStageIndex;
+    } else if (group.role === "devops") {
       devopsStageIndex += 1;
       displayStageIndex = devopsStageIndex;
-    } else if (wave.role === "expert") {
+    } else if (group.role === "expert") {
       expertStageIndex += 1;
       planReviewRoundInStage = 0;
       displayStageIndex = expertStageIndex;
-    } else if (wave.role === "code-reviewer") {
-      codeReviewRoundInWave += 1;
-      displayStageIndex = codeReviewRoundInWave;
-    } else if (wave.role === "plan-reviewer") {
+    } else if (group.role === "code-reviewer") {
+      codeReviewRoundInStage += 1;
+      displayStageIndex = codeReviewRoundInStage;
+    } else if (group.role === "plan-reviewer") {
       planReviewRoundInStage += 1;
       displayStageIndex = planReviewRoundInStage;
-    } else if (wave.role === "subagent") {
+    } else if (group.role === "subagent") {
       subagentStageIndex += 1;
       displayStageIndex = subagentStageIndex;
     }
 
-    const activeSlotCount = wave.members.filter(
+    const activeSlotCount = group.members.filter(
       (m) => !m.handoffTo || !liveMap.has(m.handoffTo),
     ).length;
-    const nodes = wave.members.map((agent, idx) => {
+    const nodes = group.members.map((agent, idx) => {
       allTreeAgents.push(agent);
-      const slotIdx = resolveNodeSlotIndex(agent, wave.role, idx);
-      return toGraphNode(agent, wave.role, slotIdx, wave.members.length, lang);
+      const slotIdx = resolveNodeSlotIndex(agent, group.role, idx);
+      return toGraphNode(
+        agent,
+        group.role,
+        slotIdx,
+        group.members.length,
+        lang,
+      );
     });
     layers.push({
-      layerId: `${wave.role}-${uniqueLayerNum}`,
+      layerId: `${group.role}-${uniqueLayerNum}`,
       title: layerTitleForRole(
-        wave.role,
+        group.role,
         displayStageIndex,
         lang,
         activeSlotCount,
@@ -2508,7 +2511,7 @@ export function buildAgentTree(
 
     // If any member spawned nested children (e.g. cross-worktree coordinator), render them below.
     const nested: LiveAgentRecord[] = [];
-    for (const member of wave.members) {
+    for (const member of group.members) {
       nested.push(...(childrenByParent.get(member.id) ?? []));
     }
     if (nested.length > 0) {
@@ -2522,7 +2525,7 @@ export function buildAgentTree(
         return toGraphNode(agent, role, slotIdx, nested.length, lang);
       });
       layers.push({
-        layerId: `${wave.role}-${uniqueLayerNum}-nested`,
+        layerId: `${group.role}-${uniqueLayerNum}-nested`,
         title: lang === "zh" ? "二级子会话" : "Nested Sessions",
         status: summarizeLayerStatus(nestedNodes),
         nodes: nestedNodes,

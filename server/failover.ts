@@ -17,6 +17,7 @@ import {
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
+  TEAM_GROUP_LABEL_KEY,
   TEAM_HANDOFF_COUNT_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -26,7 +27,7 @@ import {
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
-  TEAM_WAVE_LABEL_KEY,
+  readTeamGroupLabel,
 } from "../shared/contracts.ts";
 import { detectPromptLanguage, type UiLanguage } from "../shared/i18n.ts";
 import {
@@ -903,11 +904,11 @@ export class CoordinatorFailoverManager {
         continue;
       }
       if (options.groupId) {
-        if (rec.waveId === options.groupId) {
+        if (rec.groupId === options.groupId) {
           peers.push(rec);
         }
       } else {
-        if (rec.waveId) continue;
+        if (rec.groupId) continue;
         const peerRole =
           inferTeamRole({ labels: rec.labels, title: rec.title }) ?? "subagent";
         if (peerRole === options.role) {
@@ -1214,7 +1215,7 @@ export class CoordinatorFailoverManager {
         labels: childRec?.labels,
         title: agent.title,
       }) ?? "subagent";
-    const groupLabel = childRec?.waveId?.trim() || undefined;
+    const groupLabel = childRec?.groupId?.trim() || undefined;
     const batchKey =
       isPluginDispatched &&
       (groupLabel ||
@@ -2106,8 +2107,9 @@ export class CoordinatorFailoverManager {
         preservedLabels[TEAM_SLOT_LABEL_KEY] = labels[TEAM_SLOT_LABEL_KEY];
       }
       if (scopeLabel) preservedLabels[TEAM_SCOPE_LABEL_KEY] = scopeLabel;
-      if (labels[TEAM_WAVE_LABEL_KEY]) {
-        preservedLabels[TEAM_WAVE_LABEL_KEY] = labels[TEAM_WAVE_LABEL_KEY];
+      const groupLabel = readTeamGroupLabel(labels);
+      if (groupLabel) {
+        preservedLabels[TEAM_GROUP_LABEL_KEY] = groupLabel;
       }
 
       const createPayload = {

@@ -31,15 +31,16 @@ import {
   unsetRoles,
 } from "../server/handlers.ts";
 import {
+  LEGACY_TEAM_WAVE_LABEL_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
+  TEAM_GROUP_LABEL_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
-  TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 
 process.env.SKIP_DOTENV = "true";
@@ -1088,10 +1089,10 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         labels: {
           [TEAM_ROLE_LABEL_KEY]: "developer",
           [TEAM_SCOPE_LABEL_KEY]: "auth-api",
-          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+          [LEGACY_TEAM_WAVE_LABEL_KEY]: "batch-1",
         },
         scopeLabel: "auth-api",
-        waveId: "wave-1",
+        groupId: "batch-1",
         handoffGroup: "dev-auth-old",
         handoffTo: "dev-auth-bak",
         isTeamEnabled: false,
@@ -1116,10 +1117,10 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         labels: {
           [TEAM_ROLE_LABEL_KEY]: "developer",
           [TEAM_SCOPE_LABEL_KEY]: "settings-ui",
-          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+          [TEAM_GROUP_LABEL_KEY]: "batch-1",
         },
         scopeLabel: "settings-ui",
-        waveId: "wave-1",
+        groupId: "batch-1",
         isTeamEnabled: false,
         background: false,
         archivedAt: null,
@@ -1142,10 +1143,10 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         labels: {
           [TEAM_ROLE_LABEL_KEY]: "developer",
           [TEAM_SCOPE_LABEL_KEY]: "auth-api",
-          [TEAM_WAVE_LABEL_KEY]: "wave-1",
+          [TEAM_GROUP_LABEL_KEY]: "batch-1",
         },
         scopeLabel: "auth-api",
-        waveId: "wave-1",
+        groupId: "batch-1",
         handoffGroup: "dev-auth-old",
         handoffFrom: "dev-auth-old",
         isTeamEnabled: false,
@@ -1402,8 +1403,14 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   assert.deepEqual(createdPayloads[0].labels, {
     [TEAM_ROLE_LABEL_KEY]: "developer",
     [TEAM_SCOPE_LABEL_KEY]: "auth",
-    [TEAM_WAVE_LABEL_KEY]: "dev-1",
+    [TEAM_GROUP_LABEL_KEY]: "dev-1",
   });
+  assert.equal(
+    (createdPayloads[0].labels as Record<string, unknown>)[
+      LEGACY_TEAM_WAVE_LABEL_KEY
+    ],
+    undefined,
+  );
   assert.equal(
     (createdPayloads[0].metadata as Record<string, unknown>)[
       TEAM_DISPATCHED_METADATA_KEY
@@ -1532,7 +1539,33 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   assert.ok(lockEnters >= 4);
 });
 
-test("buildAgentTree preserves chronological waves across reused waveIds, resets review round per dev wave, and honors explicit reviewer slots", () => {
+test("toLiveAgentRecord reads paseo-team.group and falls back to legacy paseo-team.wave", () => {
+  const fromNew = toLiveAgentRecord({
+    id: "a-new",
+    title: "Developer",
+    labels: { [TEAM_GROUP_LABEL_KEY]: "dev-2" },
+  });
+  assert.equal(fromNew?.groupId, "dev-2");
+
+  const fromLegacy = toLiveAgentRecord({
+    id: "a-legacy",
+    title: "Developer",
+    labels: { [LEGACY_TEAM_WAVE_LABEL_KEY]: "legacy-1" },
+  });
+  assert.equal(fromLegacy?.groupId, "legacy-1");
+
+  const prefersNew = toLiveAgentRecord({
+    id: "a-both",
+    title: "Developer",
+    labels: {
+      [TEAM_GROUP_LABEL_KEY]: "dev-current",
+      [LEGACY_TEAM_WAVE_LABEL_KEY]: "dev-old",
+    },
+  });
+  assert.equal(prefersNew?.groupId, "dev-current");
+});
+
+test("buildAgentTree preserves chronological groups across reused groupIds, resets review round per dev stage, and honors explicit reviewer slots", () => {
   const mkNode = (
     id: string,
     role: string,
@@ -1540,7 +1573,8 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
     updatedAt: string,
     status: LiveAgentRecord["status"],
     extra?: {
-      wave?: string;
+      group?: string;
+      legacyGroup?: string;
       scope?: string;
       slot?: string;
       title?: string;
@@ -1559,14 +1593,17 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       thinkingOptionId: "high",
       labels: {
         [TEAM_ROLE_LABEL_KEY]: role,
-        ...(extra?.wave ? { [TEAM_WAVE_LABEL_KEY]: extra.wave } : {}),
+        ...(extra?.group ? { [TEAM_GROUP_LABEL_KEY]: extra.group } : {}),
+        ...(extra?.legacyGroup
+          ? { [LEGACY_TEAM_WAVE_LABEL_KEY]: extra.legacyGroup }
+          : {}),
         ...(extra?.scope ? { [TEAM_SCOPE_LABEL_KEY]: extra.scope } : {}),
         ...(extra?.slot !== undefined
           ? { [TEAM_SLOT_LABEL_KEY]: extra.slot }
           : {}),
       },
       scopeLabel: extra?.scope ?? null,
-      waveId: extra?.wave ?? null,
+      groupId: extra?.group ?? extra?.legacyGroup ?? null,
       isTeamEnabled: false,
       background: false,
       archivedAt: null,
@@ -1582,7 +1619,7 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
         id: "coord-seq",
         workspaceId: "w-seq",
         parentAgentId: null,
-        title: "多波次因果拓扑核验",
+        title: "多阶段因果拓扑核验",
         cwd: "/repo",
         status: "idle",
         provider: "antigravity",
@@ -1597,20 +1634,20 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       },
     ],
     mkNode(
-      "dev-wave1",
+      "dev-stage1",
       "developer",
       "2026-12-01T19:21:00Z",
       "2026-12-01T19:30:00Z",
       "closed",
-      { wave: "dev-1", scope: "issue-3-wave1" },
+      { legacyGroup: "dev-1", scope: "issue-3-stage1" },
     ),
     mkNode(
-      "cr-w1-1",
+      "cr-s1-1",
       "code-reviewer",
       "2026-12-01T19:31:00Z",
       "2026-12-01T19:45:00Z",
       "closed",
-      { slot: "0", title: "CR #1: 第一波" },
+      { slot: "0", title: "CR #1: 第一阶段" },
     ),
     mkNode(
       "exp-1",
@@ -1628,15 +1665,15 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       "closed",
       { slot: "1", title: "PR #2: 方案审查" },
     ),
-    // Hours later, Coordinator reuses `wave: "dev-1"` for a brand-new minimal rewrite:
-    // must NOT get pulled back into layer 1 as a fake "2 parallel" wave!
+    // Hours later, Coordinator reuses `group: "dev-1"` for a brand-new minimal rewrite:
+    // must NOT get pulled back into layer 1 as a fake "2 parallel" group!
     mkNode(
       "dev-minimal",
       "developer",
       "2026-12-02T06:26:00Z",
       "2026-12-02T07:10:00Z",
       "closed",
-      { wave: "dev-1", scope: "issue-3-minimal" },
+      { group: "dev-1", scope: "issue-3-minimal" },
     ),
     // Single targeted re-check dispatched to Reviewer #3 (`slot: "2"`):
     // must keep label `#3` instead of mislabeling as `#1`, and reset round title to `代码审查`!
@@ -1648,7 +1685,7 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       "idle",
       { slot: "2", title: "CR (Final): 定向复核" },
     ),
-    // A second distinct review batch on the SAME dev wave (same slot="2" spawned again) increments to Round 2
+    // A second distinct review batch on the SAME dev stage (same slot="2" spawned again) increments to Round 2
     mkNode(
       "cr-min-r2-slot2",
       "code-reviewer",
@@ -1678,13 +1715,13 @@ test("buildAgentTree preserves chronological waves across reused waveIds, resets
       {
         id: "developer-1",
         title: "开发实现",
-        nodeIds: ["dev-wave1"],
+        nodeIds: ["dev-stage1"],
         labels: ["开发者"],
       },
       {
         id: "code-reviewer-1",
         title: "代码审查",
-        nodeIds: ["cr-w1-1"],
+        nodeIds: ["cr-s1-1"],
         labels: ["代码审查 #1"],
       },
       {

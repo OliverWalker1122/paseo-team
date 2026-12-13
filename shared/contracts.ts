@@ -7,7 +7,20 @@ export const TEAM_DISPATCHED_METADATA_KEY = "paseo-team.dispatchedByPlugin";
 export const TEAM_ROLE_LABEL_KEY = "paseo-team.role";
 export const TEAM_SLOT_LABEL_KEY = "paseo-team.slot";
 export const TEAM_SCOPE_LABEL_KEY = "paseo-team.scope";
-export const TEAM_WAVE_LABEL_KEY = "paseo-team.wave";
+export const TEAM_GROUP_LABEL_KEY = "paseo-team.group";
+/** Read-only fallback for historical agents created before `paseo-team.group`. */
+export const LEGACY_TEAM_WAVE_LABEL_KEY = "paseo-team.wave";
+
+export function readTeamGroupLabel(
+  labels?: Readonly<Record<string, string>> | null,
+): string | null {
+  if (!labels) return null;
+  const current = labels[TEAM_GROUP_LABEL_KEY];
+  if (typeof current === "string" && current.trim()) return current.trim();
+  const legacy = labels[LEGACY_TEAM_WAVE_LABEL_KEY];
+  if (typeof legacy === "string" && legacy.trim()) return legacy.trim();
+  return null;
+}
 export const TEAM_HANDOFF_GROUP_METADATA_KEY = "paseo-team.handoffGroup";
 export const TEAM_HANDOFF_FROM_METADATA_KEY = "paseo-team.handoffFrom";
 export const TEAM_HANDOFF_TO_METADATA_KEY = "paseo-team.handoffTo";

@@ -27,9 +27,11 @@ import {
 } from "../server/quota.ts";
 import {
   COORDINATOR_HANDOFF_TIMELINE_KIND,
+  LEGACY_TEAM_WAVE_LABEL_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
+  TEAM_GROUP_LABEL_KEY,
   TEAM_HANDOFF_COUNT_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -38,7 +40,6 @@ import {
   TEAM_SUBAGENT_METADATA_KEY,
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
-  TEAM_WAVE_LABEL_KEY,
 } from "../shared/contracts.ts";
 
 process.env.SKIP_DOTENV = "true";
@@ -1771,7 +1772,8 @@ test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continu
     labels: {
       [TEAM_ROLE_LABEL_KEY]: "developer",
       [TEAM_SCOPE_LABEL_KEY]: "auth-api",
-      [TEAM_WAVE_LABEL_KEY]: "wave-1",
+      // Legacy label on pre-migration subagent should migrate cleanly to `paseo-team.group` on handoff.
+      [LEGACY_TEAM_WAVE_LABEL_KEY]: "batch-1",
     },
     createdAt: "2026-11-28T11:21:00Z",
     updatedAt: "2026-11-28T11:29:00Z",
@@ -1789,7 +1791,7 @@ test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continu
     labels: {
       [TEAM_ROLE_LABEL_KEY]: "developer",
       [TEAM_SCOPE_LABEL_KEY]: "settings-ui",
-      [TEAM_WAVE_LABEL_KEY]: "wave-1",
+      [TEAM_GROUP_LABEL_KEY]: "batch-1",
     },
     createdAt: "2026-11-28T11:21:05Z",
     updatedAt: "2026-11-28T11:28:00Z",
@@ -1831,7 +1833,7 @@ test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continu
     "paseo.parent-agent-id": "coord-p",
     [TEAM_ROLE_LABEL_KEY]: "developer",
     [TEAM_SCOPE_LABEL_KEY]: "auth-api",
-    [TEAM_WAVE_LABEL_KEY]: "wave-1",
+    [TEAM_GROUP_LABEL_KEY]: "batch-1",
   });
   assert.match(String(newDev.options.prompt), /git status/);
   assert.match(String(newDev.options.prompt), /auth-api/);
@@ -2360,7 +2362,7 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
     labels: {
       "paseo.parent-agent-id": "coord-fan",
       [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-      [TEAM_WAVE_LABEL_KEY]: "rev-r1",
+      [TEAM_GROUP_LABEL_KEY]: "rev-r1",
     },
     metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     createdAt: "2026-12-09T09:51:00.000Z",
@@ -2378,7 +2380,7 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
     labels: {
       "paseo.parent-agent-id": "coord-fan",
       [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-      [TEAM_WAVE_LABEL_KEY]: "rev-r1",
+      [TEAM_GROUP_LABEL_KEY]: "rev-r1",
     },
     metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     createdAt: "2026-12-09T09:51:05.000Z",
@@ -2909,7 +2911,7 @@ test("SDK stream restores adjacent verdict chunks, then defers one merged report
       status: agent.id === "a" ? "idle" : "running",
       labels: {
         [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-        [TEAM_WAVE_LABEL_KEY]: "R1",
+        [TEAM_GROUP_LABEL_KEY]: "R1",
       },
     });
   }
