@@ -9,8 +9,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { FocusSchema, TeamPresetSchema } from "../shared/contracts.ts";
 import {
   AUTO_MODEL,
+  configRevision,
   createEmptyConfig,
   defaultConfigPath,
   loadConfig,
@@ -273,4 +275,136 @@ test("normalizeRoleSpec and migrateConfig preserve per-role 1-level fallbacks an
   assert.deepEqual(reloaded.config.teams.Multi.codeReviewers[0].fallbacks, [
     { model: "codex/gpt-6.2-astra" },
   ]);
+});
+
+test("schema 5 retains independent focus and mirrors shared seats on migration", () => {
+  const limit = "🎯".repeat(60);
+  assert.equal(FocusSchema.parse("  " + limit + "  "), limit);
+  assert.equal(FocusSchema.parse("   "), undefined);
+  for (const invalid of [
+    limit + "a",
+    "\u001f",
+    "\u007f",
+    "\u009f",
+    "\tbad",
+    "bad\n",
+    "a\r\nb",
+    "a\u0085",
+    "a\u2028b",
+    "\u2029",
+    "a\0b",
+  ]) {
+    assert.equal(FocusSchema.safeParse(invalid).success, false);
+  }
+  const preset = {
+    coordinatorFocus: " scope ",
+    developer: {
+      model: "d/one",
+      focus: " a ",
+      fallbacks: [{ model: "b/two", focus: "ignored" }],
+    },
+    expert: { model: "e/one", focus: "line\nbreak" },
+    codeReviewers: [{ model: "r/one", focus: "code" }],
+    planReviewers: [{ model: "r/one", focus: "plan" }],
+  };
+  assert.equal(TeamPresetSchema.safeParse(preset).success, false);
+  const { teams, schemaVersion } = migrateConfig({
+    schemaVersion: 5,
+    teams: { A: preset, B: { ...preset, separatePlanReviewers: false } },
+  });
+  assert.equal(schemaVersion, 5);
+  assert.equal(teams.A.coordinatorFocus, "scope");
+  assert.equal(teams.A.separatePlanReviewers, true);
+  assert.equal(teams.A.expert.focus, undefined);
+  assert.deepEqual(teams.A.developer, {
+    model: "d/one",
+    focus: "a",
+    fallbacks: [{ model: "b/two" }],
+  });
+  assert.equal(teams.A.planReviewers[0].focus, "plan");
+  assert.equal(teams.B.planReviewers[0].focus, "code");
+});
+
+test("revision guards first save, normalized round trips and stale writes", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "team-rev-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  const first = loadConfig(file).config;
+  const revision = configRevision(first);
+  assert.match(revision, /^[a-f0-9]{64}$/);
+  const draft = structuredClone(first);
+  draft.teams.Standard.developer.focus = "  tests  ";
+  const saved = saveConfig(draft, file, revision);
+  assert.equal(saved.teams.Standard.developer.focus, "tests");
+  assert.notEqual(configRevision(saved), revision);
+  assert.throws(() => saveConfig(first, file, revision), /changed/);
+  assert.deepEqual(loadConfig(file).config, saved);
+  assert.deepEqual(saveConfig(saved, file, configRevision(saved)), saved);
+});
+
+test("schema 5 optionally persists devops spec and drops empty auto devops cleanly", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "team-devops-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+
+  const migrated = migrateConfig({
+    schemaVersion: 5,
+    default: "WithOps",
+    teams: {
+      WithOps: {
+        developer: { model: "codex/gpt-6" },
+        devops: {
+          model: "claude/claude-sonnet-5-5",
+          thinking: "medium",
+          mode: "auto",
+          focus: "  nginx and systemd  ",
+          fallbacks: [{ model: "codex/gpt-6", thinking: "low" }],
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+      EmptyOps: {
+        developer: { model: "codex/gpt-6" },
+        devops: { model: "auto" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+      LegacyNoOps: {
+        developer: { model: "codex/gpt-6" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+  });
+
+  assert.equal(migrated.schemaVersion, 5);
+  assert.deepEqual(migrated.teams.WithOps.devops, {
+    model: "claude/claude-sonnet-5-5",
+    thinking: "medium",
+    mode: "auto",
+    focus: "nginx and systemd",
+    fallbacks: [{ model: "codex/gpt-6", thinking: "low" }],
+  });
+  assert.equal(Object.hasOwn(migrated.teams.EmptyOps, "devops"), false);
+  assert.equal(Object.hasOwn(migrated.teams.LegacyNoOps, "devops"), false);
+  assert.equal(
+    TeamPresetSchema.safeParse(migrated.teams.WithOps).success,
+    true,
+  );
+  assert.equal(
+    TeamPresetSchema.safeParse(migrated.teams.LegacyNoOps).success,
+    true,
+  );
+
+  saveConfig(migrated, file);
+  const reloaded = loadConfig(file).config;
+  assert.deepEqual(
+    reloaded.teams.WithOps.devops,
+    migrated.teams.WithOps.devops,
+  );
+  assert.equal(reloaded.teams.LegacyNoOps.devops, undefined);
 });

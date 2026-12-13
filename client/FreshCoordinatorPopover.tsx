@@ -10,6 +10,7 @@ import {
   type ProviderCatalogItemDto,
 } from "../shared/contracts.ts";
 import { UI_TEXT, type UiLanguage } from "../shared/i18n.ts";
+import { concreteModels } from "./model-suggestions.ts";
 import { toUiLanguage } from "./locale.ts";
 
 export interface FreshCoordinatorAgentMeta {
@@ -33,8 +34,7 @@ function formatFullModel(
   provider?: string | null,
   model?: string | null,
 ): string {
-  if (!provider) return "";
-  if (!model) return provider;
+  if (!provider || !model) return "";
   return model.includes("/") ? model : `${provider}/${model}`;
 }
 
@@ -86,7 +86,9 @@ export function createFreshCoordinatorPopover(options: {
         .then((bundle) => {
           if (!alive) return;
           const list = Array.isArray(bundle?.providers) ? bundle.providers : [];
-          setProviders(list);
+          setProviders(
+            list.map((entry) => ({ ...entry, models: concreteModels(entry) })),
+          );
           setLoading(false);
         })
         .catch(() => {
@@ -100,7 +102,9 @@ export function createFreshCoordinatorPopover(options: {
 
     const availableProviders = useMemo(() => {
       const withModels = providers.filter(
-        (p) => p.models.length > 0 || p.provider === currentProvider,
+        (p) =>
+          p.models.length > 0 ||
+          (p.provider === currentProvider && currentFullModel),
       );
       return [...withModels].sort((a, b) => {
         if (a.provider === currentProvider) return -1;
@@ -108,7 +112,7 @@ export function createFreshCoordinatorPopover(options: {
         if (a.ready !== b.ready) return a.ready ? -1 : 1;
         return a.label.localeCompare(b.label);
       });
-    }, [providers, currentProvider]);
+    }, [providers, currentProvider, currentFullModel]);
 
     const activeProviderEntry = useMemo(
       () => availableProviders.find((p) => p.provider === selectedProvider),
@@ -156,7 +160,7 @@ export function createFreshCoordinatorPopover(options: {
       }
       const nextModel =
         entry.models.find((m) => m.isDefault) ?? entry.models[0];
-      setSelectedModel(nextModel?.fullId ?? entry.provider);
+      setSelectedModel(nextModel.fullId);
       setSelectedThinking(AUTO_VALUE);
       setSelectedMode(AUTO_VALUE);
     };
@@ -180,7 +184,7 @@ export function createFreshCoordinatorPopover(options: {
     const busy = submitting || options.isRelaying(agentId);
 
     const handleConfirm = async () => {
-      if (!agentId || busy) return;
+      if (!agentId || submitting || options.isRelaying(agentId)) return;
       setSubmitting(true);
       setErrorText(null);
       const selection: FreshRelaySelection = {};
@@ -208,6 +212,7 @@ export function createFreshCoordinatorPopover(options: {
         close();
       } catch (err) {
         setErrorText(err instanceof Error ? err.message : String(err));
+      } finally {
         setSubmitting(false);
       }
     };
@@ -231,7 +236,7 @@ export function createFreshCoordinatorPopover(options: {
       <View
         style={{
           width: 310,
-          maxWidth: 340,
+          maxWidth: "100%",
           padding: 12,
           gap: 10,
           backgroundColor: theme.colors.surface1,
@@ -459,6 +464,8 @@ export function createFreshCoordinatorPopover(options: {
           <Text
             style={{
               color: theme.colors.accentForeground,
+              flexShrink: 1,
+              textAlign: "center",
               fontSize: 12.5,
               fontWeight: "700",
             }}
@@ -466,7 +473,7 @@ export function createFreshCoordinatorPopover(options: {
             {busy
               ? t.freshPopoverStartingBtn
               : isSameSelection && currentFullModel
-                ? `${t.freshPopoverStartBtn}（${t.freshPopoverKeepCurrent}）`
+                ? t.freshPopoverStartCurrentBtn
                 : t.freshPopoverStartBtn}
           </Text>
         </Pressable>

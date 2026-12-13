@@ -1,5 +1,3 @@
-import type { UiLanguage } from "../shared/i18n.ts";
-
 export type PaseoTeamToolLeaf =
   | "paseo_team_dispatch"
   | "paseo_team_roster"
@@ -44,10 +42,7 @@ export function formatPaseoToolName(
 export function formatProviderToolAliasNote(
   tool: PaseoTeamToolLeaf,
   provider?: string | null,
-  lang: UiLanguage = "en",
 ): string {
   if (normalizeProviderId(provider) !== "antigravity") return "";
-  return lang === "zh"
-    ? `（若当前为懒加载 MCP，请通过 \`call_mcp_tool\` 传 \`ServerName="paseo", ToolName="${tool}"\` 调用）`
-    : ` (if Paseo MCP tools are lazy-loaded, invoke via \`call_mcp_tool\` with \`ServerName="paseo", ToolName="${tool}"\`)`;
+  return ` (if Paseo MCP tools are lazy-loaded, invoke via \`call_mcp_tool\` with \`ServerName="paseo", ToolName="${tool}"\`)`;
 }

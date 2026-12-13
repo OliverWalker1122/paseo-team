@@ -13,7 +13,7 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Pressable,
   type PressableStateCallbackType,
@@ -25,6 +25,8 @@ import {
   type ConfigBundleDto,
   type CoordinatorFailoverConfigDto,
   type CoordinatorFailoverStrategyDto,
+  FOCUS_MAX_LENGTH,
+  FocusSchema,
   getConfigBundleRpc,
   type PaseoTeamConfigDto,
   type ProviderCatalogItemDto,
@@ -36,12 +38,22 @@ import {
 } from "../shared/contracts.ts";
 import { UI_TEXT, type UiLanguage } from "../shared/i18n.ts";
 import { useUiLanguage } from "./locale.ts";
+import {
+  automaticMode,
+  concreteModels,
+  isDangerousModeId,
+  type ModeRole,
+  pickCrossProviderModel,
+  suggestModels,
+  supportsEffort,
+} from "./model-suggestions.ts";
 
 /** react-native-web adds `hovered` to the Pressable state on pointer devices. */
 type HoverState = PressableStateCallbackType & { hovered?: boolean };
 
 const AUTO_EFFORT = "auto";
 const AUTO_MODE = "auto_default";
+const EMPTY_OPTIONAL_SPEC: RoleModelSpecDto = { model: "auto" };
 const MODEL_BUTTON_WIDTH = 196;
 const EFFORT_BUTTON_WIDTH = 96;
 const MODE_BUTTON_WIDTH = 122;
@@ -61,10 +73,13 @@ function formatModelButtonLabel(
   modelValue: string,
   providers: ProviderCatalogItemDto[],
   lang: UiLanguage,
+  unsetLabel?: string,
 ): string {
   const t = UI_TEXT[lang];
   // "auto" is the stored marker for a role nobody has picked a model for yet.
-  if (!modelValue || modelValue === "auto") return t.unsetModelLabel;
+  if (!modelValue || modelValue === "auto") {
+    return unsetLabel ?? t.unsetModelLabel;
+  }
   const meta = findModelMeta(modelValue, providers);
   if (meta) {
     const prov = modelValue.split("/")[0] ?? "";
@@ -75,37 +90,6 @@ function formatModelButtonLabel(
 
 function capitalize(text: string): string {
   return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-function pickCrossProviderModel(
-  providers: ProviderCatalogItemDto[],
-  excludeModels: Array<string | undefined>,
-): string {
-  const usedProviders = new Set(
-    excludeModels
-      .filter((m): m is string => Boolean(m && m !== "auto"))
-      .map((m) => m.split("/")[0] ?? ""),
-  );
-  for (const p of providers) {
-    if (!p.ready || usedProviders.has(p.provider)) continue;
-    const defaultModel = p.models.find((m) => m.isDefault) ?? p.models[0];
-    if (defaultModel) return defaultModel.fullId;
-  }
-  for (const p of providers) {
-    if (!p.ready) continue;
-    const defaultModel = p.models.find((m) => m.isDefault) ?? p.models[0];
-    if (defaultModel) return defaultModel.fullId;
-  }
-  for (const p of providers) {
-    if (usedProviders.has(p.provider)) continue;
-    const defaultModel = p.models.find((m) => m.isDefault) ?? p.models[0];
-    if (defaultModel) return defaultModel.fullId;
-  }
-  for (const p of providers) {
-    const defaultModel = p.models.find((m) => m.isDefault) ?? p.models[0];
-    if (defaultModel) return defaultModel.fullId;
-  }
-  return "auto";
 }
 
 function effortChoicesFor(
@@ -121,29 +105,17 @@ function effortChoicesFor(
       label: capitalize(o.label),
     }));
   }
-  return [
-    { id: "low", label: "Low" },
-    { id: "medium", label: "Medium" },
-    { id: "high", label: "High" },
-  ];
+  return [];
 }
 
 function modeChoicesFor(
-  spec: BaseRoleModelSpecDto | RoleModelSpecDto | null,
-  providers: ProviderCatalogItemDto[],
+  entry?: ProviderCatalogItemDto,
 ): ProviderModeChoiceDto[] {
-  if (!spec || !spec.model || spec.model === "auto") return [];
-  const providerId = spec.model.split("/")[0] ?? "";
-  const entry = providers.find((p) => p.provider === providerId);
   if (!entry) return [];
   if (entry.modeOptions && entry.modeOptions.length > 0) {
     return entry.modeOptions;
   }
   return entry.modes.map((id) => ({ id, label: capitalize(id) }));
-}
-
-function isDangerousModeId(modeId: string): boolean {
-  return modeId === "full-access" || modeId === "bypassPermissions";
 }
 
 function PickerButton({
@@ -183,6 +155,7 @@ function PickerButton({
         justifyContent: "space-between",
         gap: 6,
         width,
+        maxWidth: "100%",
         paddingHorizontal: 10,
         paddingVertical: 7,
         borderRadius: 7,
@@ -299,10 +272,15 @@ function RoleModelRow({
   lang,
   title,
   hint,
+  unsetLabel,
+  resetLabel,
+  inheritedMode,
   spec,
+  role = "other",
   providers,
   fallbacks,
   onFallbacksChange,
+  onReset,
   onRemove,
   onChange,
 }: {
@@ -311,115 +289,144 @@ function RoleModelRow({
   lang: UiLanguage;
   title: string;
   hint?: string;
-  spec: RoleModelSpecDto | BaseRoleModelSpecDto | null;
+  unsetLabel?: string;
+  resetLabel?: string;
+  inheritedMode?: string;
+  spec: RoleModelSpecDto;
+  role?: ModeRole;
   providers: ProviderCatalogItemDto[];
   fallbacks?: BaseRoleModelSpecDto[];
   onFallbacksChange?: (next: BaseRoleModelSpecDto[]) => void;
+  onReset?: () => void;
   onRemove?: () => void;
   onChange: (next: RoleModelSpecDto | null) => void;
 }) {
   const t = UI_TEXT[lang];
-  const [modelOpen, setModelOpen] = useState(false);
-  const [effortOpen, setEffortOpen] = useState(false);
-  const [modeOpen, setModeOpen] = useState(false);
+  const [dialog, setDialog] = useState<
+    | {
+        owner: RoleModelSpecDto;
+        view: "model" | "effort" | "mode";
+      }
+    | {
+        owner: RoleModelSpecDto;
+        view: "confirm";
+        next: RoleModelSpecDto;
+        nextMode?: string;
+      }
+    | null
+  >(null);
+  const picker = dialog?.owner === spec ? dialog : null;
   const [fallbacksOpen, setFallbacksOpen] = useState(false);
   const [query, setQuery] = useState("");
 
   const roleFallbacks = fallbacks ?? [];
-  const currentModel = spec?.model || "auto";
+  const currentModel = spec.model || "auto";
   const effortChoices = useMemo(
     () => effortChoicesFor(spec, providers),
     [spec, providers],
   );
-  const currentEffort = spec?.thinking || AUTO_EFFORT;
+  const currentEffort = spec.thinking || AUTO_EFFORT;
   const effortLabel =
-    effortChoices.length === 0
+    currentEffort === AUTO_EFFORT
       ? t.effortDefault
-      : currentEffort === AUTO_EFFORT
-        ? t.effortDefault
-        : (effortChoices.find((c) => c.id === currentEffort)?.label ??
-          capitalize(currentEffort));
+      : (effortChoices.find((c) => c.id === currentEffort)?.label ??
+        capitalize(currentEffort));
 
-  const modeChoices = useMemo(
-    () => modeChoicesFor(spec, providers),
-    [spec, providers],
-  );
-  const currentMode = spec?.mode || AUTO_MODE;
+  const currentMode = spec.mode || AUTO_MODE;
+  const providerId = currentModel.split("/")[0];
+  const entry =
+    currentModel === "auto"
+      ? undefined
+      : providers.find((p) => p.provider === providerId);
+  const modeChoices = useMemo(() => modeChoicesFor(entry), [entry]);
+  const defaultMode = automaticMode(entry, role);
+  const effectiveMode =
+    currentMode === AUTO_MODE
+      ? (defaultMode ?? (currentModel === "auto" ? inheritedMode : undefined))
+      : currentMode;
   const modeLabel =
-    modeChoices.length === 0
-      ? t.modeDefault
-      : currentMode === AUTO_MODE
-        ? t.modeDefault
-        : (modeChoices.find((c) => c.id === currentMode)?.label ?? currentMode);
+    currentMode === AUTO_MODE || isDangerousModeId(effectiveMode)
+      ? (effectiveMode ??
+        (currentModel === "auto" ? t.modeDefault : t.unknownMode))
+      : (modeChoices.find((c) => c.id === currentMode)?.label ?? currentMode);
 
+  const pickerTitles = {
+    confirm: t.confirmChangeTitle,
+    model: t.selectModelTitle,
+    effort: t.effortLabel,
+    mode: t.modeLabel,
+  };
   const filteredGroups = useMemo(() => {
+    if (picker?.view !== "model") return [];
     const q = query.trim().toLowerCase();
-    return providers
-      .map((prov) => ({
-        provider: prov.provider,
-        label: prov.label,
-        ready: prov.ready,
-        models: prov.models.filter(
-          (m) =>
-            !q ||
-            m.fullId.toLowerCase().includes(q) ||
-            m.label.toLowerCase().includes(q) ||
-            prov.label.toLowerCase().includes(q),
-        ),
-      }))
-      .filter((g) => g.models.length > 0 || (!q && g.ready));
-  }, [providers, query]);
-
-  const preservedFallbacks =
-    spec && "fallbacks" in spec && spec.fallbacks && spec.fallbacks.length > 0
-      ? { fallbacks: spec.fallbacks }
-      : {};
-
-  const selectModel = (nextModel: string) => {
-    setModelOpen(false);
-    setQuery("");
-    const nextMeta = findModelMeta(nextModel, providers);
-    const keepThinking =
-      spec?.thinking &&
-      (!nextMeta ||
-        nextMeta.thinkingOptions.length === 0 ||
-        nextMeta.thinkingOptions.some((opt) => opt.id === spec.thinking))
-        ? spec.thinking
-        : nextMeta?.defaultThinkingId;
-    const nextProviderId = nextModel.split("/")[0] ?? "";
-    const nextProvider = providers.find((p) => p.provider === nextProviderId);
-    const keepMode =
-      spec?.mode && nextProvider && nextProvider.modes.includes(spec.mode)
-        ? spec.mode
-        : undefined;
-    onChange({
-      model: nextModel,
-      ...(keepThinking ? { thinking: keepThinking } : {}),
-      ...(keepMode ? { mode: keepMode } : {}),
-      ...preservedFallbacks,
+    return providers.flatMap((provider) => {
+      const models = concreteModels(provider).filter(
+        (m) =>
+          !q ||
+          m.fullId.toLowerCase().includes(q) ||
+          m.label.toLowerCase().includes(q) ||
+          provider.label.toLowerCase().includes(q),
+      );
+      return models.length ? [{ provider, models }] : [];
     });
+  }, [providers, query, picker?.view]);
+
+  const closePicker = () => {
+    setDialog(null);
+    setQuery("");
   };
 
-  const selectEffort = (id: string) => {
-    setEffortOpen(false);
-    if (!spec) return;
-    onChange({
-      model: spec.model,
-      ...(id === AUTO_EFFORT ? {} : { thinking: id }),
-      ...(spec.mode ? { mode: spec.mode } : {}),
-      ...preservedFallbacks,
-    });
+  const apply = (next: RoleModelSpecDto) => {
+    closePicker();
+    onChange(next);
+  };
+
+  const checkChange = (next: RoleModelSpecDto, nextMode?: string) => {
+    const losesMode = currentMode !== AUTO_MODE && !next.mode;
+    const losesEffort =
+      currentEffort !== AUTO_EFFORT && next.thinking !== currentEffort;
+    // Provider-specific modes have no shared privilege ordering. Show both
+    // ids whenever a transition might relax the existing restriction.
+    const initialAuto =
+      currentModel === "auto" &&
+      !effectiveMode &&
+      (nextMode === "auto" || nextMode === "auto-review");
+    const mayRaise =
+      !nextMode ||
+      isDangerousModeId(nextMode) ||
+      (!initialAuto && nextMode !== effectiveMode && nextMode !== "read-only");
+    if (losesMode || losesEffort || mayRaise) {
+      setDialog({ owner: spec, view: "confirm", next, nextMode });
+    } else {
+      apply(next);
+    }
+  };
+
+  const selectModel = (
+    provider: ProviderCatalogItemDto,
+    model: ProviderModelOptionDto,
+  ) => {
+    if (model.fullId === currentModel) return closePicker();
+    const mode =
+      currentMode !== AUTO_MODE && provider.modes.includes(currentMode)
+        ? currentMode
+        : undefined;
+    const thinking =
+      currentEffort !== AUTO_EFFORT && supportsEffort(model, currentEffort)
+        ? currentEffort
+        : supportsEffort(model, model.defaultThinkingId)
+          ? model.defaultThinkingId
+          : undefined;
+    checkChange(
+      { ...spec, model: model.fullId, thinking, mode },
+      mode ?? automaticMode(provider, role),
+    );
   };
 
   const selectMode = (id: string) => {
-    setModeOpen(false);
-    if (!spec) return;
-    onChange({
-      model: spec.model,
-      ...(spec.thinking ? { thinking: spec.thinking } : {}),
-      ...(id === AUTO_MODE ? {} : { mode: id }),
-      ...preservedFallbacks,
-    });
+    if (id === currentMode) return closePicker();
+    const mode = id === AUTO_MODE ? undefined : id;
+    checkChange({ ...spec, mode }, mode ?? defaultMode);
   };
 
   return (
@@ -437,8 +444,14 @@ function RoleModelRow({
           <PickerButton
             theme={theme}
             width={compact ? 190 : MODEL_BUTTON_WIDTH}
-            label={formatModelButtonLabel(currentModel, providers, lang)}
-            onPress={() => setModelOpen(true)}
+            muted={Boolean(unsetLabel && currentModel === "auto")}
+            label={formatModelButtonLabel(
+              currentModel,
+              providers,
+              lang,
+              unsetLabel,
+            )}
+            onPress={() => setDialog({ owner: spec, view: "model" })}
           />
           <PickerButton
             theme={theme}
@@ -446,17 +459,19 @@ function RoleModelRow({
             muted={effortChoices.length === 0 || currentEffort === AUTO_EFFORT}
             disabled={effortChoices.length === 0}
             label={effortLabel}
-            onPress={() => setEffortOpen(true)}
+            onPress={() => setDialog({ owner: spec, view: "effort" })}
           />
           <PickerButton
             theme={theme}
             width={MODE_BUTTON_WIDTH}
-            icon={isDangerousModeId(currentMode) ? "ShieldOff" : "ShieldCheck"}
-            tone={isDangerousModeId(currentMode) ? "warning" : undefined}
+            icon={
+              isDangerousModeId(effectiveMode) ? "ShieldOff" : "ShieldCheck"
+            }
+            tone={isDangerousModeId(effectiveMode) ? "warning" : undefined}
             muted={modeChoices.length === 0 || currentMode === AUTO_MODE}
             disabled={modeChoices.length === 0}
             label={modeLabel}
-            onPress={() => setModeOpen(true)}
+            onPress={() => setDialog({ owner: spec, view: "mode" })}
           />
           {onFallbacksChange ? (
             <Pressable
@@ -505,6 +520,25 @@ function RoleModelRow({
               </Text>
             </Pressable>
           ) : null}
+          {onFallbacksChange ? (
+            <FocusControl
+              theme={theme}
+              lang={lang}
+              title={title}
+              owner={spec}
+              value={spec.focus}
+              onSave={(focus) => onChange({ ...spec, focus })}
+            />
+          ) : null}
+          {onReset ? (
+            <ActionButton
+              theme={theme}
+              icon="RotateCcw"
+              label={resetLabel ?? t.devopsResetBtn}
+              accessibilityLabel={`${resetLabel ?? t.devopsResetBtn} · ${title}`}
+              onPress={onReset}
+            />
+          ) : null}
           {onRemove ? (
             <Pressable
               accessibilityRole="button"
@@ -530,116 +564,148 @@ function RoleModelRow({
           ) : null}
         </View>
 
-        <Modal
-          title={`${t.selectModelTitle} · ${title}`}
-          open={modelOpen}
-          onOpenChange={setModelOpen}
-        >
-          <Modal.Content contentContainerStyle={{ gap: 4 }}>
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder={t.searchModelPlaceholder}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              style={{
-                color: theme.colors.foreground,
-                fontSize: 13,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                marginBottom: 6,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface0,
-              }}
-            />
-
-            {filteredGroups.length === 0 ? (
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 12,
-                  padding: 10,
-                }}
-              >
-                {t.noMatchingModels}
-              </Text>
-            ) : (
-              filteredGroups.map((group) => (
-                <View key={group.provider}>
-                  <GroupLabel theme={theme} text={group.label} />
-                  {group.models.length === 0 ? (
-                    <OptionRow
+        {picker ? (
+          <Modal
+            title={`${pickerTitles[picker.view]} · ${title}`}
+            open
+            onOpenChange={(open) => {
+              if (!open) closePicker();
+            }}
+          >
+            <Modal.Content contentContainerStyle={{ gap: 6 }}>
+              {picker.view === "confirm" ? (
+                <>
+                  <Text
+                    style={{ color: theme.colors.statusWarning, fontSize: 13 }}
+                  >
+                    {t.changeWarning}
+                  </Text>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13 }}
+                  >
+                    {currentModel} → {picker.next.model}
+                  </Text>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13 }}
+                  >
+                    {t.modeLabel} · {effectiveMode ?? t.unknownMode} →{" "}
+                    {picker.nextMode ?? t.unknownMode}
+                  </Text>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13 }}
+                  >
+                    {t.effortLabel} · {spec.thinking ?? t.effortDefault} →{" "}
+                    {picker.next.thinking ?? t.effortDefault}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      justifyContent: "flex-end",
+                      gap: 8,
+                    }}
+                  >
+                    <ActionButton
                       theme={theme}
-                      title={t.providerDefaultModel}
-                      subtitle={group.provider}
-                      selected={currentModel === group.provider}
-                      onPress={() => selectModel(group.provider)}
+                      label={t.cancelBtn}
+                      onPress={closePicker}
                     />
+                    <ActionButton
+                      theme={theme}
+                      danger
+                      label={t.confirmChange}
+                      onPress={() => apply(picker.next)}
+                    />
+                  </View>
+                </>
+              ) : picker.view === "model" ? (
+                <>
+                  <TextInput
+                    value={query}
+                    onChangeText={setQuery}
+                    placeholder={t.searchModelPlaceholder}
+                    placeholderTextColor={theme.colors.foregroundMuted}
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 13,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      marginBottom: 6,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface0,
+                    }}
+                  />
+                  {filteredGroups.length === 0 ? (
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 12,
+                        padding: 10,
+                      }}
+                    >
+                      {query.trim() ? t.noMatchingModels : t.noReadyModels}
+                    </Text>
                   ) : (
-                    group.models.map((m) => (
-                      <OptionRow
-                        key={m.fullId}
-                        theme={theme}
-                        title={m.label}
-                        subtitle={m.fullId}
-                        selected={currentModel === m.fullId}
-                        onPress={() => selectModel(m.fullId)}
-                      />
+                    filteredGroups.map(({ provider, models }) => (
+                      <View key={provider.provider}>
+                        <GroupLabel theme={theme} text={provider.label} />
+                        {models.map((model) => (
+                          <OptionRow
+                            key={model.fullId}
+                            theme={theme}
+                            title={model.label || model.id}
+                            subtitle={model.fullId}
+                            selected={currentModel === model.fullId}
+                            onPress={() => selectModel(provider, model)}
+                          />
+                        ))}
+                      </View>
                     ))
                   )}
-                </View>
-              ))
-            )}
-          </Modal.Content>
-        </Modal>
-
-        <Modal
-          title={`${t.effortLabel} · ${title}`}
-          open={effortOpen}
-          onOpenChange={setEffortOpen}
-        >
-          <Modal.Content contentContainerStyle={{ gap: 2 }}>
-            {[
-              { id: AUTO_EFFORT, label: t.effortDefault },
-              ...effortChoices,
-            ].map((choice) => (
-              <OptionRow
-                key={choice.id}
-                theme={theme}
-                title={choice.label}
-                selected={currentEffort === choice.id}
-                onPress={() => selectEffort(choice.id)}
-              />
-            ))}
-          </Modal.Content>
-        </Modal>
-
-        <Modal
-          title={`${t.modeLabel} · ${title}`}
-          open={modeOpen}
-          onOpenChange={setModeOpen}
-        >
-          <Modal.Content contentContainerStyle={{ gap: 2 }}>
-            {[
-              {
-                id: AUTO_MODE,
-                label: t.modeDefaultOption,
-                description: t.modeDefaultDesc,
-              },
-              ...modeChoices,
-            ].map((choice) => (
-              <OptionRow
-                key={choice.id}
-                theme={theme}
-                title={choice.label}
-                subtitle={choice.description ?? choice.id}
-                selected={currentMode === choice.id}
-                onPress={() => selectMode(choice.id)}
-              />
-            ))}
-          </Modal.Content>
-        </Modal>
+                </>
+              ) : picker.view === "effort" ? (
+                [
+                  { id: AUTO_EFFORT, label: t.effortDefault },
+                  ...effortChoices,
+                ].map((choice) => (
+                  <OptionRow
+                    key={choice.id}
+                    theme={theme}
+                    title={choice.label}
+                    selected={currentEffort === choice.id}
+                    onPress={() =>
+                      apply({
+                        ...spec,
+                        thinking:
+                          choice.id === AUTO_EFFORT ? undefined : choice.id,
+                      })
+                    }
+                  />
+                ))
+              ) : (
+                [
+                  {
+                    id: AUTO_MODE,
+                    label: t.modeDefaultOption,
+                    description: defaultMode ?? t.unknownMode,
+                  },
+                  ...modeChoices,
+                ].map((choice) => (
+                  <OptionRow
+                    key={choice.id}
+                    theme={theme}
+                    title={choice.label}
+                    subtitle={choice.description ?? choice.id}
+                    selected={currentMode === choice.id}
+                    onPress={() => selectMode(choice.id)}
+                  />
+                ))
+              )}
+            </Modal.Content>
+          </Modal>
+        ) : null}
       </SettingsRow>
 
       {onFallbacksChange && fallbacksOpen ? (
@@ -682,7 +748,7 @@ function RoleModelRow({
                 label={t.failoverAddFallback}
                 onPress={() => {
                   const initial = pickCrossProviderModel(providers, [
-                    spec?.model,
+                    spec.model,
                   ]);
                   onFallbacksChange([{ model: initial }]);
                 }}
@@ -697,6 +763,7 @@ function RoleModelRow({
                   compact={compact}
                   lang={lang}
                   title={t.roleFallbackSlot(idx)}
+                  role={role}
                   spec={fb}
                   providers={providers}
                   onChange={(next) => {
@@ -730,7 +797,7 @@ function RoleModelRow({
                     label={t.failoverAddFallback}
                     onPress={() => {
                       const initial = pickCrossProviderModel(providers, [
-                        spec?.model,
+                        spec.model,
                         ...roleFallbacks.map((f) => f.model),
                       ]);
                       onFallbacksChange([...roleFallbacks, { model: initial }]);
@@ -752,6 +819,7 @@ function ActionButton({
   icon,
   primary,
   danger,
+  accessibilityLabel,
   onPress,
 }: {
   theme: PluginTheme;
@@ -759,6 +827,7 @@ function ActionButton({
   icon?: string;
   primary?: boolean;
   danger?: boolean;
+  accessibilityLabel?: string;
   onPress: () => void;
 }) {
   const fg = primary
@@ -769,9 +838,11 @@ function ActionButton({
   return (
     <Pressable
       accessibilityRole="button"
+      accessibilityLabel={accessibilityLabel ?? label}
       onPress={onPress}
       style={({ hovered }: HoverState) => ({
         flexDirection: "row",
+        maxWidth: "100%",
         alignItems: "center",
         gap: 5,
         paddingHorizontal: 10,
@@ -788,6 +859,7 @@ function ActionButton({
       <Text
         style={{
           color: fg,
+          flexShrink: 1,
           fontSize: 12,
           fontWeight: "600",
         }}
@@ -795,6 +867,249 @@ function ActionButton({
         {label}
       </Text>
     </Pressable>
+  );
+}
+
+function FocusControl({
+  theme,
+  lang,
+  title,
+  owner,
+  value,
+  onSave,
+}: {
+  theme: PluginTheme;
+  lang: UiLanguage;
+  title: string;
+  owner: RoleModelSpecDto | TeamPresetDto;
+  value?: string;
+  onSave: (focus?: string) => void;
+}) {
+  const t = UI_TEXT[lang];
+  const label = `${title} · ${t.focusLabel}`;
+  // Reviewer indices are reused after removal. A draft belongs to the
+  // exact seat that opened it, never to the next occupant of the row.
+  const [edit, setEdit] = useState<{
+    owner: typeof owner;
+    text: string;
+  } | null>(null);
+  const open = edit?.owner === owner;
+  const text = open ? edit.text : "";
+  const parsed = open ? FocusSchema.safeParse(text) : null;
+  const save = () => {
+    if (!open || !parsed?.success) return;
+    setEdit(null);
+    if (parsed.data !== value) onSave(parsed.data);
+  };
+  return (
+    <>
+      <ActionButton
+        theme={theme}
+        icon={value ? "Check" : "Pencil"}
+        label={t.focusLabel}
+        accessibilityLabel={label}
+        onPress={() => setEdit({ owner, text: value ?? "" })}
+      />
+      {open ? (
+        <Modal
+          title={label}
+          open
+          onOpenChange={(next) => {
+            if (!next) setEdit(null);
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ gap: 10 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              {t.focusHint}
+            </Text>
+            <TextInput
+              autoFocus
+              accessibilityLabel={label}
+              value={text}
+              onChangeText={(next) => setEdit({ owner, text: next })}
+              onSubmitEditing={save}
+              returnKeyType="done"
+              multiline={false}
+              maxLength={FOCUS_MAX_LENGTH}
+              placeholder={t.focusPlaceholder}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={{
+                color: theme.colors.foreground,
+                fontSize: 13,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface0,
+              }}
+            />
+            <Text
+              style={{
+                color: parsed?.success
+                  ? theme.colors.foregroundMuted
+                  : theme.colors.statusDanger,
+                fontSize: 12,
+              }}
+            >
+              {parsed?.success
+                ? `${text.length} / ${FOCUS_MAX_LENGTH}`
+                : t.focusInvalid(FOCUS_MAX_LENGTH)}
+            </Text>
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                justifyContent: "flex-end",
+                gap: 8,
+              }}
+            >
+              {text ? (
+                <ActionButton
+                  theme={theme}
+                  label={t.focusClear}
+                  onPress={() => setEdit({ owner, text: "" })}
+                />
+              ) : null}
+              <ActionButton
+                theme={theme}
+                label={t.cancelBtn}
+                onPress={() => setEdit(null)}
+              />
+              {parsed?.success ? (
+                <ActionButton
+                  theme={theme}
+                  primary
+                  label={t.focusSave}
+                  onPress={save}
+                />
+              ) : null}
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </>
+  );
+}
+
+function ModelSuggestions({
+  theme,
+  lang,
+  name,
+  preset,
+  providers,
+  onApply,
+}: {
+  theme: PluginTheme;
+  lang: UiLanguage;
+  name: string;
+  preset: TeamPresetDto;
+  providers: ProviderCatalogItemDto[];
+  onApply: (patch: Partial<TeamPresetDto>) => void;
+}) {
+  const t = UI_TEXT[lang];
+  const [preview, setPreview] = useState<TeamPresetDto | null>(null);
+  const { missing, providerCount, patch } = useMemo(
+    () => suggestModels(preset, providers, lang),
+    [preset, providers, lang],
+  );
+  if (!missing.length) return null;
+  const canApply = missing.some((row) => row.model);
+  const hintStyle = { color: theme.colors.foregroundMuted, fontSize: 12 };
+  const hint = !providerCount
+    ? t.noReadyModels
+    : [
+        providerCount === 1 && canApply && t.singleProvider,
+        missing.some((row) => !row.model) && t.manualModelHint,
+      ]
+        .filter(Boolean)
+        .join(" ");
+  return (
+    <View style={{ paddingHorizontal: 14, paddingVertical: 10, gap: 6 }}>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 200, gap: 3 }}>
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: 13,
+              fontWeight: "600",
+            }}
+          >
+            {t.missingModels}
+          </Text>
+          <Text style={hintStyle}>
+            {missing.map((row) => row.title).join(" · ")}
+          </Text>
+        </View>
+        {canApply ? (
+          <ActionButton
+            theme={theme}
+            primary
+            label={t.previewModels}
+            onPress={() => setPreview(preset)}
+          />
+        ) : null}
+      </View>
+      {hint ? <Text style={hintStyle}>{hint}</Text> : null}
+      {preview === preset && canApply ? (
+        <Modal
+          title={t.previewModels}
+          open
+          onOpenChange={(next) => {
+            if (!next) setPreview(null);
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ gap: 12 }}>
+            <Text style={hintStyle}>{t.previewHint(name)}</Text>
+            {missing.map(({ title, model }) => (
+              <Text
+                key={title}
+                style={{ color: theme.colors.foreground, fontSize: 13 }}
+              >
+                {title} →{" "}
+                <Text style={{ fontWeight: "600" }}>
+                  {model ?? t.manualModel}
+                </Text>
+              </Text>
+            ))}
+            {!preset.separatePlanReviewers ? (
+              <Text style={hintStyle}>{t.sharedReview}</Text>
+            ) : null}
+            {hint ? <Text style={hintStyle}>{hint}</Text> : null}
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                justifyContent: "flex-end",
+                gap: 8,
+              }}
+            >
+              <ActionButton
+                theme={theme}
+                label={t.cancelBtn}
+                onPress={() => setPreview(null)}
+              />
+              <ActionButton
+                theme={theme}
+                primary
+                label={t.confirmModels}
+                onPress={() => {
+                  setPreview(null);
+                  onApply(patch);
+                }}
+              />
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </View>
   );
 }
 
@@ -810,15 +1125,17 @@ function initialTeamName(res: ConfigBundleDto): string {
   );
 }
 
-export function TeamConfigView({
-  theme,
-  compact,
-  cwd,
-}: {
+interface TeamConfigProps {
   theme: PluginTheme;
   compact: boolean;
   cwd?: string;
-}) {
+}
+
+export function TeamConfigView(props: TeamConfigProps) {
+  return <TeamConfigEditor key={props.cwd ?? ""} {...props} />;
+}
+
+function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
   const toast = useToast();
   const lang = useUiLanguage();
   const getBundle = useRpc(getConfigBundleRpc);
@@ -826,44 +1143,62 @@ export function TeamConfigView({
 
   const cacheKey = cwd ?? "";
   const cached = bundleCache.get(cacheKey) ?? null;
-  const [bundle, setBundle] = useState<ConfigBundleDto | null>(cached);
-  const [draft, setDraft] = useState<PaseoTeamConfigDto | null>(
-    cached?.config ?? null,
-  );
-  const [selectedTeam, setSelectedTeam] = useState<string>(
-    cached ? initialTeamName(cached) : "",
-  );
+  const [selection, setSelection] = useState({
+    bundle: cached,
+    selectedTeam: cached ? initialTeamName(cached) : "",
+    status: "loading" as "loading" | "ready" | "saving" | "error" | "refreshed",
+  });
+  // The save RPC replaces the entire config. Only the current, refreshed
+  // snapshot may submit, once, even if two events arrive before a render.
+  const current = useRef<typeof selection | null>(null);
+  const publish = (next: typeof selection) => {
+    current.current = next;
+    setSelection(next);
+  };
+  const independentPlans = useRef(new Map<string, RoleModelSpecDto[]>());
   const [newTeamName, setNewTeamName] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [coordFallbacksOpen, setCoordFallbacksOpen] = useState(false);
-  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let active = true;
     void getBundle(cwd ? { cwd } : {})
       .then((res) => {
-        bundleCache.set(cacheKey, res);
         if (!active) return;
-        setBundle(res);
-        setDraft(res.config);
-        setSelectedTeam((prev) =>
-          prev && res.config.teams[prev] ? prev : initialTeamName(res),
-        );
+        bundleCache.set(cacheKey, res);
+        publish({
+          bundle: res,
+          selectedTeam: initialTeamName(res),
+          status: "ready",
+        });
       })
       .catch((err) => {
+        if (!active) return;
+        setSelection((prev) => ({ ...prev, status: "error" }));
         toast.error(err instanceof Error ? err.message : String(err));
       });
     return () => {
       active = false;
+      current.current = null;
     };
   }, [cacheKey, cwd, getBundle, toast]);
 
-  if (!bundle || !draft) {
-    return <Loading />;
-  }
-
+  const { bundle, selectedTeam, status } = selection;
   const t = UI_TEXT[lang];
+  if (status === "error") {
+    return (
+      <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+        {t.setupLoadError}
+      </Text>
+    );
+  }
+  if (!bundle) return <Loading />;
+  const draft = bundle.config;
+  const saving = status === "saving";
+  const refreshed = status === "refreshed";
+  const ready = status === "ready" || refreshed;
+
   const teamNames = Object.keys(draft.teams);
   const activeName = draft.teams[selectedTeam]
     ? selectedTeam
@@ -873,27 +1208,78 @@ export function TeamConfigView({
     : undefined;
   const isDefault = draft.default === activeName;
 
-  const persistNextConfig = async (nextConfig: PaseoTeamConfigDto) => {
-    setDraft(nextConfig);
-    setSaving(true);
+  const persistNextConfig = async (
+    nextConfig: PaseoTeamConfigDto,
+    nextTeam = activeName,
+  ) => {
+    if (!ready || current.current !== selection) return;
+    const pending = { ...selection, status: "saving" as const };
+    publish(pending);
     try {
       const updated = await saveBundle({
         config: nextConfig,
+        ...(bundle.revision !== undefined
+          ? { expectedRevision: bundle.revision }
+          : {}),
         ...(cwd ? { cwd } : {}),
       });
+      if (current.current !== pending) return;
+      if (bundle.revision !== undefined && !updated.revision) {
+        throw new Error("Missing configuration revision");
+      }
+      // Schema 5 mirrors code seats while reviews are shared. Remember
+      // independent seats for this editing session only after a saved change.
+      const plans = independentPlans.current;
+      if (!updated.config.teams[activeName]) plans.delete(activeName);
+      else if (
+        activePreset?.separatePlanReviewers &&
+        !updated.config.teams[activeName].separatePlanReviewers
+      )
+        plans.set(activeName, activePreset.planReviewers);
+      else if (!draft.teams[nextTeam]) {
+        const independent = plans.get(activeName);
+        if (independent) plans.set(nextTeam, independent.map(cloneRoleSpec));
+      }
       bundleCache.set(cacheKey, updated);
-      setBundle(updated);
-      setDraft(updated.config);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
+      publish({ bundle: updated, selectedTeam: nextTeam, status: "ready" });
+    } catch {
+      if (current.current !== pending) return;
+      // A rejected RPC may have written successfully. Discard this snapshot
+      // and any hidden edits before allowing another whole-config save.
+      const loading = {
+        ...selection,
+        bundle: null,
+        status: "loading" as const,
+      };
+      publish(loading);
+      if (bundleCache.get(cacheKey) === bundle) bundleCache.delete(cacheKey);
+      independentPlans.current.clear();
+      try {
+        const latest = await getBundle(cwd ? { cwd } : {});
+        if (current.current !== loading) return;
+        bundleCache.set(cacheKey, latest);
+        publish({
+          bundle: latest,
+          selectedTeam: latest.config.teams[activeName]
+            ? activeName
+            : initialTeamName(latest),
+          status: "refreshed",
+        });
+        toast.error(t.saveUnconfirmed);
+      } catch {
+        if (current.current !== loading) return;
+        publish({ ...loading, status: "error" });
+        toast.error(t.setupLoadError);
+      }
     }
   };
 
   const updatePreset = (patch: Partial<TeamPresetDto>) => {
     if (!activeName || !activePreset) return;
     const merged: TeamPresetDto = { ...activePreset, ...patch };
+    if (merged.devops === undefined) {
+      delete merged.devops;
+    }
     if (!merged.separatePlanReviewers) {
       merged.planReviewers = [...merged.codeReviewers];
     }
@@ -924,6 +1310,9 @@ export function TeamConfigView({
       ? {
           ...activePreset,
           developer: cloneRoleSpec(activePreset.developer),
+          ...(activePreset.devops
+            ? { devops: cloneRoleSpec(activePreset.devops) }
+            : {}),
           expert: cloneRoleSpec(activePreset.expert),
           codeReviewers: activePreset.codeReviewers.map(cloneRoleSpec),
           planReviewers: activePreset.planReviewers.map(cloneRoleSpec),
@@ -935,13 +1324,15 @@ export function TeamConfigView({
           separatePlanReviewers: false,
           planReviewers: [{ model: "auto" }, { model: "auto" }],
         };
-    setSelectedTeam(name);
     setNewTeamName("");
     setCreateOpen(false);
-    void persistNextConfig({
-      ...draft,
-      teams: { ...draft.teams, [name]: nextPreset },
-    });
+    void persistNextConfig(
+      {
+        ...draft,
+        teams: { ...draft.teams, [name]: nextPreset },
+      },
+      name,
+    );
   };
 
   const handleDeletePreset = (name: string) => {
@@ -960,13 +1351,15 @@ export function TeamConfigView({
       draft.default && draft.default !== name
         ? draft.default
         : (Object.keys(nextTeams)[0] ?? null);
-    if (selectedTeam === name) setSelectedTeam(nextDefault ?? "");
-    void persistNextConfig({
-      ...draft,
-      default: nextDefault,
-      teams: nextTeams,
-      projects: nextProjects,
-    });
+    void persistNextConfig(
+      {
+        ...draft,
+        default: nextDefault,
+        teams: nextTeams,
+        projects: nextProjects,
+      },
+      nextDefault ?? "",
+    );
   };
 
   const sameModelBlindspot =
@@ -1007,6 +1400,7 @@ export function TeamConfigView({
   const hasAnyBackupConfigured =
     failover.fallbacks.length > 0 ||
     Boolean(activePreset?.developer.fallbacks?.length) ||
+    Boolean(activePreset?.devops?.fallbacks?.length) ||
     Boolean(activePreset?.expert?.fallbacks?.length) ||
     Boolean(activePreset?.codeReviewers.some((r) => r.fallbacks?.length)) ||
     Boolean(activePreset?.planReviewers.some((r) => r.fallbacks?.length));
@@ -1018,6 +1412,7 @@ export function TeamConfigView({
 
   return (
     <ScrollView
+      keyboardShouldPersistTaps="handled"
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{
         paddingHorizontal: compact ? 12 : 24,
@@ -1025,6 +1420,9 @@ export function TeamConfigView({
       }}
     >
       <View
+        key={activeName}
+        pointerEvents={ready ? "auto" : "none"}
+        accessibilityState={{ busy: !ready }}
         style={{
           width: "100%",
           maxWidth: 880,
@@ -1051,16 +1449,24 @@ export function TeamConfigView({
           </Text>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Icon
-              name={saving ? "Loader" : "Check"}
+              name={refreshed ? "AlertTriangle" : ready ? "Check" : "Loader"}
               size={12}
               color={
-                saving
-                  ? theme.colors.foregroundMuted
-                  : theme.colors.statusSuccess
+                refreshed
+                  ? theme.colors.statusWarning
+                  : !ready
+                    ? theme.colors.foregroundMuted
+                    : theme.colors.statusSuccess
               }
             />
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {saving ? t.savingStatus : t.savedStatus}
+              {refreshed
+                ? t.refreshed
+                : saving
+                  ? t.savingStatus
+                  : ready
+                    ? t.savedStatus
+                    : t.loadingSetup}
             </Text>
           </View>
         </View>
@@ -1097,8 +1503,22 @@ export function TeamConfigView({
                 label:
                   draft.default === name ? `${name}${t.defaultSuffix}` : name,
               }))}
-              onValueChange={(value) => setSelectedTeam(value)}
+              disabled={!ready}
+              onValueChange={(selectedTeam) => {
+                if (ready && current.current === selection)
+                  publish({ ...selection, selectedTeam });
+              }}
             />
+            {activePreset ? (
+              <ModelSuggestions
+                theme={theme}
+                lang={lang}
+                name={activeName}
+                preset={activePreset}
+                providers={bundle.providers}
+                onApply={updatePreset}
+              />
+            ) : null}
             {isDefault ? (
               <SettingsRow
                 label={t.presetDefaultRow}
@@ -1209,6 +1629,18 @@ export function TeamConfigView({
                       {t.roleFallbacksBtn(failover.fallbacks.length)}
                     </Text>
                   </Pressable>
+                  {activePreset ? (
+                    <FocusControl
+                      theme={theme}
+                      lang={lang}
+                      title={t.coordRoleTitle}
+                      owner={activePreset}
+                      value={activePreset.coordinatorFocus}
+                      onSave={(coordinatorFocus) =>
+                        updatePreset({ coordinatorFocus })
+                      }
+                    />
+                  ) : null}
                 </View>
               </SettingsRow>
 
@@ -1267,6 +1699,7 @@ export function TeamConfigView({
                           compact={compact}
                           lang={lang}
                           title={t.roleFallbackSlot(idx)}
+                          role="coordinator"
                           spec={spec}
                           providers={bundle.providers}
                           onChange={(next) => {
@@ -1337,6 +1770,7 @@ export function TeamConfigView({
                   lang={lang}
                   title={t.devRoleTitle}
                   hint={t.devRoleHint}
+                  role="developer"
                   spec={activePreset.developer}
                   fallbacks={activePreset.developer.fallbacks}
                   providers={bundle.providers}
@@ -1357,6 +1791,67 @@ export function TeamConfigView({
               </SettingsCard>
             </SettingsSection>
 
+            <SettingsSection title={t.sectionDevops} info={t.sectionDevopsInfo}>
+              <SettingsCard>
+                <RoleModelRow
+                  theme={theme}
+                  compact={compact}
+                  lang={lang}
+                  title={t.devopsRoleTitle}
+                  hint={t.devopsRoleHint}
+                  unsetLabel={t.devopsUnsetLabel}
+                  resetLabel={t.devopsResetBtn}
+                  inheritedMode={
+                    activePreset.developer.mode ??
+                    automaticMode(
+                      activePreset.developer.model !== "auto"
+                        ? bundle.providers.find(
+                            (p) =>
+                              p.provider ===
+                              activePreset.developer.model.split("/")[0],
+                          )
+                        : undefined,
+                      "other",
+                    )
+                  }
+                  spec={activePreset.devops ?? EMPTY_OPTIONAL_SPEC}
+                  fallbacks={activePreset.devops?.fallbacks}
+                  providers={bundle.providers}
+                  onChange={(next) => {
+                    if (!next) return;
+                    const isEmpty =
+                      (!next.model || next.model === "auto") &&
+                      !next.thinking &&
+                      !next.mode &&
+                      !next.focus &&
+                      !next.fallbacks?.length;
+                    updatePreset({ devops: isEmpty ? undefined : next });
+                  }}
+                  onFallbacksChange={(nextFallbacks) => {
+                    const base = activePreset.devops ?? EMPTY_OPTIONAL_SPEC;
+                    const next: RoleModelSpecDto = {
+                      ...base,
+                      ...(nextFallbacks.length > 0
+                        ? { fallbacks: nextFallbacks }
+                        : { fallbacks: undefined }),
+                    };
+                    const isEmpty =
+                      (!next.model || next.model === "auto") &&
+                      !next.thinking &&
+                      !next.mode &&
+                      !next.focus &&
+                      !next.fallbacks?.length;
+                    updatePreset({ devops: isEmpty ? undefined : next });
+                  }}
+                  onReset={
+                    activePreset.devops
+                      ? () => updatePreset({ devops: undefined })
+                      : undefined
+                  }
+                />
+              </SettingsCard>
+            </SettingsSection>
+
             <SettingsSection
               title={t.sectionReview}
               info={t.sectionReviewInfo}
@@ -1366,10 +1861,11 @@ export function TeamConfigView({
                   icon="Plus"
                   label={t.addCodeReviewerBtn}
                   onPress={() => {
-                    const initial = pickCrossProviderModel(bundle.providers, [
-                      activePreset.developer.model,
-                      ...activePreset.codeReviewers.map((r) => r.model),
-                    ]);
+                    const initial = pickCrossProviderModel(
+                      bundle.providers,
+                      activePreset.codeReviewers.map((r) => r.model),
+                      [activePreset.developer.model, activePreset.expert.model],
+                    );
                     updatePreset({
                       codeReviewers: [
                         ...activePreset.codeReviewers,
@@ -1486,13 +1982,15 @@ export function TeamConfigView({
                   label={t.separatePlanRevTitle}
                   hint={t.separatePlanRevHint}
                   value={activePreset.separatePlanReviewers ?? false}
-                  onValueChange={(value) =>
+                  onValueChange={(value) => {
                     updatePreset({
                       separatePlanReviewers: value,
-                      planReviewers:
-                        activePreset.codeReviewers.map(cloneRoleSpec),
-                    })
-                  }
+                      planReviewers: (
+                        independentPlans.current.get(activeName) ??
+                        activePreset.codeReviewers
+                      ).map(cloneRoleSpec),
+                    });
+                  }}
                 />
                 {activePreset.separatePlanReviewers ? (
                   <>
@@ -1560,9 +2058,10 @@ export function TeamConfigView({
                         onPress={() => {
                           const initial = pickCrossProviderModel(
                             bundle.providers,
+                            activePreset.planReviewers.map((r) => r.model),
                             [
+                              activePreset.expert.model,
                               activePreset.developer.model,
-                              ...activePreset.planReviewers.map((r) => r.model),
                             ],
                           );
                           updatePreset({

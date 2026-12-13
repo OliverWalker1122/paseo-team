@@ -8,182 +8,103 @@ English | [简体中文](./README.zh-CN.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](./package.json)
 [![Paseo](https://img.shields.io/badge/paseo-%3E%3D0.17.3-informational)](https://paseo.sh)
 
-A lightweight [Paseo](https://paseo.sh) plugin for role-separated multi-agent coding: configure models, reasoning effort, permission modes, and cross-provider backup models per role once, toggle **Team mode** in any composer (including New Workspace), and inspect the live agent DAG powered directly by Paseo's native sessions.
+Paseo Team turns the current [Paseo](https://paseo.sh) chat into a Coordinator. Ask it to fix a bug, divide a change across modules or send a proposal for independent review. Each member works in a native Paseo session in the same workspace. Open the team graph to follow the work and inspect the original conversations.
 
-## Why
+## Get started
 
-When one agent writes code and judges its own work, it often misses its own blind spots. At the same time, heavy plugin-side state machines drift out of sync with the host app. Paseo Team keeps things minimal and reliable:
+Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one provider, check model access and review the permissions you grant. Multiple sessions, retries and handoffs can cost money. Cross-provider review and recovery require multiple providers. We have not tested every platform and provider combination.
 
-- **Single source of truth**: Paseo's live agent tree is the only state. There is no local `task.json` state machine, no stale workspace lock, and no regex parsing of model replies.
-- **Split-brain-safe plugin dispatch**: Your open chat acts as Coordinator and dispatches Developer, Expert, and Reviewers through `paseo_team_dispatch` over Paseo's public SDK, keeping parent-child topology intact without binding static completion callbacks to superseded coordinators.
-- **Per-role model, permission & backup setup**: Configure provider, model, reasoning effort, permission mode (`auto`, `full-access`, `bypassPermissions`, etc.), and collapsible cross-provider **Backup** models per role once in **Team → Setup**.
-
-## Features
-
-- **Composer Team toggle everywhere**: Click the **Users** (`Team mode`) toggle in the composer toolbar on **New Workspace**, **draft chats**, or **existing chats** — or run `/paseo-team <goal>` directly.
-- **Clear role separation & evidence-backed verification**:
-  - **Coordinator** owns goals, task breakdown, acceptance criteria, dispatch, and review adjudication without editing repository product code or micromanaging line-by-line coding.
-  - **Developer** is the only role that edits repository source files, choosing the cleanest implementation against full source context. Supports both **parallel Developers** across disjoint module file allowlists (each running only its own targeted checks to avoid build-slot contention) and **sequential small steps** when multiple changes touch coupled files.
-  - **On-demand Expert** isolates deep source reading and architecture contract design for cross-module changes or unclear root causes (and can be explicitly triggered or skipped per prompt), and automatically steps in if a review fails to converge after 2 rounds.
-  - **Unlimited independent full-scope Code & Plan Reviewers**: add as many reviewers as you want in **Team → Setup**; reviewers enforce clear `blocking:` vs `advice:` severity boundaries and lock Round 2 to verifying R1 blocker fixes and regressions. If real blockers still remain after 2 rounds, **Expert** automatically performs a one-time structural rethink (reconfirming requirements → feature trade-offs → abstraction & layering → architectural refactor), applying internal abstraction/refactoring upgrades automatically without pushing architectural guesswork onto you. Ordinary tasks default to the first 2 reviewers while complex/high-risk tasks (or explicit `all reviewers`) escalate to all configured reviewers.
-- **Cross-provider quota protection & session-preserving handoff**:
-  - Configure a shared 5h / usage-limit policy (**Switch to backup model**, **Wait for quota reset and continue**, **Switch first, wait if all exhausted**, or **Off**) plus per-role cross-provider **Backup** chains.
-  - When the Coordinator hands off to a backup tab in the same workspace, existing Developer and Reviewer sessions are preserved intact, subagent completion reports route dynamically to the sole active Coordinator, and the previous tab remains visible and readable with dispatch authority fenced off.
-  - Note: if you enable **Wait for quota reset**, avoid running another auto-resume watchdog plugin simultaneously on Team sessions to prevent duplicate continuation prompts.
-- **Your workspace, your Git history**: Subagents inherit your open Paseo workspace (local checkout or Paseo worktree) without hidden `.worktrees`, unsolicited branch switches, commits, merges, or pushes.
-- **Live Team DAG & Running/History views**:
-  - Real-time updates stream directly from Paseo daemon (`agents.list({ subscribe: {} })` + active-session reconciliation), strictly scoped to Team sessions (never hijacking ordinary non-team chats or other Paseo skills).
-  - Shows high-contrast role cards, parallel development stages (`Development · N parallel`), handoff chains, subagent **Done** status, recovery banners, and a terminal **Round complete** card linking back to the main chat.
-- **English and Chinese**: UI follows the Paseo app language with clean localized role labels; agent instructions follow the language of your prompt.
-
-## Requirements
-
-- Paseo 0.17.3 or later
-- At least one connected agent provider, such as Claude, Codex, Antigravity or Pi
-- Node.js 22.18 or later (for plugin development only)
-
-## Installation
-
-Install from GitHub:
+To install the GitHub version on the intended host, run the following command.
 
 ```bash
 paseo plugin add git:OliverWalker1122/paseo-team
 ```
 
-Or install from a local clone:
+A Git install uses the remote repository. Local changes are visible only in a checkout that contains them. See [Contributing](./CONTRIBUTING.md) for development and local testing.
 
-```bash
-git clone https://github.com/OliverWalker1122/paseo-team.git
-cd paseo-team
-npm ci
-paseo plugin add "$(pwd)"
+1. Open **Team → Setup** or run `/paseo-team setup`. Select a preset. The Coordinator uses the current chat's model.
+2. Choose **Preview suggestions**, check the models and select **Apply suggestions**. Choose any remaining models manually, including the on-demand Expert. Check reasoning effort and permissions on every primary and backup.
+3. Turn on **Team mode** in a new workspace, draft or existing chat. Alternatively, send a goal in an idle chat.
+
+```text
+/paseo-team Fix CSV export for multiline fields, add regression tests and use 2 reviewers
 ```
 
-After editing a local clone, run `paseo plugin reload paseo-team`.
+![Team Setup showing a configured preset with Developer and two Code Reviewers](./assets/team-en.png)
 
-## Usage
+This example uses a configured preset. Available models, modes and reasoning options come from your host.
 
-1. Open **Team → Setup** in the Paseo sidebar and pick a model, reasoning effort, and permission mode for each role (add more Code/Plan Reviewers or expand **Backup** on any role as needed).
-2. Start a team session in either way:
-   - On **New Workspace** or a **draft chat**: turn on the **Team mode** (`Users`) toggle in the composer toolbar and send your task directly.
-   - In an **existing chat**: run `/paseo-team <task goal>` (or click the **Team mode** toggle).
-3. Click the **Team** pill above the composer to inspect the live DAG, switch the Coordinator to a backup model, or jump between subagents and your main chat.
+## Choose a team
 
-### Commands
+The six roles have fixed responsibilities. The **Coordinator** defines acceptance criteria, dispatches work and resolves disagreements. The **Developer** edits files and runs checks. The optional **DevOps** role handles remote/VPS inspection, read-only SSH queries, log/process/container checks and authorized deployments in an isolated session without modifying repository product source code. The **Expert** investigates causes and proposes designs. **Plan Reviewers** assess proposals before implementation. **Code Reviewers** examine changes and affected callers.
 
-| Command                                | What it does                                           |
-| -------------------------------------- | ------------------------------------------------------ |
-| `/paseo-team <task goal>`              | Starts a team workflow with this chat as coordinator   |
-| `/paseo-team setup`                    | Opens role model, permission, backup, and preset setup |
-| `/paseo-team status`                   | Opens the workspace live **Team** view                 |
-| `/paseo-team handoff [provider/model]` | Manually hands off the Coordinator to a backup tab     |
+The protocol guides the Coordinator by risk. Explicit requests take priority. These are model instructions, so check the actual assignments in the chat.
 
-### Optional phrases in the goal
+| Level  | Typical work                                          | Suggested workflow                                                                              |
+| ------ | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| None   | Small copy edits, operational checks or waived review | Developer or DevOps alone                                                                       |
+| Light  | Local fix with a clear boundary                       | One Code Reviewer                                                                               |
+| Medium | Routine work across files                             | Start with one reviewer. Seek a second provider's opinion for blockers or sensitive boundaries. |
+| Heavy  | Shared storage, concurrency or unclear causes         | Expert first, plan review as needed, then two or more parallel Code Reviewers where available   |
 
-| Phrase                  | Effect                                                        |
-| ----------------------- | ------------------------------------------------------------- |
-| `with review`           | Require code review                                           |
-| `plan review`           | Require plan review before implementation                     |
-| `no review`             | Skip review for this request                                  |
-| `use 2 reviewers`       | Dispatch the first 2 configured code reviewers for this round |
-| `all reviewers`         | Dispatch all configured code reviewers                        |
-| `2 plan reviewers`      | Dispatch the first 2 configured plan reviewers                |
-| `2 parallel developers` | Split disjoint modules across 2 parallel Developers           |
-| `single developer`      | Force a single Developer session                              |
-| `use expert`            | Dispatch Expert first to draft the architecture contract      |
-| `no expert`             | Skip up-front Expert planning and dispatch Developer directly |
-| `use preset <name>`     | Use a preset other than the default                           |
+For disjoint file sets, request `2 parallel developers`. Give each a separate write scope and targeted checks. Keep coupled edits sequential, reusing a Developer within the same phase while opening a fresh session for independent phases or DevOps handoffs to avoid context bloat. All members share the selected checkout or worktree.
 
-Chinese equivalents are supported too; see [README.zh-CN.md](./README.zh-CN.md).
+In round one, each reviewer independently examines the full assigned scope and reports `APPROVE`, `REQUEST_CHANGES` or `BLOCKED`. Reviewers separate `blocking:` findings from `advice:`. For a local fix, round two reuses the relevant reviewer and checks accepted blockers and new regressions. If serious issues remain, the protocol calls for one Expert rethink, then a user decision if the revised approach still fails to converge.
 
-## Architecture
+### Presets and focus
 
-```mermaid
-flowchart LR
-  C["Coordinator (current chat / backup chain)"] --> E["Expert (optional / complex tasks)"]
-  E --> P["Plan Reviewers (N independent full-scope)"]
-  C --> D1["Developer #1 (module A)"]
-  C --> D2["Developer #2 (module B, parallel)"]
-  P --> D1
-  P --> D2
-  D1 --> R1["Code Reviewer #1 (full-scope)"]
-  D2 --> R2["Code Reviewer #2..N (full-scope)"]
-  R1 --> S["Round complete (return to Coordinator)"]
-  R2 --> S
-```
+- New configurations include **Standard** and **Fast**. Model suggestions fill only empty or `auto` required seats after confirmation; **DevOps** is optional and falls back to the Developer's model, settings and backups when unset, while still launching in an isolated session with DevOps instructions. You can assign DevOps its own model, reasoning effort, permission mode, focus and backups, or reset it to follow Developer in one click. Suggestions use ready providers with concrete model IDs, check configured effort and mode, and avoid dangerous automatic defaults. An unavailable or incompatible seat can require manual selection.
+- Suggestions first try to separate each primary from its backup providers, then prefer a different model ID if necessary. Reviewers favor providers different from the Developer and Expert. With limited choices the same provider may be reused. Different models on one provider can share quota.
+- Use **Focus** to add a topic such as “keyboard navigation”. Each value is a single line of up to 120 UTF-16 units after trimming. It is quoted as data and cannot grant tool permissions. The protocol asks reviewers to retain their full first-round scope and severity rules. A new assignment includes the seat's focus. Follow-ups are sent verbatim. Backup handoff can carry the primary seat's focus.
+- Plan review shares code review seats, focus and backups until you turn on **Separate plan reviewers**. Switching back to shared seats saves the shared settings. You can restore the separate seats during the same edit session.
+- Model changes save automatically. A manual switch that could relax permissions or lose an explicit effort setting shows a comparison for confirmation. Check the actual provider mode before starting. Provider defaults vary.
 
-- **Focused server hooks**:
-  - `agent.create.before` / `agent.open.before`: injects concise role guides for Team subagents (zero custom tools), injects the resolved role roster + team protocol on Turn 1 when Team mode is enabled, attaches `paseo_team_dispatch` + `paseo_team_roster` on active chats, strips plugin tools with a read-only notice on superseded tabs, and blocks native `create_agent` bypasses from Team coordinators.
-  - `agent.permission.before`: auto-allows `paseo_team_dispatch`, `paseo_team_roster`, and read-only Paseo queries on active Team coordinators while denying native dispatch bypasses and superseded handoff tabs.
-  - `agent.turn.before` / `agent.turn.after` / `agent.close.after` / `agent.archive.after`: tracks Team-only cross-provider quota handoffs, serialized per-tree failover, single-path subagent result routing to the current active coordinator, and optional fail-closed wait-for-reset recovery.
-- **Shared real-time stream hub**: one reference-counted daemon `agents.list({ subscribe: {} })` stream per server instance feeds all open **Team** tabs, the **Running / History** screen, and workspace row badges, with reconnect snapshot replacement and conditional active-session reconciliation.
+### Commands and live status
 
-## Configuration
+| Command                                | Action                                                                       |
+| -------------------------------------- | ---------------------------------------------------------------------------- |
+| `/paseo-team <goal>`                   | Start work in the current chat                                               |
+| `/paseo-team use <preset>`             | Pin a preset for this chat without sending a message (or `default` to reset) |
+| `/paseo-team setup`                    | Edit presets and recovery settings                                           |
+| `/paseo-team status`                   | Open the conversation graph                                                  |
+| `/paseo-team handoff [provider/model]` | Request a switch to a configured backup or the specified model               |
+| `/paseo-team fresh [provider/model]`   | Ask the current Coordinator for a checklist for a new chat                   |
 
-Settings are saved to `~/.config/paseo-team/config.json` (or `$XDG_CONFIG_HOME/paseo-team/config.json`) in schema v5:
+Include phrases such as `use preset Fast`, `use expert`, `no expert`, `plan review`, `2 plan reviewers`, `with review`, `all reviewers`, `no review` or `single developer` in the goal. Use **Team** above the composer to open the graph, start a fresh coordinator, or open **Switch preset** for zero-turn preset switching in the current chat (alias `/paseo-team preset <preset>`). The sidebar groups active teams, pending attention and recovery under **Live**, and inactive teams under **History**. Idle means no turn is running in that session. Read the review and verification results before accepting changes.
 
-```json
-{
-  "schemaVersion": 5,
-  "default": "Standard",
-  "teams": {
-    "Standard": {
-      "developer": {
-        "model": "codex/gpt-5.4",
-        "thinking": "high",
-        "mode": "full-access",
-        "fallbacks": [{ "model": "claude/claude-sonnet-4-5" }]
-      },
-      "expert": {
-        "model": "claude/claude-opus-4-5",
-        "thinking": "high"
-      },
-      "codeReviewers": [
-        { "model": "claude/claude-opus-4-5", "thinking": "high" },
-        { "model": "codex/gpt-5.4", "thinking": "high" }
-      ],
-      "separatePlanReviewers": false,
-      "planReviewers": []
-    }
-  },
-  "projects": {},
-  "coordinatorFailover": {
-    "strategy": "handoff",
-    "fallbacks": [{ "model": "codex/gpt-5.4", "thinking": "high" }],
-    "maxHandoffs": 3,
-    "triggerOnOverload": false
-  }
-}
-```
+## Context and delivery
 
-When `mode` is omitted for a role, Paseo Team automatically picks the provider's recommended non-interactive mode (`auto-review` → `auto` → `acceptEdits` for Developer → provider default).
+All LLM-facing prompts, role guides, kickoff headers, tool responses and bridged reports use unified pure English while instructing the Coordinator to always reply in the user's language; Setup, the team graph, notices and inline directives remain bilingual in English and Simplified Chinese (with read-only support for legacy Chinese kickoff bubbles). For a given provider, the full team guide starts with a stable English protocol followed by the active preset, Coordinator focus, task constraints and roster. This arrangement supports prefix KV cache reuse where available. Actual cache hits and costs depend on the provider. The kickoff sends the goal and current team context without repeating the full protocol. A Coordinator missing it can request it from `paseo_team_roster`.
 
-## Security and privacy
+The plugin reads whole turns for member results, rejoins adjacent fragments with matching turn and message IDs, and can group parallel reports. Long replies are summarized with detected blockers, verification excerpts and a local report path when saving succeeds. A parsed verdict is evidence for the Coordinator to assess. Missing fragments or unusual formatting can affect the result.
 
-- Everything stays local on your machine. The plugin has no telemetry and makes no external network calls.
-- Before sending any cross-provider handoff context, Paseo Team automatically redacts common secret patterns (private keys, Bearer/Authorization headers, API keys, and credential assignments).
-- Provider-level and repository-level security rules stay in your own global provider instructions and repo policies rather than being duplicated in plugin prompts.
+With the 0.17.3 SDK, messages sent on behalf of an agent use `sourceAgentId` and `activeTurnBehavior: "queue"` when supported. A busy member cannot accept rework through dispatch. Merged reports without an agent source and Fresh checklist requests wait for a busy Coordinator's turn to end. If the SDK explicitly reports that the host lacks provenance support, plain sends also wait for idle. Delivery retries are bounded. Check the target conversation after timeouts before resending.
 
-To report a vulnerability, see [SECURITY.md](./SECURITY.md).
+## Recovery and Fresh
+
+Automatic quota recovery starts **off**. Choose cross-provider handoff, waiting for quota reset, or handoff followed by waiting if backups run out. Coordinator backups and the recovery policy are shared across presets. Configure member backups on each seat. Access, usage reporting and reset information vary. Avoid running a second auto-resume tool on the same sessions.
+
+A Coordinator handoff keeps existing member sessions and redirects reports toward the new Coordinator. The old tab stays visible and plugin dispatch is blocked there. **Start fresh coordinator** requests a checklist, then tries to open a new chat using the current or selected model. The new Coordinator is asked to acknowledge the checklist and wait for instructions. A submitted request does not confirm a handoff or the completeness of the checklist. If no new chat appears, check both the graph and the original chat. You can retry once the server clears the pending request.
+
+## Permissions and data
+
+The plugin reads session activity, timelines, model catalogs and usage. It can create sessions, send prompts and automatically allow team dispatch, roster access, selected queries and responses to a team's pending questions. Role guides do not sandbox tools or files. Prefer restricted modes, especially for review. Check both primary and backup permissions. A Coordinator switch may inherit unattended access such as `full-access` or `bypassPermissions`.
+
+Paseo can send prompts, code, tool results, reports and handoff context to your chosen providers, including backups. Pattern-based redaction can miss secrets. Keep sensitive material out of prompts and screenshots. Host history and provider retention policies apply separately.
+
+The host uses `$XDG_CONFIG_HOME/paseo-team/` or `~/.config/paseo-team/` by default.
+
+| Path                   | What to expect                                                                                                                                                                    |
+| ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config.json`          | Schema 5 stores presets, project choices and recovery settings. Optional fields include `coordinatorFocus`, `devops` and seat `focus`. Settings persist until changed or removed. |
+| `delivery-outbox.json` | Pending messages, buffered batches and recent delivery IDs. Loading skips pending items and batches older than 24 hours with valid timestamps.                                    |
+| `reports/`             | Long member replies after redaction. Saving a report attempts to prune files older than seven days.                                                                               |
+
+Files can remain on disk beyond these intervals. Setup uses a SHA-256 revision of the normalized configuration. With a versioned server, saves include `expectedRevision` to reject stale writes. On a conflict or an unconfirmed save, Setup reloads the latest configuration. Check it before applying the edit again. Older clients that omit the revision lack this protection.
 
 ## Development
 
-```bash
-npm ci
-npm run ci               # format check, Markdown lint, typecheck, plugin audit, L1 + L2 tests
-npm run test:unit        # L1: unit, prompt, failover, handler & client UI tests (offline, <1s)
-npm run test:integration # L2: server hooks, RPCs & live stream subscription tests (offline, <1s)
-npm run test:coverage    # L1 + L2 with Node native coverage report and 80% line gate
-npm run coverage:badge   # regenerate .github/badges/coverage.svg
-npm run test:e2e         # L3: live Paseo daemon E2E smoke test (opt-in)
-npm run format           # apply Prettier
-```
-
-Client code must stay cross-platform (React Native primitives + `@getpaseo/plugin/client/ui` only, no DOM or `node:` imports). `npm run check:plugin` enforces this.
-
-## Contributing
-
-Issues and pull requests are welcome. Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md) first.
+Use Node.js 22.18 or later and `npm ci`. Run `npm run ci`, `npm run check:listing` and `npm run test:coverage` for offline verification. See [Contributing](./CONTRIBUTING.md), the [Code of Conduct](./CODE_OF_CONDUCT.md) and [security reporting instructions](./SECURITY.md).
 
 ## License
 

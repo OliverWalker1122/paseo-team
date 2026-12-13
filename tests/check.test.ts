@@ -1,8 +1,23 @@
 import assert from "node:assert/strict";
+import {
+  mkdir,
+  mkdtemp,
+  rm,
+  symlink,
+  writeFile,
+  copyFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import pkg from "../package.json" with { type: "json" };
 import {
   auditClientOrSharedSource,
   checkRepository,
+  markdownSources,
+  isSensitivePath,
+  validateMarkdownLinks,
   validateOverviewContent,
   validatePluginManifest,
 } from "../scripts/check.mjs";
@@ -13,6 +28,9 @@ import {
 } from "../scripts/coverage.mjs";
 
 test("repository passes plugin manifest, cross-platform client audit, and markdown checks", async () => {
+  for (const file of ["OVERVIEW.md", "OVERVIEW.zh-CN.md", "assets/"]) {
+    assert.ok(pkg.files.includes(file), `Missing package entry: ${file}`);
+  }
   assert.deepEqual(await checkRepository(), []);
   assert.deepEqual(await checkRepository(undefined, { lintOnly: true }), []);
 });
@@ -41,29 +59,125 @@ test("auditClientOrSharedSource catches DOM globals, HTML tags, and server/node 
   );
 });
 
-test("validatePluginManifest and validateOverviewContent enforce Paseo registry rules", () => {
-  assert.ok(validatePluginManifest("{}").length > 0);
-  assert.deepEqual(
-    validatePluginManifest(
-      JSON.stringify({
-        id: "paseo-team",
-        name: "Paseo Team",
-        requirements: { paseo: ">=0.17.3" },
-      }),
-    ),
-    [],
-  );
+const manifest = {
+  id: "paseo-team",
+  name: "Paseo Team",
+  description: "Coordinate coding agents in Paseo.",
+  translations: { "zh-CN": { name: "Paseo 团队", description: "协作开发。" } },
+  requirements: { paseo: ">=0.17.3" },
+  media: [],
+};
 
-  assert.ok(
-    validateOverviewContent("Contains an em dash — here.").some((e: string) =>
-      e.includes("em dash"),
-    ),
+test("both descriptions are required, but only listing requires a UI screenshot", () => {
+  const source = JSON.stringify(manifest);
+  assert.deepEqual(validatePluginManifest(source), []);
+  assert.match(
+    validatePluginManifest(source, { listing: true }).join(),
+    /media is empty/,
   );
-  assert.ok(
-    validateOverviewContent("Run paseo plugin install foo").some((e: string) =>
-      e.includes("install command"),
-    ),
+  assert.ok(validatePluginManifest("{}").length > 0);
+  for (const change of [
+    { description: "" },
+    { description: "First. Second." },
+    { translations: {} },
+    { translations: { "zh-CN": { name: "团队", description: "English." } } },
+    { media: "assets/team.png" },
+    { icon: "assets/icon.jpg" },
+    { translations: { ...manifest.translations, "zh-cn": { name: "团队" } } },
+    {
+      translations: { ...manifest.translations, fr: { media: ["../bad.png"] } },
+    },
+    { translations: { ...manifest.translations, fr: { extra: "bad" } } },
+  ]) {
+    assert.ok(
+      validatePluginManifest(JSON.stringify({ ...manifest, ...change }))
+        .length > 0,
+    );
+  }
+});
+
+test("media must be local screenshot paths under assets, even outside listing mode", () => {
+  const source = JSON.stringify({ ...manifest, media: ["assets/team.png"] });
+  assert.deepEqual(validatePluginManifest(source, { listing: true }), []);
+  for (const part of [".env", ".ENVrc", ".envxxxx", ".ssh", "account.pem"]) {
+    assert.ok(isSensitivePath("assets/" + part + "/screen.png"));
+  }
+  for (const image of [
+    null,
+    "https://example.com/team.png",
+    "/assets/team.png",
+    "assets/../team.png",
+    "assets/%2e%2e/team.png",
+    "assets/.envrc/team.png",
+    "assets/team.svg",
+    "assets/team.png?download",
+  ]) {
+    const source = JSON.stringify({ ...manifest, media: [image] });
+    assert.match(validatePluginManifest(source).join(), /assets\//);
+  }
+});
+
+test("localized media is validated and cannot replace the English screenshot", () => {
+  const translated = (image: string) =>
+    JSON.stringify({
+      ...manifest,
+      translations: {
+        "zh-CN": { ...manifest.translations["zh-CN"], media: [image] },
+      },
+    });
+  assert.match(
+    validatePluginManifest(translated("../team.png")).join(),
+    /translations\.zh-CN\.media/,
   );
+  assert.match(
+    validatePluginManifest(translated("assets/team-zh.png"), {
+      listing: true,
+    }).join(),
+    /media is empty/,
+  );
+});
+
+test("both overviews reject empty content, em dashes and installation commands", () => {
+  for (const name of ["OVERVIEW.md", "OVERVIEW.zh-CN.md"]) {
+    for (const text of [
+      " ",
+      "An em dash — here",
+      "paseo plugin install foo",
+      "paseo plugin add foo",
+      "npm install foo",
+      "NPM i -g foo",
+    ]) {
+      assert.ok(
+        validateOverviewContent(text, name).some((error: string) =>
+          error.includes(name),
+        ),
+        text,
+      );
+    }
+    assert.deepEqual(
+      validateOverviewContent("Run /paseo-team setup.", name),
+      [],
+    );
+  }
+});
+
+test("overview links reject missing images, local URLs, traversal and sensitive targets", async () => {
+  const root = new URL("../", import.meta.url);
+  const errors = await validateMarkdownLinks(
+    [
+      "![UI](assets/missing-ui.png)",
+      "![UI](README.md)",
+      "[file](file:///tmp/example)",
+      "[escape](%2e%2e/outside)",
+      "[private](%2eenvrc)",
+      "[valid](./README.md)",
+    ].join("\n"),
+    fileURLToPath(new URL("OVERVIEW.zh-CN.md", root)),
+    fileURLToPath(root),
+  );
+  assert.equal(errors.length, 5);
+  assert.match(errors.join(), /Missing or unreadable image/);
+  assert.match(errors.join(), /sensitive/);
 });
 
 test("coverage helper parses Node coverage output and renders a valid SVG badge", () => {
@@ -87,4 +201,62 @@ test("coverage helper parses Node coverage output and renders a valid SVG badge"
   assert.match(svg, /coverage: 84\.3%/);
   assert.match(svg, /#97ca00/);
   assert.match(svg, /<\/svg>\n$/);
+});
+
+test("listing validates packaged files, both image headers and symlink boundaries", async (t) => {
+  const temp = await mkdtemp(path.join(tmpdir(), "paseo-listing-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const root = path.join(temp, "plugin");
+  for (const dir of ["client", "shared", "assets"])
+    await mkdir(path.join(root, dir), { recursive: true });
+  for (const doc of markdownSources)
+    await writeFile(path.join(root, doc), "# Paseo 团队\n");
+  await writeFile(path.join(root, "index.client.tsx"), "");
+  const writeMetadata = (en: string[], zh: string[]) =>
+    writeFile(
+      path.join(root, "paseo-plugin.json"),
+      JSON.stringify({
+        ...manifest,
+        media: en,
+        translations: {
+          "zh-CN": { ...manifest.translations["zh-CN"], media: zh },
+        },
+      }),
+    );
+  const strict = () => checkRepository(root, { listing: true });
+  await writeFile(
+    path.join(root, "package.json"),
+    JSON.stringify({
+      description: manifest.description,
+      files: ["paseo-plugin.json", "OVERVIEW.md", "OVERVIEW.zh-CN.md"],
+    }),
+  );
+  const en = "assets/test.png";
+  const zh = "assets/local.png";
+  await copyFile(
+    new URL("../assets/team-en.png", import.meta.url),
+    path.join(root, en),
+  );
+  await writeMetadata([], [en]);
+  assert.deepEqual(await checkRepository(root), []);
+  const errors = (await strict()).join();
+  assert.match(errors, /media is empty/);
+  assert.match(errors, /files entry: assets/);
+  await writeFile(
+    path.join(root, "package.json"),
+    JSON.stringify({ description: manifest.description, files: pkg.files }),
+  );
+  await writeMetadata([en], [zh]);
+  await writeFile(path.join(root, zh), Buffer.alloc(32));
+  assert.match((await checkRepository(root)).join(), /header.*local.png/);
+  await copyFile(
+    new URL("../assets/team-zh-CN.png", import.meta.url),
+    path.join(root, zh),
+  );
+  assert.deepEqual(await strict(), []);
+  await writeFile(path.join(root, en), Buffer.from("89504e470d0a1a0a", "hex"));
+  assert.match((await strict()).join(), /header.*test.png/);
+  await symlink(temp, path.join(root, "assets", "linked"), "junction");
+  await writeMetadata(["assets/linked/outside.png"], [zh]);
+  assert.match((await strict()).join(), /without links/);
 });

@@ -1,17 +1,23 @@
-Role-separated multi-agent collaboration for Paseo with per-role model, effort, permission, and cross-provider backup setup, parallel Developers, unlimited independent full-scope Reviewers, a composer Team toggle across New Workspace and open chats, and a real-time agent DAG powered directly by Paseo's native sessions (English and Chinese).
+Paseo Team lets your current chat coordinate coding and operational work in the open workspace. A Developer edits files and runs checks. An optional DevOps session handles remote inspection, logs, containers and authorized deployments without modifying product source code (falling back to the Developer model when unset). An Expert can investigate a design problem, while Plan Reviewers and Code Reviewers examine the proposal and the implementation independently. The Coordinator sets the scope, assigns work and weighs the findings. Internal model prompts are unified in pure English while the Coordinator replies in your language, and the UI stays bilingual in English and Simplified Chinese.
 
-## Highlights
+## Start a task
 
-- **Flexible Role & Backup Setup**: Configure `Developer`, on-demand `Expert`, and as many independent `Code Reviewer` / `Plan Reviewer` slots as you want, with collapsible cross-provider **Backup** chains under Coordinator and every role.
-- **One-Click Team Toggle Everywhere**: Enable the Team toggle right in the composer toolbar on New Workspace, draft chats, and existing chats, or run `/paseo-team <goal>` directly.
-- **Clean Task Splitting, On-Demand Expert & Bounded Review**: Split disjoint modules across parallel Developers (each running only its own targeted checks to avoid build-slot contention) or break coupled edits into small sequential steps; keep concrete implementation authority with Developer while dispatching Expert on demand for complex design boundaries or a one-time post-R2 redesign (requirements -> cut non-core complexity -> cleaner layering -> refactor) instead of endless patching.
-- **Cross-Provider Quota Protection**: Automatically switch Coordinator or subagents to cross-provider backups (or wait for quota reset and continue) while preserving existing Developer and Reviewer sessions, bridging in-flight callbacks, and leaving superseded tabs visible in place without archiving.
-- **Single Source of Truth**: Zero local task state machine, zero stale locks, and strict isolation from non-team chats. Your chat coordinates via `paseo_team_dispatch` over Paseo's public SDK with dynamic active-coordinator callback routing while the **Team** view streams live updates directly from Paseo daemon.
-- **Native Workspace Integration**: Subagents work directly in your chosen Paseo Workspace (project folder or Paseo-managed worktree) without hidden worktrees or unsolicited commits, merges, or pushes.
-- **Follows the Paseo App Language**: Pure Chinese UI when Paseo is set to Chinese, English otherwise; subagent instructions follow the language of your task.
+1. Open **Team → Setup**. Choose a preset and select **Preview suggestions**. Review the proposed models for empty seats, then choose **Apply suggestions**. Pick any remaining models manually. The Coordinator uses the current chat's model.
+2. Turn on **Team mode** in the composer or send a goal in an idle chat, such as `/paseo-team Fix CSV export for multiline fields and add a regression test with review`.
+3. Open **Team** above the composer to see who is running, waiting for permission or idle, or choose **Switch preset** (or run `/paseo-team use <preset>`) to change presets for this chat without sending an extra turn. Open the relevant chat to read the verdict and test results. An idle session can still have unresolved findings.
 
-## Quick Start
+## Requirements
 
-1. Click **Team** in the sidebar (or run `/paseo-team setup`) and pick a model, effort, permission mode, and optional cross-provider backup models for each role.
-2. Turn on the **Team mode** icon in any composer (including New Workspace) and send your goal, or run `/paseo-team <your task goal>` in an open chat.
-3. Click the **Team** composer pill to watch live stages, hand off the coordinator if needed, and jump between subagents and your main chat.
+Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one provider and check access to each selected model. Cross-provider reviews and backups require multiple providers. Sessions, retries and handoffs can incur charges. The client uses Paseo's interface components. Coverage of operating systems and provider combinations is incomplete.
+
+## Choose how much review to request
+
+The Coordinator follows four risk levels, from single Developer or DevOps execution to a single review, a review with a second opinion when needed, or expert planning with parallel reviews. You can request a specific number of reviewers. Each first-round reviewer covers the whole assignment. A single-line **Focus** adds a topic to consider. Follow-up reviews target accepted blockers and regressions.
+
+Suggestions favor reviewers from different providers than the authors and try to keep primary models separate from their backups. Check permissions for every model. If a quota runs out, you can configure switching or waiting for reset. **Start fresh coordinator** requests a checklist before opening a new chat. The checklist may omit details. Check the old chat and team graph before retrying.
+
+## Permissions and data
+
+The plugin reads session activity, timelines, model catalogs and usage. It can create sessions, send messages and approve team dispatch and selected queries automatically. Members share the workspace. Role instructions do not restrict filesystem access. Choose the least privilege available and check inherited permissions after a handoff.
+
+Paseo may send prompts, code, tool results, reports and handoff context to selected providers, including backups. Redaction can miss secrets. The host stores settings, pending deliveries and long reports in its Paseo Team configuration directory. On load the queue skips items older than 24 hours. Saving a report triggers an attempt to remove reports older than seven days. Files can persist longer. Paseo history and provider retention policies apply separately.

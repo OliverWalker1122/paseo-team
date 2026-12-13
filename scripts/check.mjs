@@ -1,14 +1,15 @@
-import { readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import MarkdownIt from "markdown-it";
 import { lint } from "markdownlint/promise";
 
-// Reads only the listed public docs and plugin sources; never scans or reads .env credential files.
+// Audit only public docs, plugin sources and explicitly referenced listing images.
+const overviews = ["OVERVIEW.md", "OVERVIEW.zh-CN.md"];
 export const markdownSources = Object.freeze([
   "README.md",
   "README.zh-CN.md",
-  "OVERVIEW.md",
+  ...overviews,
   "CONTRIBUTING.md",
   "CODE_OF_CONDUCT.md",
   "SECURITY.md",
@@ -16,6 +17,8 @@ export const markdownSources = Object.freeze([
 ]);
 
 const markdown = new MarkdownIt();
+// Parse file: links too so the audit can reject them. We never render this HTML.
+markdown.validateLink = () => true;
 const repositoryRoot = fileURLToPath(new URL("../", import.meta.url));
 const markdownLintConfig = Object.freeze({
   default: true,
@@ -51,30 +54,49 @@ export function isSensitivePath(target) {
     .split("/")
     .some(
       (segment) =>
-        /^\.env(?:\.|$)/i.test(segment) ||
+        /^\.env/i.test(segment) ||
         [".aws", ".ssh", ".gnupg", ".credentials", ".paseo"].includes(
-          segment,
+          segment.toLowerCase(),
         ) ||
         /\.(?:pem|key|p12|pfx)$/i.test(segment),
     );
 }
 
-export function validatePluginManifest(source) {
+function inspectManifest(source, { listing = false } = {}) {
   const errors = [];
   let manifest;
   try {
     manifest = JSON.parse(source);
   } catch {
-    return ["paseo-plugin.json is not valid JSON."];
+    return { errors: ["paseo-plugin.json is not valid JSON."] };
   }
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-    return ["paseo-plugin.json must be a JSON object."];
+    return { errors: ["paseo-plugin.json must be a JSON object."] };
   }
   if (manifest.id !== "paseo-team") {
     errors.push("paseo-plugin.json id must be paseo-team.");
   }
   if (typeof manifest.name !== "string" || !manifest.name.trim()) {
     errors.push("paseo-plugin.json must have a non-empty name.");
+  }
+  const zh = manifest.translations?.["zh-CN"];
+  if (typeof zh?.name !== "string" || !zh.name.trim()) {
+    errors.push("paseo-plugin.json must have a translations.zh-CN.name.");
+  }
+  for (const [field, text, language] of [
+    ["description", manifest.description, /[a-z]/i],
+    ["translations.zh-CN.description", zh?.description, /\p{Script=Han}/u],
+  ]) {
+    if (
+      typeof text !== "string" ||
+      !language.test(text) ||
+      (field === "description" && /\p{Script=Han}/u.test(text)) ||
+      /[\r\n—]|[.!?]\s+\S|[。！？]\s*\S/.test(text)
+    ) {
+      errors.push(
+        `paseo-plugin.json ${field} must be one localized sentence without em dashes.`,
+      );
+    }
   }
   if (
     !manifest.requirements ||
@@ -86,22 +108,135 @@ export function validatePluginManifest(source) {
       "paseo-plugin.json must declare a requirements.paseo version range.",
     );
   }
-  return errors;
+  const images = [];
+  const fields = [["media", manifest.media]];
+  for (const [tag, entry] of Object.entries(manifest.translations ?? {})) {
+    const field = `translations.${tag}`;
+    try {
+      if (tag === "en" || Intl.getCanonicalLocales(tag)[0] !== tag) {
+        errors.push(
+          `${field}: expected a canonical translation tag other than en.`,
+        );
+      }
+    } catch {
+      errors.push(`${field}: invalid language tag.`);
+    }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push(`${field}: expected a translation object.`);
+      continue;
+    }
+    for (const [key, text] of Object.entries(entry)) {
+      if (key === "media") fields.push([`${field}.media`, text]);
+      else if (
+        !["name", "description"].includes(key) ||
+        typeof text !== "string" ||
+        !text.trim()
+      )
+        errors.push(
+          `${field}.${key}: expected a non-empty name or description.`,
+        );
+    }
+  }
+  if ("icon" in manifest) fields.push(["icon", [manifest.icon]]);
+  for (const [field, media] of fields) {
+    if (!Array.isArray(media)) {
+      errors.push(`paseo-plugin.json ${field} must be an array.`);
+      continue;
+    }
+    if (listing && field === "media" && !media.length) {
+      errors.push(
+        "Listing not ready: media is empty. Add a verified screenshot of the actual plugin UI in English.",
+      );
+    }
+    for (const image of media) {
+      if (
+        field === "icon" &&
+        (typeof image !== "string" || !/\.png$/i.test(image))
+      )
+        errors.push("paseo-plugin.json icon must be a local PNG.");
+      else if (isListingImagePath(image)) images.push(image);
+      else errors.push(`paseo-plugin.json ${field}: ${imagePathError}`);
+    }
+  }
+  return { errors, images, description: manifest.description };
 }
 
-export function validateOverviewContent(source) {
+export function validatePluginManifest(source, options = {}) {
+  return inspectManifest(source, options).errors;
+}
+
+// Local screenshot formats. Header checks cannot verify what an image depicts.
+const imageSignatures = new Map([
+  [".png", /^89504e470d0a1a0a0000000d49484452/],
+  [".jpg", /^ffd8ff/],
+  [".jpeg", /^ffd8ff/],
+  [".webp", /^52494646.{8}57454250565038(?:20|4c|58)/],
+]);
+const imagePathError =
+  "Expected a relative PNG, JPEG or WebP path under assets/.";
+
+function isListingImagePath(image) {
+  return (
+    typeof image === "string" &&
+    /^(?:\.\/)?assets\/(?:[\w-][\w.-]*\/)*[\w-][\w.-]*$/.test(image) &&
+    !isSensitivePath(image) &&
+    imageSignatures.has(path.extname(image).toLowerCase())
+  );
+}
+
+async function checkListingImage(root, image) {
+  const target = path.join(root, image);
+  let file = root;
+  try {
+    for (const segment of image.split("/")) {
+      file = path.join(file, segment);
+      const entry = await lstat(file);
+      if (
+        file === target
+          ? !entry.isFile() || entry.nlink !== 1
+          : !entry.isDirectory()
+      ) {
+        return `Expected a regular file without links: ${image}`;
+      }
+    }
+    const handle = await open(target, "r");
+    try {
+      const { buffer, bytesRead } = await handle.read({ length: 24 });
+      const extension = path.extname(image).toLowerCase();
+      const signature = imageSignatures.get(extension);
+      if (
+        bytesRead < 24 ||
+        (extension === ".png" &&
+          (!buffer.readUInt32BE(16) || !buffer.readUInt32BE(20))) ||
+        !signature.test(buffer.toString("hex", 0, bytesRead))
+      ) {
+        return `Image header does not match its extension: ${image}`;
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return `Missing or unreadable image: ${image}`;
+  }
+}
+
+export function validateOverviewContent(source, name = "OVERVIEW.md") {
   const errors = [];
   if (!source.trim()) {
-    errors.push("OVERVIEW.md must not be empty.");
+    errors.push(`${name} must not be empty.`);
   }
   if (source.includes("—")) {
     errors.push(
-      "OVERVIEW.md contains an em dash (—), which the Paseo plugin directory does not allow.",
+      `${name} contains an em dash (—), which the Paseo plugin directory does not allow.`,
     );
   }
-  if (/\bpaseo\s+plugin\s+(?:install|add)\b/i.test(source)) {
+  if (
+    /\b(?:paseo\s+plugins?|npm|pnpm|yarn|bun)\s+(?:-\S+\s+)*(?:install|add|i)\b/i.test(
+      source,
+    )
+  ) {
     errors.push(
-      "OVERVIEW.md must not contain an install command (the Paseo page already shows one).",
+      `${name} must not contain an install command (the Paseo page already shows one).`,
     );
   }
   return errors;
@@ -144,12 +279,13 @@ export function auditClientOrSharedSource(source, relativePath, kind) {
   return errors;
 }
 
-function collectDestinations(tokens, result = []) {
+function collectDestinations(tokens, result = new Map()) {
   for (const token of tokens) {
     if (token.type === "link_open") {
-      result.push(token.attrGet("href"));
+      const href = token.attrGet("href");
+      if (!result.has(href)) result.set(href, "link");
     } else if (token.type === "image") {
-      result.push(token.attrGet("src"));
+      result.set(token.attrGet("src"), "image");
     }
     if (token.children) {
       collectDestinations(token.children, result);
@@ -161,16 +297,23 @@ function collectDestinations(tokens, result = []) {
 export async function validateMarkdownLinks(source, sourceFile, root) {
   const errors = [];
   const resolvedRoot = await realpath(root);
-  for (const destination of new Set(
-    collectDestinations(markdown.parse(source, {})),
+  const overview = overviews.includes(path.basename(sourceFile));
+  for (const [destination, kind] of collectDestinations(
+    markdown.parse(source, {}),
   )) {
-    if (!destination || destination.startsWith("#")) continue;
-    if (
-      /^[a-z][a-z\d+.-]*:/i.test(destination) &&
-      !/^[a-z]:[\\/]/i.test(destination)
-    ) {
+    if (overview && kind === "image") {
+      const error = isListingImagePath(destination)
+        ? await checkListingImage(resolvedRoot, destination)
+        : imagePathError;
+      if (error) errors.push(error);
       continue;
     }
+    if (!destination || destination.startsWith("#")) continue;
+    if (/^(?:file|javascript|vbscript|data|[a-z]):/i.test(destination)) {
+      errors.push("Use a web URL or a repository-relative link.");
+      continue;
+    }
+    if (/^[a-z][a-z\d+.-]*:/i.test(destination)) continue;
     if (destination.startsWith("//")) continue;
 
     let localPath;
@@ -230,9 +373,12 @@ export async function validateMarkdownLinks(source, sourceFile, root) {
 }
 
 async function listTsFiles(dir) {
+  if (!(await lstat(dir)).isDirectory())
+    throw new Error("Expected a source directory.");
   const entries = await readdir(dir, { withFileTypes: true });
   const files = [];
   for (const e of entries) {
+    if (isSensitivePath(e.name)) continue;
     const full = path.join(dir, e.name);
     if (e.isDirectory()) {
       files.push(...(await listTsFiles(full)));
@@ -243,54 +389,77 @@ async function listTsFiles(dir) {
   return files;
 }
 
+async function readPublicFile(resolvedRoot, relative) {
+  const file = path.join(resolvedRoot, relative);
+  if (
+    !isWithin(resolvedRoot, file) ||
+    isSensitivePath(relative) ||
+    !(await lstat(file)).isFile()
+  ) {
+    throw new Error("Unsafe public file path.");
+  }
+  return readFile(file, "utf8");
+}
+
 export async function checkRepository(
   root = repositoryRoot,
-  { lintOnly = false } = {},
+  { lintOnly = false, listing = false } = {},
 ) {
   const errors = [];
   const resolvedRoot = await realpath(root);
 
   if (!lintOnly) {
+    let description;
     try {
-      const manifestPath = path.join(root, "paseo-plugin.json");
-      const resolvedManifest = await realpath(manifestPath);
-      if (!isWithin(resolvedRoot, resolvedManifest)) {
-        errors.push("paseo-plugin.json resolves outside the repository.");
-      } else {
-        errors.push(
-          ...validatePluginManifest(await readFile(manifestPath, "utf8")),
-        );
+      const source = await readPublicFile(resolvedRoot, "paseo-plugin.json");
+      const result = inspectManifest(source, { listing });
+      description = result.description;
+      errors.push(...result.errors);
+      for (const image of result.images ?? []) {
+        const error = await checkListingImage(resolvedRoot, image);
+        if (error) errors.push(`paseo-plugin.json media/icon: ${error}`);
       }
     } catch {
-      errors.push("paseo-plugin.json is missing or unreadable.");
+      errors.push("paseo-plugin.json is missing, unsafe or unreadable.");
     }
 
-    const clientEntry = path.join(root, "index.client.tsx");
-    const clientFiles = [
-      clientEntry,
-      ...(await listTsFiles(path.join(root, "client")).catch(() => [])),
-    ];
-    for (const file of clientFiles) {
+    if (listing) {
       try {
-        const rel = path.relative(root, file).replaceAll("\\", "/");
-        if (isSensitivePath(rel)) continue;
-        const text = await readFile(file, "utf8");
-        errors.push(...auditClientOrSharedSource(text, rel, "client"));
-      } catch {
-        errors.push(
-          `Could not read client module: ${path.relative(root, file)}`,
+        const pkg = JSON.parse(
+          await readPublicFile(resolvedRoot, "package.json"),
         );
+        if (pkg.description !== description)
+          errors.push(
+            "package.json and paseo-plugin.json descriptions must match.",
+          );
+        for (const entry of ["paseo-plugin.json", ...overviews, "assets/"]) {
+          if (!Array.isArray(pkg.files) || !pkg.files.includes(entry))
+            errors.push(`Missing package.json files entry: ${entry}`);
+        }
+      } catch {
+        errors.push("package.json is missing, unsafe or unreadable.");
       }
     }
 
-    const sharedFiles = await listTsFiles(path.join(root, "shared")).catch(
-      () => [],
-    );
-    for (const file of sharedFiles) {
-      const rel = path.relative(root, file).replaceAll("\\", "/");
-      if (isSensitivePath(rel)) continue;
-      const text = await readFile(file, "utf8");
-      errors.push(...auditClientOrSharedSource(text, rel, "shared"));
+    for (const kind of ["client", "shared"]) {
+      const files = await listTsFiles(path.join(resolvedRoot, kind)).catch(
+        () => {
+          errors.push(`Could not audit ${kind} sources.`);
+          return [];
+        },
+      );
+      if (kind === "client") {
+        files.unshift(path.join(resolvedRoot, "index.client.tsx"));
+      }
+      for (const file of files) {
+        const rel = path.relative(resolvedRoot, file).replaceAll("\\", "/");
+        try {
+          const text = await readPublicFile(resolvedRoot, rel);
+          errors.push(...auditClientOrSharedSource(text, rel, kind));
+        } catch {
+          errors.push(`Could not read ${kind} module: ${rel}`);
+        }
+      }
     }
   }
 
@@ -298,35 +467,25 @@ export async function checkRepository(
     const sourceFile = path.resolve(root, relative);
     let source;
     try {
-      const resolvedFile = await realpath(sourceFile);
-      if (
-        !isWithin(resolvedRoot, resolvedFile) ||
-        isSensitivePath(resolvedFile)
-      ) {
-        errors.push(
-          `${relative}: public docs must not point outside the repository or at sensitive files.`,
-        );
-        continue;
-      }
-      source = await readFile(sourceFile, "utf8");
+      source = await readPublicFile(resolvedRoot, relative);
     } catch {
-      errors.push(`${relative}: required doc is missing or unreadable.`);
+      errors.push(
+        `${relative}: required doc is missing, unsafe or unreadable.`,
+      );
       continue;
     }
 
-    if (lintOnly) {
+    if (lintOnly || listing) {
       for (const issue of await validateMarkdownStyle(source, relative)) {
         errors.push(
           `${relative}:${issue.lineNumber} ${issue.ruleNames[0]} ${issue.ruleDescription}`,
         );
       }
-      continue;
+      if (lintOnly) continue;
     }
 
-    if (relative === "OVERVIEW.md") {
-      errors.push(
-        ...validateOverviewContent(source).map((m) => `${relative}：${m}`),
-      );
+    if (overviews.includes(relative)) {
+      errors.push(...validateOverviewContent(source, relative));
     }
 
     errors.push(
@@ -342,13 +501,18 @@ if (
   process.argv[1] &&
   path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  const lintOnly = process.argv.includes("--lint");
-  const errors = await checkRepository(repositoryRoot, { lintOnly });
+  const listing = process.argv.includes("--listing");
+  const lintOnly = !listing && process.argv.includes("--lint");
+  const errors = await checkRepository(repositoryRoot, { lintOnly, listing });
   if (errors.length > 0) {
     for (const error of errors) {
       console.error(error);
     }
     process.exitCode = 1;
+  } else if (listing) {
+    console.log(
+      "OK: local listing checks passed. Verify UI screenshots manually before submission.",
+    );
   } else {
     console.log(
       lintOnly

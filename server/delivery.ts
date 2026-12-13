@@ -41,7 +41,17 @@ export interface BufferedBatchResult {
   completedAt: string;
 }
 
+export interface FreshRelayRequest {
+  lang: UiLanguage;
+  marker: string;
+  targetModel?: string;
+  targetModeId?: string;
+  targetThinkingOptionId?: string;
+}
+
 export interface PendingDeliveryRecord {
+  sourceAgentId?: string;
+  freshRelay?: FreshRelayRequest;
   deliveryId: string;
   messageId: string;
   itemDeliveryKeys?: string[];
@@ -243,10 +253,7 @@ export function formatSubagentDeliverySummary(options: {
   const missingBlocking = blockingLines.filter((line) => !lead.includes(line));
   if (missingBlocking.length > 0) {
     sections.push(
-      options.lang === "zh"
-        ? "【完整阻塞项（未截断）】\n" + missingBlocking.join("\n")
-        : "[All Blocking Items (Preserved in Full)]\n" +
-            missingBlocking.join("\n"),
+      "[All Blocking Items (Preserved in Full)]\n" + missingBlocking.join("\n"),
     );
   }
 
@@ -254,18 +261,12 @@ export function formatSubagentDeliverySummary(options: {
     (line) => !lead.includes(line) && !missingBlocking.includes(line),
   );
   if (verifyLines.length > 0) {
-    sections.push(
-      options.lang === "zh"
-        ? "【验证与检查摘录】\n" + verifyLines.join("\n")
-        : "[Verification Highlights]\n" + verifyLines.join("\n"),
-    );
+    sections.push("[Verification Highlights]\n" + verifyLines.join("\n"));
   }
 
   if (reportPath) {
     sections.push(
-      options.lang === "zh"
-        ? `完整原文（共 ${normalized.length} 字符）已保存至：\`${reportPath}\`（按需直接读取，无内容截断）。`
-        : `Full reply (${normalized.length} chars) saved to: \`${reportPath}\` (read directly if full details are needed; nothing was discarded).`,
+      `Full reply (${normalized.length} chars) saved to: \`${reportPath}\` (read directly if full details are needed; nothing was discarded).`,
     );
   }
 

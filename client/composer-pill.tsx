@@ -6,6 +6,7 @@ import type {
 import {
   hasTeamSlashPrefix,
   relayCoordinatorRpc,
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -19,6 +20,7 @@ import {
   type FreshRelaySelection,
 } from "./FreshCoordinatorPopover.tsx";
 import { toUiLanguage } from "./locale.ts";
+import { createPresetSwitcherPopover } from "./PresetSwitcherPopover.tsx";
 import { focusWorkspaceGraphAgent } from "./TeamGraphPanel.tsx";
 
 interface TrackedAgent {
@@ -33,6 +35,7 @@ interface TrackedAgent {
   handoffGroup: string | null;
   handoffFrom: string | null;
   handoffTo: string | null;
+  teamOverride: string | null;
   status: string;
   requiresAttention: boolean;
   isTeamEnabled: boolean;
@@ -157,10 +160,19 @@ export function registerTeamComposerPills(
     targetAgentId: string,
     selection: FreshRelaySelection,
   ): Promise<void> => {
-    if (relayingAgents.has(targetAgentId)) return;
+    const target = agents.get(targetAgentId);
+    if (
+      !target ||
+      target.handoffTo ||
+      target.isTeamSubagent ||
+      relayingAgents.has(targetAgentId)
+    )
+      return;
+    // "started" only acknowledges the request. The server owns the checklist
+    // guard and may release it without publishing a handoff.
     relayingAgents.add(targetAgentId);
-    syncAllPills();
     try {
+      syncPills(targetAgentId);
       await client.rpc(relayCoordinatorRpc, {
         agentId: targetAgentId,
         ...(selection.targetModel
@@ -174,10 +186,9 @@ export function registerTeamComposerPills(
           : {}),
         language: currentLang(),
       });
-    } catch (err) {
+    } finally {
       relayingAgents.delete(targetAgentId);
-      syncAllPills();
-      throw err;
+      syncPills(targetAgentId);
     }
   };
 
@@ -197,6 +208,25 @@ export function registerTeamComposerPills(
     },
     isRelaying: (id) => relayingAgents.has(id),
     onStartRelay: startRelay,
+  });
+
+  const SwitchPresetPopover = createPresetSwitcherPopover({
+    client,
+    getAgentMeta: (id) => {
+      const a = agents.get(id);
+      if (!a) return undefined;
+      return {
+        agentId: a.id,
+        cwd: a.cwd,
+        teamOverride: a.teamOverride,
+      };
+    },
+    onPresetUpdated: (id, overrideTeamName) => {
+      const existing = agents.get(id);
+      if (!existing) return;
+      existing.teamOverride = overrideTeamName;
+      syncPills(id);
+    },
   });
 
   const buildBehaviorForAgent = (
@@ -242,7 +272,7 @@ export function registerTeamComposerPills(
     }
 
     return {
-      signature: `menu:${isRelaying ? "1" : "0"}:${lang}`,
+      signature: `menu:${isRelaying ? "1" : "0"}:${info.teamOverride ?? ""}:${lang}`,
       behavior: {
         kind: "menu",
         items: [
@@ -273,20 +303,30 @@ export function registerTeamComposerPills(
               Content: FreshCoordinatorPopover,
             },
           },
+          {
+            kind: "item",
+            id: "switch-preset",
+            title: info.teamOverride
+              ? t.pillMenuSwitchPresetActive(info.teamOverride)
+              : t.pillMenuSwitchPreset,
+            icon: "Layers",
+            behavior: {
+              kind: "popover",
+              Content: SwitchPresetPopover,
+            },
+          },
         ],
       },
     };
   };
 
-  const syncAllPills = () => {
+  const syncPills = (onlyAgentId?: string) => {
     // Use Map.prototype.forEach (per-call function scope) instead of `for (const ... of ...)`
     // because Paseo evaluates plugin client bundles directly on Hermes (Android/iOS), where
     // `for..of` const bindings are shared across iterations and corrupt deferred `onPress` closures.
     agents.forEach((info, agentId) => {
+      if (onlyAgentId !== undefined && onlyAgentId !== agentId) return;
       if (info.background || !info.workspaceId) return;
-      if (info.handoffTo && relayingAgents.has(agentId)) {
-        relayingAgents.delete(agentId);
-      }
       const label = computeLabelForAgent(agentId);
       const existing = pills.get(agentId);
       if (!label) {
@@ -337,7 +377,6 @@ export function registerTeamComposerPills(
     for (const pill of pills.values()) pill.remove();
     pills.clear();
     pillSignatures.clear();
-    relayingAgents.clear();
     agents.clear();
   };
 
@@ -394,6 +433,16 @@ export function registerTeamComposerPills(
       meta[TEAM_HANDOFF_TO_METADATA_KEY]
         ? (meta[TEAM_HANDOFF_TO_METADATA_KEY] as string)
         : null;
+    const rawDirectives = meta[TEAM_DIRECTIVES_METADATA_KEY];
+    const teamOverride =
+      rawDirectives &&
+      typeof rawDirectives === "object" &&
+      !Array.isArray(rawDirectives) &&
+      typeof (rawDirectives as Record<string, unknown>).teamOverride ===
+        "string" &&
+      String((rawDirectives as Record<string, unknown>).teamOverride).trim()
+        ? String((rawDirectives as Record<string, unknown>).teamOverride).trim()
+        : null;
     agents.set(raw.id, {
       id: raw.id,
       workspaceId: raw.workspaceId,
@@ -408,6 +457,7 @@ export function registerTeamComposerPills(
       handoffGroup,
       handoffFrom,
       handoffTo,
+      teamOverride,
       status: raw.status ?? "idle",
       requiresAttention:
         Array.isArray(raw.pendingPermissions) &&
@@ -431,7 +481,7 @@ export function registerTeamComposerPills(
         }
       }
     }
-    syncAllPills();
+    syncPills();
   };
 
   void client.paseo.agents
@@ -481,16 +531,15 @@ export function registerTeamComposerPills(
               recordAgent(
                 update.agent as unknown as Parameters<typeof recordAgent>[0],
               );
-              syncAllPills();
+              syncPills();
               return;
             }
             if (update.kind === "remove") {
               pills.get(update.agentId)?.remove();
               pills.delete(update.agentId);
               pillSignatures.delete(update.agentId);
-              relayingAgents.delete(update.agentId);
               agents.delete(update.agentId);
-              syncAllPills();
+              syncPills();
             }
           },
         });
@@ -507,6 +556,7 @@ export function registerTeamComposerPills(
     const rel = releaseStream;
     releaseStream = null;
     if (rel) void rel().catch(() => {});
+    relayingAgents.clear();
     removeAll();
   };
 }

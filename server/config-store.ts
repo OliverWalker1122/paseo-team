@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -10,19 +11,19 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  FocusSchema,
+  type BaseRoleModelSpecDto,
+  type RoleModelSpecDto,
+  type TeamPresetDto,
+} from "../shared/contracts.ts";
 
 export type CoordinatorFailoverStrategy =
   "off" | "handoff" | "wait_reset" | "handoff_then_wait";
 
-export interface BaseRoleModelSpec {
-  model: string;
-  thinking?: string;
-  mode?: string;
-}
-
-export interface RoleModelSpec extends BaseRoleModelSpec {
-  fallbacks?: BaseRoleModelSpec[];
-}
+export type BaseRoleModelSpec = BaseRoleModelSpecDto;
+export type RoleModelSpec = RoleModelSpecDto;
+export type TeamPreset = TeamPresetDto;
 
 export interface CoordinatorFailoverConfig {
   strategy: CoordinatorFailoverStrategy;
@@ -30,15 +31,6 @@ export interface CoordinatorFailoverConfig {
   maxHandoffs?: number;
   triggerOnOverload?: boolean;
   continuePrompt?: string;
-}
-
-export interface TeamPreset {
-  developer: RoleModelSpec;
-  expert: RoleModelSpec;
-  codeReviewers: RoleModelSpec[];
-  separatePlanReviewers?: boolean;
-  planReviewers: RoleModelSpec[];
-  description?: string;
 }
 
 export interface PaseoTeamConfig {
@@ -191,12 +183,14 @@ function normalizeFallbackList(raw: unknown): BaseRoleModelSpec[] {
 export function normalizeRoleSpec(raw: unknown): RoleModelSpec {
   const base = normalizeBaseRoleSpec(raw);
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const fallbacks = normalizeFallbackList(
-      (raw as Record<string, unknown>).fallbacks,
-    );
-    if (fallbacks.length > 0) {
-      return { ...base, fallbacks };
-    }
+    const r = raw as Record<string, unknown>;
+    const fallbacks = normalizeFallbackList(r.fallbacks);
+    const focus = FocusSchema.safeParse(r.focus).data;
+    return {
+      ...base,
+      ...(focus ? { focus } : {}),
+      ...(fallbacks.length ? { fallbacks } : {}),
+    };
   }
   return base;
 }
@@ -225,7 +219,8 @@ function specsEqual(a: RoleModelSpec[], b: RoleModelSpec[]): boolean {
   if (a.length !== b.length) return false;
   return a.every((item, idx) => {
     const other = b[idx];
-    if (!baseSpecEqual(item, other)) return false;
+    if (!baseSpecEqual(item, other) || item.focus !== other?.focus)
+      return false;
     const fa = item.fallbacks ?? [];
     const fb = other?.fallbacks ?? [];
     if (fa.length !== fb.length) return false;
@@ -282,7 +277,21 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
       continue;
     }
     const e = entry as Record<string, unknown>;
+    const coordinatorFocus = FocusSchema.safeParse(e.coordinatorFocus).data;
     const developer = normalizeRoleSpec(e.developer);
+    const rawDevops =
+      e.devops !== undefined && e.devops !== null && e.devops !== ""
+        ? normalizeRoleSpec(e.devops)
+        : undefined;
+    const devops =
+      rawDevops &&
+      (rawDevops.model !== AUTO_MODEL ||
+        rawDevops.focus ||
+        rawDevops.fallbacks?.length ||
+        rawDevops.thinking ||
+        rawDevops.mode)
+        ? rawDevops
+        : undefined;
     const expert = normalizeRoleSpec(e.expert);
     const codeReviewers = normalizeRoleSpecList(e.codeReviewers);
     const rawPlan = Array.isArray(e.planReviewers)
@@ -299,7 +308,9 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
         : undefined;
 
     teams[name.trim()] = {
+      ...(coordinatorFocus ? { coordinatorFocus } : {}),
       developer,
+      ...(devops ? { devops } : {}),
       expert,
       codeReviewers,
       separatePlanReviewers,
@@ -386,13 +397,27 @@ export function loadConfig(configPath = defaultConfigPath()): {
   };
 }
 
+// Hash the normalized snapshot returned to the editor, excluding the live
+// provider catalog and the workspace-specific effective team selection.
+export function configRevision(config: PaseoTeamConfig): string {
+  return createHash("sha256").update(JSON.stringify(config)).digest("hex");
+}
+
 export function saveConfig(
   config: PaseoTeamConfig,
   configPath = defaultConfigPath(),
+  expectedRevision?: string,
 ): PaseoTeamConfig {
   const resolved = path.resolve(configPath);
   if (existsSync(resolved) && lstatSync(resolved).isSymbolicLink()) {
     throw new Error("Refusing to write symlinked config file.");
+  }
+  // Plugin RPCs share this process. No await between comparison and rename.
+  if (
+    expectedRevision !== undefined &&
+    configRevision(loadConfig(resolved).config) !== expectedRevision
+  ) {
+    throw new Error("Team configuration changed. Reload before saving.");
   }
   const normalized = migrateConfig(config);
   mkdirSync(path.dirname(resolved), { recursive: true, mode: 0o700 });
@@ -419,22 +444,24 @@ export function resolveEffectiveTeam(
     teamOverride?: string;
   },
 ): EffectiveTeamResolution {
-  const projectKey = resolveProjectKey(cwd);
+  // Skip the synchronous Git lookup for named presets and global-only configs.
+  const requested = options?.teamOverride?.trim();
+  let key =
+    !requested && Object.keys(config.projects).length
+      ? resolveProjectKey(cwd)
+      : undefined;
+  const projectTeam = key && config.projects[key];
   let teamName = "";
   let source: EffectiveTeamResolution["source"] = "fallback";
 
-  if (options?.teamOverride?.trim()) {
-    const requested = options.teamOverride.trim();
+  if (requested) {
     if (!config.teams[requested]) {
       throw new Error(`Preset "${requested}" does not exist.`);
     }
     teamName = requested;
     source = "override";
-  } else if (
-    config.projects[projectKey] &&
-    config.teams[config.projects[projectKey]]
-  ) {
-    teamName = config.projects[projectKey];
+  } else if (projectTeam && config.teams[projectTeam]) {
+    teamName = projectTeam;
     source = "project";
   } else if (config.default && config.teams[config.default]) {
     teamName = config.default;
@@ -455,9 +482,17 @@ export function resolveEffectiveTeam(
 
   const preset: TeamPreset = {
     ...base,
+    ...(base.devops ? { devops: { ...base.devops } } : {}),
     codeReviewers: [...base.codeReviewers],
     planReviewers: effectivePlanReviewers,
   };
 
-  return { projectKey, teamName, source, preset };
+  return {
+    get projectKey() {
+      return (key ??= resolveProjectKey(cwd));
+    },
+    teamName,
+    source,
+    preset,
+  };
 }

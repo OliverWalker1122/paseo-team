@@ -9,6 +9,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { saveConfig } from "../server/config-store.ts";
 import { formatSubagentDeliverySummary } from "../server/delivery.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
@@ -340,7 +341,7 @@ test("assessProviderUsage is fail-closed across multi-window reports and redacts
 
 function createFailoverEnv(
   t: test.TestContext,
-  fault?: "write-refused" | "reply-lost" | "start-failed",
+  fault?: "legacy" | "write-refused" | "reply-lost" | "start-failed",
 ) {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-failover-"));
   const prevXdg = process.env.XDG_CONFIG_HOME;
@@ -367,11 +368,14 @@ function createFailoverEnv(
     workspaceId?: string;
     options: Record<string, unknown>;
   }> = [];
-  const sentMessages: Array<{
-    agentId: string;
-    text: string;
-    options?: unknown;
-  }> = [];
+  const sentMessages: SentMessage[] = [];
+  const sdk = offlineClient(sentMessages, {
+    provenance: fault !== "legacy",
+    timeline(agentId, options) {
+      timelineRequests.push({ agentId, options });
+      return { entries: timelines.get(agentId) ?? [] };
+    },
+  });
   const coordinatorStarts = new Map<string, string>();
   function createdHandle(id: string) {
     return {
@@ -535,17 +539,12 @@ function createFailoverEnv(
               }
             }
           },
-          async send(text: string, options?: unknown) {
-            sentMessages.push({ agentId, text, options });
-          },
+          send: sdk.agents.ref(agentId).send,
           async archive() {
             archivedCount += 1;
           },
           timeline: {
-            async refetch(options?: Record<string, unknown>) {
-              timelineRequests.push({ agentId, options });
-              return { entries: timelines.get(agentId) ?? [] };
-            },
+            refetch: sdk.agents.ref(agentId).timeline.refetch,
             async append(item: Record<string, unknown>) {
               appendedItems.push({ agentId, item });
               return { seq: 1, epoch: "e1" };
@@ -674,14 +673,24 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
       },
     },
   ]);
-  env.timelines.set("dev-1", [
-    {
-      item: {
-        type: "assistant_message",
-        text: "已完成 src/theme.ts 修改并通过全部 12 项测试。",
-      },
-    },
-  ]);
+  env.timelines.set(
+    "dev-1",
+    Array.from(
+      [
+        "已完成",
+        " src",
+        "/theme.ts",
+        " 修改",
+        "并通过",
+        "全部 12 项",
+        "测试。",
+      ],
+      (text) => ({
+        turnId: "dev-turn",
+        item: { type: "assistant_message", messageId: "dev-result", text },
+      }),
+    ),
+  );
   env.timelines.set("rev-1", [
     {
       item: {
@@ -760,6 +769,15 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(env.createdAgents[0].options.prompt, undefined);
   const handoffPrompt = String(env.coordinatorStarts.get("backup-coord-1"));
   assert.match(handoffPrompt, /dev-1/);
+  assert.match(
+    handoffPrompt,
+    /已完成 src\/theme.ts 修改并通过全部 12 项测试。/,
+  );
+  assert.equal(
+    env.timelineRequests.find((r) => r.agentId === "dev-1")?.options
+      ?.wholeTurns,
+    true,
+  );
   assert.match(handoffPrompt, /rev-1/);
   assert.match(handoffPrompt, /paseo_team_dispatch/);
   assert.match(handoffPrompt, /\[REDACTED\]/);
@@ -822,6 +840,7 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(env.sentMessages[0].agentId, "backup-coord-1");
   assert.match(env.sentMessages[0].text, /REQUEST_CHANGES/);
   assert.deepEqual(env.sentMessages[0].options, {
+    sourceAgentId: "rev-1",
     activeTurnBehavior: "queue",
     messageId: "paseo-team:delivery:rev-1:rev-turn-1",
   });
@@ -1249,6 +1268,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
         codeReviewers: [
           {
             model: "claude/claude-opus-5-5",
+            focus: "支付边界",
             fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
           },
         ],
@@ -1285,12 +1305,13 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     cwd: env.cwd,
     provider: "claude",
     model: "claude-opus-5-5",
-    title: "Code Reviewer #1",
+    title: "Code Reviewer #2",
     status: "error",
     metadata: {},
     labels: {
       [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
-      [TEAM_SLOT_LABEL_KEY]: "0",
+      // Seat #2 was removed from the preset. Recover with seat #1.
+      [TEAM_SLOT_LABEL_KEY]: "1",
     },
     createdAt: "2026-11-28T10:52:00Z",
     updatedAt: "2026-11-28T10:59:00Z",
@@ -1364,6 +1385,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   assert.ok(manager.getProviderCooldowns().has("claude"));
   // Backup gets the latest assignment, and the quota notice is not passed off as progress.
   const r1Prompt = String(env.createdAgents[0].options.prompt);
+  assert.match(r1Prompt, /full independent review.*Focus: "支付边界"/);
   assert.match(r1Prompt, /Round 2: review src\/refund\.ts\./);
   assert.doesNotMatch(r1Prompt, /Review src\/pay\.ts/);
   assert.doesNotMatch(r1Prompt, /5-hour limit · resets/);
@@ -1563,7 +1585,9 @@ test("Boundary 2 (C1 first, then in-flight R1 on same provider): R1_backup attac
   );
   assert.equal(env.sentMessages.length, 1);
   assert.equal(env.sentMessages[0].agentId, c2Id);
-  assert.match(env.sentMessages[0].text, /自动切换备用模型/);
+  assert.match(env.sentMessages[0].text, /\[Team Auto Backup Switch\]/);
+  assert.equal(env.sentMessages[0].options.sourceAgentId, "r1");
+  assert.equal(env.sentMessages[0].options.activeTurnBehavior, "queue");
   assert.doesNotMatch(env.sentMessages[0].text, /5-hour limit/);
 });
 
@@ -2414,8 +2438,8 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
   );
   assert.equal(env.sentMessages.length, 1);
   assert.equal(env.sentMessages[0].agentId, "coord-fan");
-  assert.match(env.sentMessages[0].text, /\[Team 并行结果汇总\]/);
-  assert.match(env.sentMessages[0].text, /全部 APPROVE/);
+  assert.match(env.sentMessages[0].text, /\[Team Parallel Results\]/);
+  assert.match(env.sentMessages[0].text, /ALL APPROVED/);
   assert.match(env.sentMessages[0].text, /评审1通过/);
   assert.match(env.sentMessages[0].text, /评审2通过/);
 
@@ -2567,7 +2591,10 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   assert.equal(started.status, "started");
   assert.equal(manager.isFreshRelayPending("coord-long"), true);
   assert.equal(env.sentMessages.length, 1);
-  assert.match(env.sentMessages[0].text, /\[Team 换新主控交接清单请求\]/);
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Team Fresh Coordinator Handoff Request\]/,
+  );
 
   // Duplicate trigger while checklist is still generating is rejected cleanly
   await assert.rejects(
@@ -2684,7 +2711,7 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   assert.ok(sentToFresh);
   assert.ok(sentToFresh.includes(verbatimChecklist));
   assert.match(sentToFresh, /dev-alive/);
-  assert.match(sentToFresh, /等待用户下一步指令/);
+  assert.match(sentToFresh, /wait for the user's next instruction/i);
 
   // Original coordinator received a "fresh" handoff timeline card
   const oldCard = env.appendedItems.find(
@@ -2845,4 +2872,328 @@ test("startFreshCoordinatorRelay supports switching to a different provider/mode
   assert.equal(cardData.reason, "fresh");
   assert.equal(cardData.fromModel, "antigravity/gemini-4-neon");
   assert.equal(cardData.toModel, "claude/claude-opus-5-5");
+});
+
+function reviewTurn(id: string, turnId: string) {
+  const coordinator = id === "coord";
+  return {
+    agent: {
+      id,
+      workspaceId: "ws",
+      parentAgentId: coordinator ? null : "coord",
+      title: coordinator ? "Coordinator" : "Code Reviewer",
+      metadata: {
+        [coordinator
+          ? TEAM_ENABLED_METADATA_KEY
+          : TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+      provider: "codex",
+      cwd: "/offline",
+      background: false,
+    },
+    turnId,
+    outcome: { kind: "completed" as const },
+  };
+}
+
+test("SDK stream restores adjacent verdict chunks, then defers one merged report until the coordinator finishes", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  const coord = reviewTurn("coord", "work");
+  const a = reviewTurn("a", "review-a");
+  const b = reviewTurn("b", "review-b");
+  for (const { agent } of [coord, a, b]) {
+    env.agents.set(agent.id, {
+      ...agent,
+      status: agent.id === "a" ? "idle" : "running",
+      labels: {
+        [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+        [TEAM_WAVE_LABEL_KEY]: "R1",
+      },
+    });
+  }
+  const chunk = (text: string, turnId = a.turnId, messageId = "same") => ({
+    turnId,
+    item: { type: "assistant_message", messageId, text },
+  });
+  env.timelines.set("a", [
+    chunk("transition"),
+    { turnId: a.turnId, item: { type: "tool_call" } },
+    chunk("different", a.turnId, "other"),
+    chunk("prior", "old"),
+    chunk("REQUEST_"),
+    chunk("CHANGES"),
+    chunk("\n"),
+    chunk("blocking: a.ts:1 broken"),
+    chunk("future", "next"),
+  ]);
+  env.timelines.set("b", [
+    chunk("before tool", b.turnId),
+    { turnId: b.turnId, item: { type: "tool_call" } },
+    chunk("APPROVE\n", b.turnId),
+    chunk("verified", b.turnId),
+  ]);
+  await manager.onTurnEnded(a, env.paseo);
+  assert.equal(env.sentMessages.length, 0);
+  env.agents.get("b")!.status = "idle";
+  await manager.onTurnEnded(b, env.paseo);
+  await manager.onTurnEnded(a, env.paseo);
+  assert.equal(env.sentMessages.length, 0);
+  env.agents.get("coord")!.status = "idle";
+  // The new worktree coordinator still has its originating agent label.
+  Object.assign(coord.agent, { labels: { "paseo.parent-agent-id": "origin" } });
+  await manager.onTurnEnded(coord, env.paseo);
+  await manager.onTurnEnded(coord, env.paseo);
+  assert.equal(env.sentMessages.length, 1);
+  const { text, options } = env.sentMessages[0];
+  assert.match(text, /Parallel Results/);
+  assert.match(text, /REQUEST_CHANGES\nblocking: a.ts:1 broken/);
+  assert.match(text, /APPROVE\nverified/);
+  assert.doesNotMatch(
+    text,
+    /transition|different|prior|future|before tool|ALL APPROVED/,
+  );
+  assert.equal(options.sourceAgentId, undefined);
+  assert.equal(options.activeTurnBehavior, undefined);
+});
+
+test("legacy host keeps busy single replies and notifications, then delivers without anonymous queue", async (t) => {
+  const env = createFailoverEnv(t, "legacy");
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  const coord = reviewTurn("coord", "work");
+  const child = reviewTurn("a", "review-a");
+  env.agents.set("coord", { ...coord.agent, status: "running" });
+  env.agents.set("a", { ...child.agent, status: "idle" });
+  env.timelines.set("a", [
+    { item: { type: "assistant_message", text: "stale" } },
+    { item: { type: "assistant_message", text: "APPROVE" } },
+  ]);
+  await manager.onTurnEnded(child, env.paseo);
+  await manager.notifyCoordinator(env.paseo, "coord", "a", "waiting", "notice");
+  assert.equal(env.sentMessages.length, 0);
+  env.agents.get("coord")!.status = "idle";
+  await manager.onTurnEnded(coord, env.paseo);
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.sentMessages[0].text, /APPROVE/);
+  assert.doesNotMatch(env.sentMessages[0].text, /stale/);
+  assert.equal(env.sentMessages[1].text, "waiting");
+  for (const { options } of env.sentMessages) {
+    assert.equal(options.sourceAgentId, undefined);
+    assert.equal(options.activeTurnBehavior, undefined);
+  }
+});
+
+test("busy Fresh Coordinator checklist survives outbox reload and starts only after the prior turn", async (t) => {
+  const env = createFailoverEnv(t);
+  const coord = reviewTurn("coord", "old");
+  env.agents.set("coord", { ...coord.agent, status: "running" });
+  const manager = new CoordinatorFailoverManager();
+  await manager.startFreshCoordinatorRelay(env.paseo, {
+    agentId: "coord",
+    language: "zh",
+  });
+  assert.equal(manager.isFreshRelayPending("coord"), false);
+  assert.equal(env.sentMessages.length, 0);
+  manager.dispose();
+  const next = new CoordinatorFailoverManager();
+  t.after(() => next.dispose());
+  assert.equal(next.isFreshRelayPending("coord"), false);
+  await assert.rejects(
+    next.startFreshCoordinatorRelay(env.paseo, {
+      agentId: "coord",
+      language: "zh",
+    }),
+    /正在为当前主控/,
+  );
+  env.agents.get("coord")!.status = "idle";
+  await next.onTurnEnded(coord, env.paseo);
+  assert.equal(env.createdAgents.length, 0);
+  assert.equal(next.isFreshRelayPending("coord"), true);
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Team Fresh Coordinator Handoff Request\]/,
+  );
+  assert.equal(env.sentMessages[0].options.activeTurnBehavior, undefined);
+  assert.equal(env.sentMessages[0].options.sourceAgentId, undefined);
+});
+
+test("devops subagent quota failover uses dedicated devops fallbacks or inherits developer fallbacks when unset", async (t) => {
+  const env = createFailoverEnv(t);
+  const nowMs = Date.parse("2026-12-13T12:00:00.000Z");
+
+  // Case A: devops is unset -> inherits developer's backup chain on quota limit
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    teams: {
+      Standard: {
+        developer: {
+          model: "claude/claude-opus-5-5",
+          fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "medium" }],
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+      },
+      DedicatedOps: {
+        developer: { model: "codex/gpt-6.2-astra" },
+        devops: {
+          model: "claude/claude-opus-5-5",
+          focus: "zero-downtime deploy",
+          fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "codex/gpt-6.2-astra" }],
+        planReviewers: [{ model: "codex/gpt-6.2-astra" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [],
+      maxHandoffs: 3,
+      triggerOnOverload: false,
+    },
+  });
+
+  env.agents.set("coord-ops", {
+    id: "coord-ops",
+    workspaceId: "wks_ops",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Inspect staging",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("ops-1", {
+    id: "ops-1",
+    workspaceId: "wks_ops",
+    cwd: env.cwd,
+    parentAgentId: "coord-ops",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "error",
+    title: "DevOps (staging)",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ops",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("ops-1", [
+    { item: { type: "user_message", text: "Check container memory usage" } },
+  ]);
+
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "ops-1",
+        workspaceId: "wks_ops",
+        parentAgentId: "coord-ops",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "DevOps (staging)",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "t-ops-1",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.createdAgents.length, 1);
+  assert.equal(
+    (env.createdAgents[0].options.config as { provider: string }).provider,
+    "codex/gpt-6.2-astra",
+  );
+  assert.equal(
+    (env.createdAgents[0].options.labels as Record<string, string>)[
+      TEAM_ROLE_LABEL_KEY
+    ],
+    "devops",
+  );
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Team Auto Backup Switch\] Previous devops/,
+  );
+
+  // Case B: dedicated preset.devops uses its own backup chain & focus
+  env.agents.set("ops-2", {
+    id: "ops-2",
+    workspaceId: "wks_ops",
+    cwd: env.cwd,
+    parentAgentId: "coord-ops",
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "error",
+    title: "DevOps (prod)",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+      [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride: "DedicatedOps" },
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ops",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("ops-2", [
+    { item: { type: "user_message", text: "Verify blue-green rollout" } },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "ops-2",
+        workspaceId: "wks_ops",
+        parentAgentId: "coord-ops",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "DevOps (prod)",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+          [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride: "DedicatedOps" },
+        },
+      },
+      turnId: "t-ops-2",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.createdAgents.length, 2);
+  assert.equal(
+    (env.createdAgents[1].options.config as { provider: string }).provider,
+    "antigravity/gemini-4-neon",
+  );
+  assert.match(
+    String(env.createdAgents[1].options.prompt),
+    /Focus: "zero-downtime deploy"/,
+  );
 });

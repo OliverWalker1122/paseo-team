@@ -36,10 +36,33 @@ import {
   type AgentTreeSnapshotDto,
   handoffCoordinatorRpc,
   relayCoordinatorRpc,
+  setConversationPresetRpc,
   startTeamTaskRpc,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
 import { UI_TEXT } from "./shared/i18n.ts";
+
+export type PresetSlashAction =
+  { kind: "open-setup" } | { kind: "set"; preset: string } | { kind: "reset" };
+
+export function parsePresetSlashCommand(
+  trimmed: string,
+): PresetSlashAction | null {
+  if (/^(?:use(?:\s+preset)?|preset)$/i.test(trimmed)) {
+    return { kind: "open-setup" };
+  }
+  const match =
+    /^(?:use(?:\s+preset)?|preset)\s+(?:"([^"]+)"|'([^']+)'|(\S+))$/i.exec(
+      trimmed,
+    );
+  if (!match) return null;
+  const rawName = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+  if (!rawName) return { kind: "open-setup" };
+  if (/^(?:default|reset|默认)$/i.test(rawName)) {
+    return { kind: "reset" };
+  }
+  return { kind: "set", preset: rawName };
+}
 
 function TeamSidebarHeaderItem({
   currentScreen,
@@ -321,9 +344,9 @@ export default function contribute(client: PluginClientContext) {
     client.addSlashCommand({
       name: "paseo-team",
       description:
-        "Start a team session with this chat as coordinator, switch coordinator (handoff), or open setup / team graph",
+        "Start a team session with this chat as coordinator, switch preset or coordinator (fresh/handoff), or open setup / team graph",
       argumentHint:
-        "[setup | status | fresh [provider/model] | handoff [provider/model] | task goal]",
+        "[use <preset|default> | setup | status | fresh [provider/model] | handoff [provider/model] | task goal]",
       context: "agent",
       async onSubmit({ args, workspace, agent, rpc, openScreen }) {
         const trimmed = args.trim();
@@ -339,6 +362,33 @@ export default function contribute(client: PluginClientContext) {
             screenId: "team-conversation",
             params: { workspaceId: workspace.id, agentId: agent.id },
           });
+          return;
+        }
+        const presetAction = parsePresetSlashCommand(trimmed);
+        if (presetAction) {
+          if (presetAction.kind === "open-setup") {
+            openScreen({
+              screenId: "team-center",
+              params: { tab: "config", cwd: workspace.directory },
+            });
+            return;
+          }
+          const lang = toUiLanguage(client.i18n.locale);
+          const res = await rpc(setConversationPresetRpc, {
+            agentId: agent.id,
+            cwd: workspace.directory,
+            preset: presetAction.kind === "reset" ? null : presetAction.preset,
+            language: lang,
+          });
+          if (res.unsetRoles.length > 0) {
+            const sep = lang === "zh" ? "、" : ", ";
+            throw new Error(
+              UI_TEXT[lang].presetSlashUnsetNotice(
+                res.effectiveTeamName,
+                res.unsetRoles.join(sep),
+              ),
+            );
+          }
           return;
         }
         const freshMatch = /^fresh(?:\s+(\S+))?$/i.exec(trimmed);

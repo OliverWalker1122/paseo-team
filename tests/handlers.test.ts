@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { z } from "zod";
 import { saveConfig } from "../server/config-store.ts";
 import {
@@ -18,15 +19,19 @@ import {
   listActiveTrees,
   listActiveTreesFromMap,
   type LiveAgentRecord,
+  memberSpec,
   notifyConfigChanges,
   parseInlineTaskDirectives,
   resolveTeamGuideForCwd,
+  sendFromAgent,
+  setConversationPreset,
   startTeamTask,
   subscribeConfigChanges,
   toLiveAgentRecord,
   unsetRoles,
 } from "../server/handlers.ts";
 import {
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
@@ -384,7 +389,8 @@ test("resolveTeamGuideForCwd, startTeamTask, and read-only paseo_team_roster wor
   assert.equal(started.coordinatorAgentId, "coord-1");
   assert.equal(started.teamName, "标准");
   assert.equal(sent.length, 1);
-  assert.match(sent[0].text, /\[Team 任务启动\]/);
+  assert.match(sent[0].text, /\[Team Kickoff\]/);
+  assert.match(sent[0].text, /Goal: 实现用户偏好设置/);
   assert.equal(metaPatches[0].patch[TEAM_ENABLED_METADATA_KEY], true);
 
   // Running a second /paseo-team sequentially in the same idle chat succeeds cleanly (zero lock!)
@@ -396,7 +402,7 @@ test("resolveTeamGuideForCwd, startTeamTask, and read-only paseo_team_roster wor
     language: "zh",
   });
   assert.equal(sent.length, 2);
-  assert.match(sent[1].text, /用户已明确免审/);
+  assert.match(sent[1].text, /User explicitly waived review for this task/);
 
   // Rejects empty args or busy agent
   await assert.rejects(
@@ -988,28 +994,37 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
   assert.doesNotMatch(allRes.guide, /paseo-team\.perspective/);
   assert.match(
     allRes.guide,
-    /Code Reviewer #1 \(独立全量代码审查\): `role="code-reviewer", slot=1` · model=`antigravity\/gemini-4-neon`/,
+    /Code Reviewer #1 \(Independent full-scope code review\): `role="code-reviewer", slot=1` · model=`antigravity\/gemini-4-neon`/,
   );
   assert.match(
     allRes.guide,
-    /Code Reviewer #3 \(独立全量代码审查 · 仅复杂\/高风险任务或全员评审时追加\):/,
+    /Code Reviewer #3 \(Independent full-scope code review · complex\/high-risk tasks or all-review only\):/,
   );
   assert.match(
     allRes.guide,
-    /Code Reviewer #4 \(独立全量代码审查 · 仅复杂\/高风险任务或全员评审时追加\):/,
+    /Code Reviewer #4 \(Independent full-scope code review · complex\/high-risk tasks or all-review only\):/,
   );
-  assert.match(allRes.guide, /已自动预切备用/);
+  assert.match(
+    allRes.guide,
+    /auto-switched from claude\/claude-opus-5-5 due to quota/,
+  );
 
   // Explicit "all" override removes the complex-only tier tag on Code Reviewers so all 4 are dispatched unconditionally
   const explicitAllRes = await resolveTeamGuideForCwd(baseMock.paseo, cwd, {
     codeReviewerCount: "all",
     lang: "zh",
   });
-  assert.match(explicitAllRes.guide, /Code Reviewer #3 \(独立全量代码审查\):/);
-  assert.match(explicitAllRes.guide, /Code Reviewer #4 \(独立全量代码审查\):/);
+  assert.match(
+    explicitAllRes.guide,
+    /Code Reviewer #3 \(Independent full-scope code review\):/,
+  );
+  assert.match(
+    explicitAllRes.guide,
+    /Code Reviewer #4 \(Independent full-scope code review\):/,
+  );
   assert.doesNotMatch(
     explicitAllRes.guide,
-    /Code Reviewer #[34].*仅复杂\/高风险任务或全员评审时追加/,
+    /Code Reviewer #[34].*complex\/high-risk tasks or all-review only/,
   );
 
   // Explicit count=2 takes only first 2 reviewers (and omits #3 and #4)
@@ -1193,6 +1208,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     teams: {
       标准: {
         developer: {
+          focus: "模块隔离",
           model: "antigravity/gemini-4-neon",
           thinking: "xhigh",
           mode: "full-access",
@@ -1212,11 +1228,16 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
         ],
         codeReviewers: [
           {
+            focus: "风险 <A>[0]",
             model: "codex/gpt-6.2-astra",
             thinking: "high",
             mode: "auto_default",
           },
-          { model: "claude/claude-opus-5-5", thinking: "high" },
+          {
+            model: "claude/claude-opus-5-5",
+            thinking: "high",
+            focus: "第二席",
+          },
         ],
       },
     },
@@ -1236,7 +1257,8 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     ],
   ]);
   const createdPayloads: Array<Record<string, unknown>> = [];
-  const sentPrompts: Array<{ agentId: string; text: string }> = [];
+  const sentPrompts: SentMessage[] = [];
+  const sdk = offlineClient(sentPrompts);
   let seq = 0;
 
   const paseoMock = {
@@ -1325,9 +1347,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
               };
             }
           },
-          async send(text: string) {
-            sentPrompts.push({ agentId, text });
-          },
+          send: sdk.agents.ref(agentId).send,
         };
       },
     },
@@ -1370,6 +1390,10 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   );
   assert.notEqual(devRes.isError, true);
   assert.equal(createdPayloads.length, 1);
+  assert.match(
+    String(createdPayloads[0].prompt),
+    /full independent review.*Focus: "模块隔离"\n\n实现修复/,
+  );
   assert.deepEqual(createdPayloads[0].config, {
     provider: "antigravity/gemini-4-neon",
     modeId: "full-access",
@@ -1407,6 +1431,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     modeId: "auto-review",
     thinkingOptionId: "high",
   });
+  assert.match(String(createdPayloads[1].prompt), /风险 <A>\[0\]/);
   assert.deepEqual(createdPayloads[1].labels, {
     [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
     [TEAM_SLOT_LABEL_KEY]: "0",
@@ -1448,6 +1473,26 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   assert.notEqual(reuseRes.isError, true);
   assert.equal(sentPrompts.length, 1);
   assert.equal(sentPrompts[0].agentId, "sub-1");
+  assert.equal(sentPrompts[0].options.sourceAgentId, "coord-1");
+  assert.equal(sentPrompts[0].options.activeTurnBehavior, "queue");
+
+  assert.equal(sentPrompts[0].text, "根据审查意见返工");
+  agents.get("sub-2")!.status = "idle";
+  const followUp = "R2 只核验 R1 阻塞项和修复引入的回归。";
+  for (const preset of [undefined, "deleted-preset"]) {
+    const result = await tool.execute(
+      {
+        role: "code-reviewer",
+        slot: 1,
+        agentId: "sub-2",
+        preset,
+        prompt: followUp,
+      },
+      { agent: { ...agents.get("coord-1"), cwd }, paseo: paseoMock } as never,
+    );
+    assert.notEqual(result.isError, true);
+    assert.equal(sentPrompts.at(-1)!.text, followUp);
+  }
 
   // 3. Rejects nested subagent calls AND rejects superseded coordinators after handoff
   const nestedRes = await tool.execute({ role: "expert", prompt: "nested" }, {
@@ -1483,7 +1528,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   );
   assert.equal(fencedRes.isError, true);
   assert.match(fencedRes.text ?? "", /coord-2/);
-  assert.equal(sentPrompts.length, 1);
+  assert.equal(sentPrompts.length, 3);
   assert.ok(lockEnters >= 4);
 });
 
@@ -2194,4 +2239,1081 @@ test("createTeamDispatchTool forwards code-reviewer prompt verbatim without auto
   );
 
   assert.deepEqual(sentPrompts, [originalPrompt, "请复审 R2。"]);
+});
+
+test("SDK kickoff restores rejected directives, preserves a running task on lost ACK and resolves live roster sections", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-kickoff-"));
+  const prev = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tmp;
+  t.after(() => {
+    if (prev === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prev;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  saveConfig({
+    schemaVersion: 5,
+    default: "Old",
+    projects: {},
+    teams: {
+      Old: readyPreset,
+      New: {
+        ...readyPreset,
+        coordinatorFocus: "release risks",
+        developer: { model: "codex/gpt-6.2-astra" },
+      },
+    },
+  });
+  const previous = {
+    [TEAM_ENABLED_METADATA_KEY]: false,
+    [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride: "Old", skipReview: true },
+    unrelated: "keep",
+  };
+  const agent = {
+    id: "coord",
+    cwd: tmp,
+    status: "idle",
+    provider: "claude",
+    metadata: previous,
+  };
+  const sent: SentMessage[] = [];
+  let response = "reject";
+  const empty = { ...agent, id: "empty", metadata: {} };
+  const sdk = offlineClient(sent, {
+    agents: new Map<string, Record<string, unknown>>([
+      [agent.id, agent],
+      [empty.id, empty],
+    ]),
+    accept() {
+      if (response === "timeout") {
+        agent.status = "running";
+        throw new Error("request timeout");
+      }
+      return response === "ok";
+    },
+  });
+  const paseo = Object.assign({}, makeMockPaseo().paseo, {
+    agents: sdk.agents,
+  });
+  const input = {
+    cwd: tmp,
+    agentId: "coord",
+    rawArgs: "use preset New, fix tests with review",
+  };
+  await assert.rejects(
+    startTeamTask(paseo, input),
+    /sendAgentMessage rejected/,
+  );
+  assert.deepEqual(agent.metadata, previous);
+  await assert.rejects(
+    startTeamTask(paseo, { ...input, agentId: empty.id }),
+    /sendAgentMessage rejected/,
+  );
+  assert.deepEqual(empty.metadata, {});
+  response = "timeout";
+  await assert.rejects(startTeamTask(paseo, input), /request timeout/);
+  assert.deepEqual(agent.metadata, {
+    ...previous,
+    [TEAM_ENABLED_METADATA_KEY]: true,
+    [TEAM_DIRECTIVES_METADATA_KEY]: {
+      teamOverride: "New",
+      requireReview: true,
+    },
+  });
+  const kickoff = sent.at(-1)!.text;
+  assert.match(kickoff, /^\[Team Kickoff\]\nGoal: .*\nActive Preset: `New`/);
+  assert.match(kickoff, /Explicit User Constraints/);
+  assert.match(kickoff, /Focus: "release risks"/);
+  assert.match(kickoff, /mcp__paseo__paseo_team_roster/);
+  assert.doesNotMatch(kickoff, /Mode Protocol|git diff/);
+  const tool = createRosterTool();
+  const context = { agent: { ...agent, metadata: previous }, paseo } as never;
+  const protocol = (await tool.execute({ section: "protocol" }, context)).text!;
+  assert.match(protocol, /Mode Protocol/);
+  assert.doesNotMatch(
+    protocol,
+    /Active Preset|Team Roster|gemini-4-neon|Explicit User Constraints/,
+  );
+  const all = (await tool.execute({}, context)).text!;
+  assert.ok(all.startsWith(protocol));
+  assert.match(all, /Active Preset: `New`/);
+  const staleHost = {
+    agent,
+    paseo: Object.assign({}, paseo, {
+      agents: {
+        ref: () => ({
+          async refresh() {
+            throw new Error("host unavailable");
+          },
+        }),
+      },
+    }),
+  } as never;
+  const cached = await tool.execute({}, staleHost);
+  assert.notEqual(cached.isError, true);
+  assert.match(cached.text!, /Active Preset: `New`/);
+  assert.equal((await tool.execute({ section: "all" }, context)).text, all);
+  const roster = (
+    await tool.execute(
+      { section: "roster", rawArgs: "use preset Old" },
+      context,
+    )
+  ).text!;
+  assert.match(roster, /Developer: .*gemini-4-neon/);
+  for (const args of [
+    { rawArgs: "review tests" },
+    { preset: "New", rawArgs: "use preset Old" },
+  ]) {
+    assert.match(
+      (await tool.execute({ section: "roster", ...args }, context)).text!,
+      /Developer: .*codex\/gpt-6.2-astra/,
+    );
+  }
+  assert.doesNotMatch(
+    roster,
+    /Mode Protocol|Explicit User Constraints|automatic failover/,
+  );
+  assert.match(
+    (await tool.execute({ section: "roster", preset: "Old" }, context)).text!,
+    /gemini-4-neon/,
+  );
+  agent.status = "idle";
+  response = "ok";
+  await startTeamTask(paseo, { ...input, rawArgs: "Add tests" });
+  // Task-scoped flags (e.g. requireReview) are cleared, while conversation-scoped teamOverride stays pinned.
+  assert.deepEqual(agent.metadata[TEAM_DIRECTIVES_METADATA_KEY], {
+    teamOverride: "Old",
+  });
+  assert.match(
+    (await tool.execute({ section: "roster" }, context)).text!,
+    /gemini-4-neon/,
+  );
+});
+
+test("real SDK rejects anonymous queue and adapts agent queue to legacy host capabilities", async () => {
+  const sent: SentMessage[] = [];
+  await assert.rejects(
+    offlineClient(sent)
+      .agents.ref("coord")
+      .send("x", { activeTurnBehavior: "queue" }),
+    /needs an agent sender/,
+  );
+  await assert.rejects(
+    offlineClient(sent, { provenance: false })
+      .agents.ref("coord")
+      .send("x", { sourceAgentId: "dev", activeTurnBehavior: "queue" }),
+    /agent provenance/,
+  );
+  assert.equal(sent.length, 0);
+  await offlineClient(sent, { behaviors: false })
+    .agents.ref("coord")
+    .send("x", { sourceAgentId: "dev", activeTurnBehavior: "queue" });
+  assert.equal(sent[0].options.sourceAgentId, "dev");
+  assert.equal(sent[0].options.activeTurnBehavior, undefined);
+  const rejecting = offlineClient(sent, { accept: () => false });
+  await assert.rejects(
+    sendFromAgent(rejecting.agents.ref("coord"), "x", "dev"),
+    /sendAgentMessage rejected/,
+  );
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].options.sourceAgentId, "dev");
+});
+
+test("devops role is optional for startup, falls back cleanly to developer when unset, uses dedicated spec when set, and renders bilingual graph labels", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-devops-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmp, "cfg");
+  const cwd = path.join(tmp, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // Unset or auto devops never blocks startup
+  assert.deepEqual(
+    unsetRoles({
+      developer: { model: "codex/gpt-6" },
+      expert: { model: "claude/opus" },
+      codeReviewers: [{ model: "claude/opus" }],
+      planReviewers: [{ model: "claude/opus" }],
+    }),
+    [],
+  );
+  assert.deepEqual(
+    unsetRoles({
+      developer: { model: "codex/gpt-6" },
+      devops: { model: "auto" },
+      expert: { model: "claude/opus" },
+      codeReviewers: [{ model: "claude/opus" }],
+      planReviewers: [{ model: "claude/opus" }],
+    }),
+    [],
+  );
+
+  // memberSpec preserves devops-specific fallbacks even when devops model follows developer
+  assert.deepEqual(
+    memberSpec(
+      {
+        developer: {
+          model: "codex/gpt-6",
+          mode: "full-access",
+          fallbacks: [{ model: "claude/opus" }],
+        },
+        devops: {
+          model: "auto",
+          focus: "read-only SSH",
+          fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+        },
+        expert: { model: "claude/opus" },
+        codeReviewers: [{ model: "claude/opus" }],
+        planReviewers: [{ model: "claude/opus" }],
+      },
+      "devops",
+      0,
+    ),
+    {
+      model: "codex/gpt-6",
+      mode: "full-access",
+      focus: "read-only SSH",
+      fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+    },
+  );
+
+  // inferTeamRole recognizes devops labels and EN/ZH title prefixes
+  assert.equal(
+    inferTeamRole({ labels: { [TEAM_ROLE_LABEL_KEY]: "devops" } }),
+    "devops",
+  );
+  assert.equal(inferTeamRole({ title: "DevOps (prod)" }), "devops");
+  assert.equal(inferTeamRole({ title: "[运维部署] 检查服务状态" }), "devops");
+  assert.equal(inferTeamRole({ title: "运维：查看日志" }), "devops");
+
+  // 1. Preset WITHOUT devops: roster annotates fallback, dispatch inherits developer config + labels role="devops"
+  saveConfig({
+    schemaVersion: 5,
+    default: "NoOps",
+    teams: {
+      NoOps: {
+        developer: {
+          model: "codex/gpt-6",
+          thinking: "high",
+          mode: "auto",
+          focus: "TypeScript strictness",
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+      WithOps: {
+        developer: { model: "codex/gpt-6", thinking: "high", mode: "auto" },
+        devops: {
+          model: "claude/claude-sonnet-5-5",
+          thinking: "medium",
+          mode: "auto-review",
+          focus: "systemd & docker health",
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+  });
+
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  const paseoMock = {
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          {
+            provider: "codex",
+            label: "Codex",
+            status: "ready",
+            modes: ["auto", "full-access"],
+            models: [
+              {
+                id: "gpt-6",
+                label: "GPT-6",
+                thinkingOptions: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+          {
+            provider: "claude",
+            label: "Claude",
+            status: "ready",
+            modes: ["auto-review", "auto"],
+            models: [
+              {
+                id: "claude-sonnet-5-5",
+                label: "Sonnet",
+                thinkingOptions: [{ id: "medium", label: "Medium" }],
+              },
+              {
+                id: "claude-opus-5-5",
+                label: "Opus",
+                thinkingOptions: [{ id: "high", label: "High" }],
+              },
+            ],
+          },
+        ],
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (payload: Record<string, unknown>) => {
+            createdPayloads.push(payload);
+            return { id: `ops-${createdPayloads.length}` };
+          },
+        },
+      }),
+    },
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({
+          agent: {
+            id,
+            workspaceId: "wks_ops",
+            title: "部署巡检",
+            metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+          },
+        }),
+        setMetadata: async () => {},
+      }),
+    },
+  } as never;
+
+  const fallbackGuide = await resolveTeamGuideForCwd(paseoMock, cwd);
+  assert.match(
+    fallbackGuide.guide,
+    /- DevOps \(.*falls back to Developer model\): `role="devops"` · model=`codex\/gpt-6`/,
+  );
+
+  const dedicatedGuide = await resolveTeamGuideForCwd(paseoMock, cwd, {
+    teamOverride: "WithOps",
+  });
+  assert.match(
+    dedicatedGuide.guide,
+    /- DevOps \(ops\/SSH inspection, logs\/processes\/containers, deployments & verification\): `role="devops"` · model=`claude\/claude-sonnet-5-5`/,
+  );
+  assert.doesNotMatch(dedicatedGuide.guide, /falls back to Developer model/);
+
+  const dispatch = createTeamDispatchTool();
+  const ctx = {
+    agent: {
+      id: "coord-ops",
+      workspaceId: "wks_ops",
+      parentAgentId: null,
+      cwd,
+      title: "检查线上服务",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    paseo: paseoMock,
+  } as never;
+
+  // Dispatching role="devops" when unset falls back to Developer model/thinking/mode without leaking Developer coding focus
+  const resFallback = await dispatch.execute(
+    { role: "devops", scope: "staging", prompt: "Check systemd status" },
+    ctx,
+  );
+  assert.notEqual(resFallback.isError, true);
+  assert.match(resFallback.text ?? "", /Dispatched DevOps \(staging\)/);
+  assert.deepEqual(createdPayloads[0].config, {
+    provider: "codex/gpt-6",
+    modeId: "auto",
+    thinkingOptionId: "high",
+  });
+  assert.equal(
+    (createdPayloads[0].labels as Record<string, string>)[TEAM_ROLE_LABEL_KEY],
+    "devops",
+  );
+  assert.doesNotMatch(
+    String(createdPayloads[0].prompt),
+    /TypeScript strictness/,
+  );
+
+  // Dispatching role="devops" with dedicated preset.devops uses its own model/mode/thinking/focus
+  const resDedicated = await dispatch.execute(
+    {
+      role: "devops",
+      preset: "WithOps",
+      prompt: "Check container health",
+    },
+    ctx,
+  );
+  assert.notEqual(resDedicated.isError, true);
+  assert.deepEqual(createdPayloads[1].config, {
+    provider: "claude/claude-sonnet-5-5",
+    modeId: "auto-review",
+    thinkingOptionId: "medium",
+  });
+  assert.match(
+    String(createdPayloads[1].prompt),
+    /Focus: "systemd & docker health"\n\nCheck container health/,
+  );
+
+  // Live DAG renders localized DevOps node and layer titles in EN and ZH
+  const liveMap = new Map<string, LiveAgentRecord>([
+    [
+      "coord-ops",
+      {
+        id: "coord-ops",
+        workspaceId: "wks_ops",
+        parentAgentId: null,
+        title: "Deploy check",
+        cwd,
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        thinkingOptionId: null,
+        labels: {},
+        isTeamEnabled: true,
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-12-13T10:00:00.000Z",
+        updatedAt: "2026-12-13T10:01:00.000Z",
+      },
+    ],
+    [
+      "ops-1",
+      {
+        id: "ops-1",
+        workspaceId: "wks_ops",
+        parentAgentId: "coord-ops",
+        title: "DevOps (staging)",
+        cwd,
+        status: "running",
+        provider: "codex",
+        model: "gpt-6",
+        thinkingOptionId: null,
+        labels: {
+          "paseo.parent-agent-id": "coord-ops",
+          [TEAM_ROLE_LABEL_KEY]: "devops",
+          [TEAM_SCOPE_LABEL_KEY]: "staging",
+        },
+        isTeamEnabled: false,
+        scopeLabel: "staging",
+        background: false,
+        archivedAt: null,
+        createdAt: "2026-12-13T10:00:10.000Z",
+        updatedAt: "2026-12-13T10:01:00.000Z",
+      },
+    ],
+  ]);
+  const zhTree = buildAgentTree("coord-ops", liveMap, "zh")!;
+  assert.equal(zhTree.layers[1].title, "运维部署");
+  assert.equal(zhTree.layers[1].nodes[0].role, "devops");
+  assert.equal(zhTree.layers[1].nodes[0].label, "运维部署");
+
+  const enTree = buildAgentTree("coord-ops", liveMap, "en")!;
+  assert.equal(enTree.layers[1].title, "DevOps");
+  assert.equal(enTree.layers[1].nodes[0].label, "DevOps");
+});
+
+test("setConversationPreset persists zero-turn overrides, preserves other directives, resets to default, and blocks subagents/superseded coordinators", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-preset-rpc-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
+  const cwd = path.join(tmpDir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: readyPreset,
+      Fast: {
+        developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+        expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+      },
+      Incomplete: {
+        developer: { model: "auto" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "auto" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "auto" }],
+      },
+    },
+  });
+
+  const sent: SentMessage[] = [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        cwd,
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        title: "Main task",
+        labels: {},
+        metadata: {
+          [TEAM_ENABLED_METADATA_KEY]: true,
+          [TEAM_DIRECTIVES_METADATA_KEY]: {
+            requireReview: true,
+            useExpert: true,
+            codeReviewerCount: 2,
+          },
+        },
+      },
+    ],
+    [
+      "sub-1",
+      {
+        id: "sub-1",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        cwd,
+        status: "idle",
+        title: "Developer",
+        labels: {
+          "paseo.parent-agent-id": "coord-1",
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+        },
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+    ],
+    [
+      "coord-old",
+      {
+        id: "coord-old",
+        workspaceId: "wks_1",
+        cwd,
+        status: "idle",
+        title: "Old coordinator",
+        labels: {},
+        metadata: {
+          [TEAM_ENABLED_METADATA_KEY]: true,
+          [TEAM_HANDOFF_TO_METADATA_KEY]: "coord-new",
+        },
+      },
+    ],
+  ]);
+  const paseo = offlineClient(sent, { agents });
+
+  // 1. Switch to Fast: preserves other directives, sends ZERO messages
+  const switched = await setConversationPreset(paseo, {
+    agentId: "coord-1",
+    cwd,
+    preset: "Fast",
+    language: "zh",
+  });
+  assert.deepEqual(switched, {
+    agentId: "coord-1",
+    effectiveTeamName: "Fast",
+    overrideTeamName: "Fast",
+    unsetRoles: [],
+  });
+  assert.equal(sent.length, 0);
+  const coordMeta = agents.get("coord-1")!.metadata as Record<string, unknown>;
+  assert.equal(coordMeta[TEAM_ENABLED_METADATA_KEY], true);
+  assert.deepEqual(coordMeta[TEAM_DIRECTIVES_METADATA_KEY], {
+    requireReview: true,
+    useExpert: true,
+    codeReviewerCount: 2,
+    teamOverride: "Fast",
+  });
+
+  // 2. Non-existent preset throws localized error listing available presets
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "coord-1",
+        cwd,
+        preset: "MissingPreset",
+        language: "zh",
+      }),
+    /预设「MissingPreset」不存在。可用预设：Standard、Fast、Incomplete。/,
+  );
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "coord-1",
+        cwd,
+        preset: "MissingPreset",
+        language: "en",
+      }),
+    /Preset "MissingPreset" does not exist\. Available presets: Standard, Fast, Incomplete\./,
+  );
+  // Failed switch does not mutate existing override
+  assert.equal(
+    (
+      (agents.get("coord-1")!.metadata as Record<string, unknown>)[
+        TEAM_DIRECTIVES_METADATA_KEY
+      ] as Record<string, unknown>
+    ).teamOverride,
+    "Fast",
+  );
+
+  // 3. Preset with unset required roles reports unsetRoles cleanly without silent swallowing
+  const incompleteRes = await setConversationPreset(paseo, {
+    agentId: "coord-1",
+    cwd,
+    preset: "Incomplete",
+    language: "zh",
+  });
+  assert.equal(incompleteRes.effectiveTeamName, "Incomplete");
+  assert.equal(incompleteRes.overrideTeamName, "Incomplete");
+  assert.deepEqual(incompleteRes.unsetRoles, [
+    "开发者",
+    "代码审查 #1",
+    "方案审查 #1",
+  ]);
+  assert.equal(sent.length, 0);
+
+  // 4. Reset to default removes only teamOverride and keeps all other directives
+  const resetRes = await setConversationPreset(paseo, {
+    agentId: "coord-1",
+    cwd,
+    preset: null,
+    language: "en",
+  });
+  assert.deepEqual(resetRes, {
+    agentId: "coord-1",
+    effectiveTeamName: "Standard",
+    overrideTeamName: null,
+    unsetRoles: [],
+  });
+  assert.deepEqual(
+    (agents.get("coord-1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    {
+      requireReview: true,
+      useExpert: true,
+      codeReviewerCount: 2,
+    },
+  );
+  assert.equal(sent.length, 0);
+
+  // 5. Subagent and superseded coordinator are rejected in both languages
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "sub-1",
+        cwd,
+        preset: "Fast",
+        language: "zh",
+      }),
+    /子会话不能切换预设/,
+  );
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "sub-1",
+        cwd,
+        preset: "Fast",
+        language: "en",
+      }),
+    /Team subagents cannot switch presets/,
+  );
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "coord-old",
+        cwd,
+        preset: "Fast",
+        language: "zh",
+      }),
+    /已交接给 coord-new/,
+  );
+  await assert.rejects(
+    () =>
+      setConversationPreset(paseo, {
+        agentId: "coord-old",
+        cwd,
+        preset: "Fast",
+        language: "en",
+      }),
+    /already handed off to coord-new/,
+  );
+});
+
+test("paseo_team_roster persists explicit valid preset into conversation directives while preserving existing flags", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-roster-pin-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
+  const cwd = path.join(tmpDir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: readyPreset,
+      Astra: {
+        developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+        expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+      },
+    },
+  });
+
+  const sent: SentMessage[] = [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-roster",
+      {
+        id: "coord-roster",
+        workspaceId: "wks_r",
+        cwd,
+        status: "running",
+        provider: "claude",
+        metadata: {
+          [TEAM_ENABLED_METADATA_KEY]: true,
+          [TEAM_DIRECTIVES_METADATA_KEY]: {
+            requireReview: true,
+            codeReviewerCount: 2,
+          },
+        },
+      },
+    ],
+  ]);
+  const sdk = offlineClient(sent, { agents });
+  const paseo = Object.assign({}, makeMockPaseo().paseo, {
+    agents: sdk.agents,
+  });
+  const rosterTool = createRosterTool();
+
+  // Explicit valid preset persists teamOverride while preserving requireReview + codeReviewerCount
+  const okOut = await rosterTool.execute(
+    { section: "roster", preset: "Astra" },
+    {
+      agent: {
+        id: "coord-roster",
+        cwd,
+        provider: "claude",
+        metadata: agents.get("coord-roster")!.metadata,
+      },
+      paseo,
+    } as never,
+  );
+  assert.notEqual(okOut.isError, true);
+  assert.match(okOut.text ?? "", /codex\/gpt-6\.2-astra/);
+  assert.deepEqual(
+    (agents.get("coord-roster")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    {
+      requireReview: true,
+      codeReviewerCount: 2,
+      teamOverride: "Astra",
+    },
+  );
+
+  // Invalid preset fails cleanly and leaves persisted directives untouched
+  const errOut = await rosterTool.execute(
+    { section: "roster", preset: "DoesNotExist" },
+    {
+      agent: {
+        id: "coord-roster",
+        cwd,
+        provider: "claude",
+        metadata: agents.get("coord-roster")!.metadata,
+      },
+      paseo,
+    } as never,
+  );
+  assert.equal(errOut.isError, true);
+  assert.deepEqual(
+    (agents.get("coord-roster")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    {
+      requireReview: true,
+      codeReviewerCount: 2,
+      teamOverride: "Astra",
+    },
+  );
+  assert.equal(sent.length, 0);
+
+  // Team subagent identified via TEAM_DISPATCHED or role label must NOT persist teamOverride
+  agents.set("sub-roster", {
+    id: "sub-roster",
+    workspaceId: "wks_r",
+    parentAgentId: "coord-roster",
+    cwd,
+    status: "running",
+    provider: "claude",
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+    metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+  });
+  const subOut = await rosterTool.execute(
+    { section: "roster", preset: "Astra" },
+    {
+      agent: {
+        id: "sub-roster",
+        parentAgentId: "coord-roster",
+        cwd,
+        provider: "claude",
+        metadata: agents.get("sub-roster")!.metadata,
+      },
+      paseo,
+    } as never,
+  );
+  assert.notEqual(subOut.isError, true);
+  assert.equal(
+    (agents.get("sub-roster")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    undefined,
+  );
+});
+
+test("startTeamTask preserves conversation teamOverride, resets task-scoped flags, falls back if deleted, and dispatch errors hint roster refresh", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-r1-rework-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
+  const cwd = path.join(tmpDir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const fastPreset = {
+    developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    codeReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+    separatePlanReviewers: false,
+    planReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+  };
+  const incompletePreset = {
+    developer: { model: "auto" },
+    expert: { model: "claude/claude-opus-5-5" },
+    codeReviewers: [{ model: "auto" }],
+    separatePlanReviewers: false,
+    planReviewers: [{ model: "auto" }],
+  };
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: readyPreset,
+      Fast: fastPreset,
+      Incomplete: incompletePreset,
+    },
+  });
+
+  const sent: SentMessage[] = [];
+  let acceptSend = true;
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-r1",
+      {
+        id: "coord-r1",
+        workspaceId: "wks_r1",
+        cwd,
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-5",
+        title: "Pinned chat",
+        labels: {},
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+  ]);
+  const sdk = offlineClient(sent, {
+    agents,
+    accept: () => acceptSend,
+  });
+  const paseo = Object.assign({}, makeMockPaseo().paseo, {
+    agents: sdk.agents,
+  });
+
+  // 1. Pin conversation to Fast, then start a plain `/paseo-team fix login bug`
+  await setConversationPreset(paseo, {
+    agentId: "coord-r1",
+    cwd,
+    preset: "Fast",
+    language: "en",
+  });
+  const firstRun = await startTeamTask(paseo, {
+    cwd,
+    agentId: "coord-r1",
+    rawArgs: "fix login bug",
+    language: "en",
+  });
+  assert.equal(firstRun.teamName, "Fast");
+  assert.match(sent.at(-1)!.text, /Active Preset: `Fast`/);
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    { teamOverride: "Fast" },
+  );
+
+  // 2. Task-scoped `skipReview` does NOT leak to the next task, while `teamOverride: Fast` persists
+  await startTeamTask(paseo, {
+    cwd,
+    agentId: "coord-r1",
+    rawArgs: "no review, tweak readme copy",
+    language: "en",
+  });
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    { teamOverride: "Fast", skipReview: true },
+  );
+
+  await startTeamTask(paseo, {
+    cwd,
+    agentId: "coord-r1",
+    rawArgs: "refactor token parser",
+    language: "en",
+  });
+  assert.match(sent.at(-1)!.text, /Active Preset: `Fast`/);
+  assert.doesNotMatch(sent.at(-1)!.text, /waived review/);
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    { teamOverride: "Fast" },
+  );
+
+  // 3. Explicit preset in `/paseo-team` overrides the pinned preset, and failed send rolls back to Fast
+  acceptSend = false;
+  await assert.rejects(
+    startTeamTask(paseo, {
+      cwd,
+      agentId: "coord-r1",
+      rawArgs: "use preset Standard, add audit log",
+      language: "en",
+    }),
+    /sendAgentMessage rejected/,
+  );
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    { teamOverride: "Fast" },
+  );
+
+  acceptSend = true;
+  const overrideRun = await startTeamTask(paseo, {
+    cwd,
+    agentId: "coord-r1",
+    rawArgs: "use preset Standard, add audit log",
+    language: "en",
+  });
+  assert.equal(overrideRun.teamName, "Standard");
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    { teamOverride: "Standard" },
+  );
+
+  // 4. If pinned preset was deleted from config, next plain startTeamTask falls back smoothly to default
+  await setConversationPreset(paseo, {
+    agentId: "coord-r1",
+    cwd,
+    preset: "Fast",
+    language: "en",
+  });
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: readyPreset,
+      Incomplete: incompletePreset,
+    },
+  });
+  const fallbackRun = await startTeamTask(paseo, {
+    cwd,
+    agentId: "coord-r1",
+    rawArgs: "run post-deletion task",
+    language: "en",
+  });
+  assert.equal(fallbackRun.teamName, "Standard");
+  assert.match(sent.at(-1)!.text, /Active Preset: `Standard`/);
+  assert.deepEqual(
+    (agents.get("coord-r1")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    {},
+  );
+
+  // 5. paseo_team_dispatch hints calling paseo_team_roster(section="roster") on out-of-range slot or unset models
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: readyPreset,
+      Fast: fastPreset,
+      Incomplete: incompletePreset,
+    },
+  });
+  await setConversationPreset(paseo, {
+    agentId: "coord-r1",
+    cwd,
+    preset: "Fast",
+    language: "en",
+  });
+  const dispatch = createTeamDispatchTool();
+  const outOfRange = await dispatch.execute(
+    { role: "code-reviewer", slot: 2, prompt: "Review changes" },
+    {
+      agent: {
+        id: "coord-r1",
+        cwd,
+        provider: "claude",
+        metadata: agents.get("coord-r1")!.metadata,
+      },
+      paseo,
+    } as never,
+  );
+  assert.equal(outOfRange.isError, true);
+  assert.match(
+    outOfRange.text ?? "",
+    /slot=2.*out of range.*mcp__paseo__paseo_team_roster.*section="roster"/,
+  );
+
+  const unsetErr = await dispatch.execute(
+    { role: "developer", preset: "Incomplete", prompt: "Implement feature" },
+    {
+      agent: {
+        id: "coord-r1",
+        cwd,
+        provider: "claude",
+        metadata: agents.get("coord-r1")!.metadata,
+      },
+      paseo,
+    } as never,
+  );
+  assert.equal(unsetErr.isError, true);
+  assert.match(
+    unsetErr.text ?? "",
+    /unset role models.*mcp__paseo__paseo_team_roster.*section="roster"/,
+  );
 });

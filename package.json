@@ -3,7 +3,7 @@
   "version": "7.1.0",
   "private": true,
   "license": "MIT",
-  "description": "Paseo plugin for role-separated multi-agent coding: pick models per role, toggle Team mode in any composer, and inspect the live agent graph.",
+  "description": "Assign coding tasks by role, choose models for independent reviews and follow each session in Paseo.",
   "author": "OliverWalker1122",
   "homepage": "https://github.com/OliverWalker1122/paseo-team#readme",
   "repository": {
@@ -28,6 +28,8 @@
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
+    "OVERVIEW.zh-CN.md",
+    "assets/",
     "index.client.tsx",
     "index.server.ts",
     "client/",
@@ -36,10 +38,11 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "format": "prettier --write README.md README.zh-CN.md OVERVIEW.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md paseo-plugin.json package.json tsconfig.json index.client.tsx index.server.ts \"shared/**/*.ts\" \"server/**/*.ts\" \"client/**/*.{ts,tsx}\" \"scripts/**/*.mjs\" \"tests/**/*.ts\" \"tests/**/*.mjs\" .prettierrc.json .github/workflows/ci.yml",
-    "format:check": "prettier --check README.md README.zh-CN.md OVERVIEW.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md paseo-plugin.json package.json tsconfig.json index.client.tsx index.server.ts \"shared/**/*.ts\" \"server/**/*.ts\" \"client/**/*.{ts,tsx}\" \"scripts/**/*.mjs\" \"tests/**/*.ts\" \"tests/**/*.mjs\" .prettierrc.json .github/workflows/ci.yml",
+    "format": "prettier --write README.md README.zh-CN.md OVERVIEW.md OVERVIEW.zh-CN.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md paseo-plugin.json package.json tsconfig.json index.client.tsx index.server.ts \"shared/**/*.ts\" \"server/**/*.ts\" \"client/**/*.{ts,tsx}\" \"scripts/**/*.mjs\" \"tests/**/*.ts\" \"tests/**/*.mjs\" .prettierrc.json .github/workflows/ci.yml",
+    "format:check": "prettier --check README.md README.zh-CN.md OVERVIEW.md OVERVIEW.zh-CN.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md CHANGELOG.md paseo-plugin.json package.json tsconfig.json index.client.tsx index.server.ts \"shared/**/*.ts\" \"server/**/*.ts\" \"client/**/*.{ts,tsx}\" \"scripts/**/*.mjs\" \"tests/**/*.ts\" \"tests/**/*.mjs\" .prettierrc.json .github/workflows/ci.yml",
     "lint": "node scripts/check.mjs --lint",
     "check:plugin": "node scripts/check.mjs",
+    "check:listing": "node scripts/check.mjs --listing",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run check:plugin",
     "test:unit": "node --experimental-strip-types --test tests/check.test.ts tests/config-store.test.ts tests/prompts.test.ts tests/failover.test.ts tests/handlers.test.ts tests/client-ui.test.ts",
     "test:integration": "node --experimental-strip-types --test tests/hooks.integration.test.ts",

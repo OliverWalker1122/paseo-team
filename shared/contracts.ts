@@ -32,6 +32,16 @@ export function stripTeamSlashPrefix(prompt: string): string {
 
 export const UiLanguageSchema = z.enum(["en", "zh"]);
 
+export const FOCUS_MAX_LENGTH = 120;
+export const FocusSchema = z
+  .string()
+  .regex(/^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]*$/)
+  .trim()
+  // Count UTF-16 units, including both halves of a surrogate pair.
+  .refine((text) => text.length <= FOCUS_MAX_LENGTH)
+  .transform((text) => text || undefined)
+  .optional();
+
 export const BaseRoleModelSpecSchema = z.object({
   model: z.string().min(1),
   thinking: z.string().min(1).optional(),
@@ -39,11 +49,14 @@ export const BaseRoleModelSpecSchema = z.object({
 });
 
 export const RoleModelSpecSchema = BaseRoleModelSpecSchema.extend({
+  focus: FocusSchema,
   fallbacks: z.array(BaseRoleModelSpecSchema).optional(),
 });
 
 export const TeamPresetSchema = z.object({
+  coordinatorFocus: FocusSchema,
   developer: RoleModelSpecSchema,
+  devops: RoleModelSpecSchema.optional(),
   expert: RoleModelSpecSchema,
   codeReviewers: z.array(RoleModelSpecSchema),
   separatePlanReviewers: z.boolean().optional(),
@@ -106,6 +119,7 @@ export const ProviderCatalogItemSchema = z.object({
 
 export const ConfigBundleSchema = z.object({
   config: PaseoTeamConfigSchema,
+  revision: z.string().optional(),
   effectiveTeamName: z.string().nullable(),
   providers: z.array(ProviderCatalogItemSchema),
 });
@@ -115,6 +129,7 @@ export const AgentRoleSchema = z.enum([
   "expert",
   "plan-reviewer",
   "developer",
+  "devops",
   "code-reviewer",
   "subagent",
 ]);
@@ -258,6 +273,7 @@ export const saveConfigRpc = defineRpc({
   name: "paseo_team.config.save",
   input: z.object({
     config: PaseoTeamConfigSchema,
+    expectedRevision: z.string().optional(),
     cwd: z.string().optional(),
   }),
   output: ConfigBundleSchema,
@@ -276,6 +292,22 @@ export const startTeamTaskRpc = defineRpc({
     coordinatorAgentId: z.string(),
     teamName: z.string(),
     message: z.string(),
+  }),
+});
+
+export const setConversationPresetRpc = defineRpc({
+  name: "paseo_team.conversation.set_preset",
+  input: z.object({
+    agentId: z.string().min(1),
+    cwd: z.string().optional(),
+    preset: z.string().nullable().optional(),
+    language: UiLanguageSchema.optional(),
+  }),
+  output: z.object({
+    agentId: z.string(),
+    effectiveTeamName: z.string(),
+    overrideTeamName: z.string().nullable(),
+    unsetRoles: z.array(z.string()),
   }),
 });
 

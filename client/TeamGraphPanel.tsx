@@ -28,7 +28,6 @@ import {
   type CoordinatorRecoveryStateDto,
   type GraphNodeDto,
   handoffCoordinatorRpc,
-  type LiveAgentStatusDto,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "../shared/contracts.ts";
@@ -97,6 +96,8 @@ function roleIconName(role: AgentRoleDto): string {
       return "FileSearch";
     case "developer":
       return "Code2";
+    case "devops":
+      return "Terminal";
     case "code-reviewer":
       return "ScanSearch";
     case "subagent":
@@ -104,24 +105,11 @@ function roleIconName(role: AgentRoleDto): string {
   }
 }
 
-function statusMeta(
-  theme: PluginTheme,
-  lang: UiLanguage,
-  status: LiveAgentStatusDto,
-  role?: AgentRoleDto,
-  treeRunningCount = 0,
-) {
+function statusMeta(theme: PluginTheme, lang: UiLanguage, node: GraphNodeDto) {
   const t = UI_TEXT[lang];
+  const status = node.handedOffTo ? "handed_off" : node.status;
   switch (status) {
     case "running":
-      return {
-        dot: theme.colors.accent,
-        border: theme.colors.accent,
-        labelColor: theme.colors.foreground,
-        pillBg: theme.colors.surface2,
-        pillBorder: theme.colors.accent,
-        label: t.statusRunning,
-      };
     case "initializing":
       return {
         dot: theme.colors.accent,
@@ -129,7 +117,7 @@ function statusMeta(
         labelColor: theme.colors.foreground,
         pillBg: theme.colors.surface2,
         pillBorder: theme.colors.accent,
-        label: t.statusInit,
+        label: status === "running" ? t.statusRunning : t.statusInit,
       };
     case "awaiting_permission":
       return {
@@ -150,33 +138,19 @@ function statusMeta(
         label: t.statusError,
       };
     case "closed":
+    case "handed_off":
+    case "idle":
       return {
         dot: theme.colors.foregroundMuted,
         border: theme.colors.border,
         labelColor: theme.colors.foregroundMuted,
         pillBg: theme.colors.surface0,
         pillBorder: theme.colors.border,
-        label: t.statusClosed,
-      };
-    case "idle":
-    default:
-      if (role === "coordinator" && treeRunningCount > 0) {
-        return {
-          dot: theme.colors.accent,
-          border: theme.colors.border,
-          labelColor: theme.colors.foreground,
-          pillBg: theme.colors.surface2,
-          pillBorder: theme.colors.accent,
-          label: t.statusAwaitingTeam,
-        };
-      }
-      return {
-        dot: theme.colors.statusSuccess,
-        border: theme.colors.border,
-        labelColor: theme.colors.foreground,
-        pillBg: theme.colors.surface0,
-        pillBorder: theme.colors.border,
-        label: role && role !== "coordinator" ? t.statusDone : t.statusIdle,
+        label: {
+          closed: t.statusClosed,
+          handed_off: t.statusHandedOff,
+          idle: t.statusIdle,
+        }[status],
       };
   }
 }
@@ -287,7 +261,6 @@ function NodeCard({
   selected,
   compact,
   siblingCount = 1,
-  treeRunningCount = 0,
   onSelect,
 }: {
   node: GraphNodeDto;
@@ -296,23 +269,11 @@ function NodeCard({
   selected: boolean;
   compact: boolean;
   siblingCount?: number;
-  treeRunningCount?: number;
   onSelect: () => void;
 }) {
-  const t = UI_TEXT[lang];
-  const isHandedOff = Boolean(node.handedOffTo);
-  const pal = isHandedOff
-    ? {
-        dot: theme.colors.foregroundMuted,
-        border: theme.colors.border,
-        labelColor: theme.colors.foregroundMuted,
-        pillBg: theme.colors.surface0,
-        pillBorder: theme.colors.border,
-        label: t.statusHandedOff,
-      }
-    : statusMeta(theme, lang, node.status, node.role, treeRunningCount);
+  const pal = statusMeta(theme, lang, node);
   const isActive =
-    !isHandedOff &&
+    !node.handedOffTo &&
     (node.status === "running" ||
       node.status === "initializing" ||
       node.status === "awaiting_permission");
@@ -457,22 +418,15 @@ function NodeInspectorCard({
   node,
   theme,
   lang,
-  treeRunningCount = 0,
   onOpenAgent,
 }: {
   node: GraphNodeDto;
   theme: PluginTheme;
   lang: UiLanguage;
-  treeRunningCount?: number;
   onOpenAgent?: OpenAgentFn;
 }) {
   const t = UI_TEXT[lang];
-  const pal = node.handedOffTo
-    ? {
-        dot: theme.colors.foregroundMuted,
-        label: t.statusHandedOff,
-      }
-    : statusMeta(theme, lang, node.status, node.role, treeRunningCount);
+  const pal = statusMeta(theme, lang, node);
   const metaLine = [
     node.modelBadge,
     pal.label,
@@ -566,35 +520,50 @@ function NodeInspectorCard({
   );
 }
 
+function activeRecovery(tree: AgentTreeSnapshotDto) {
+  return tree.recovery?.phase === "handed_off" ? null : tree.recovery;
+}
+
+function recoveryLabel(
+  recovery: CoordinatorRecoveryStateDto,
+  lang: UiLanguage,
+) {
+  const t = UI_TEXT[lang];
+  switch (recovery.phase) {
+    case "waiting_reset":
+      return t.recoveryWaitingTitle;
+    case "checking":
+      return t.recoveryCheckingTitle;
+    case "resuming":
+      return t.recoveryResumingTitle;
+    case "handing_off":
+      return t.recoveryHandingOffTitle;
+    case "handed_off":
+      return t.statusHandedOff;
+    case "cooldown_exhausted":
+      return t.recoveryExhaustedTitle;
+  }
+}
+
 function CoordinatorRecoveryBanner({
   recovery,
+  agentLabel,
   theme,
   lang,
   onControl,
   busy,
 }: {
   recovery: CoordinatorRecoveryStateDto;
+  agentLabel?: string;
   theme: PluginTheme;
   lang: UiLanguage;
-  onControl: (action: "cancel" | "resume_now" | "handoff_now") => void;
+  onControl?: (action: "cancel" | "resume_now" | "handoff_now") => void;
   busy: boolean;
 }) {
   const t = UI_TEXT[lang];
-  const baseTitle =
-    recovery.phase === "waiting_reset"
-      ? t.recoveryWaitingTitle
-      : recovery.phase === "checking"
-        ? t.recoveryCheckingTitle
-        : recovery.phase === "resuming"
-          ? t.recoveryResumingTitle
-          : recovery.phase === "handing_off"
-            ? t.recoveryHandingOffTitle
-            : t.recoveryExhaustedTitle;
-  const subRoleTag =
-    recovery.role && recovery.role !== "coordinator"
-      ? `[${recovery.role}] `
-      : "";
-  const title = `${subRoleTag}${baseTitle}`;
+  const title = [agentLabel, recoveryLabel(recovery, lang)]
+    .filter(Boolean)
+    .join(" · ");
   const metaParts = [
     typeof recovery.usedPct === "number"
       ? t.recoveryUsedPct(recovery.usedPct)
@@ -658,7 +627,8 @@ function CoordinatorRecoveryBanner({
         </Text>
       ) : null}
 
-      {!busy &&
+      {onControl &&
+      !busy &&
       (recovery.phase === "waiting_reset" ||
         recovery.phase === "cooldown_exhausted") ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
@@ -726,20 +696,18 @@ function AgentTreeCanvas({
     [allNodes, selectedId],
   );
 
+  const recovery = activeRecovery(tree);
   const collapseCutoffIdx = useMemo(() => {
-    // Layer 0 is Coordinator and always stays visible. Collapse finished earlier
+    // Layer 0 is Coordinator and always stays visible. Collapse inactive earlier
     // stages only when total layers > 5 and at least 2 earlier stages can be folded.
     if (tree.layers.length <= 5) return 1;
 
-    const recoveryAgentId =
-      tree.recovery && tree.recovery.phase !== "handed_off"
-        ? tree.recovery.agentId
-        : null;
+    const recoveryAgentId = recovery?.agentId;
     const firstLiveIdx = tree.layers.findIndex(
       (layer, idx) =>
         idx >= 1 &&
         (layer.status !== "idle" ||
-          (recoveryAgentId !== null &&
+          (recoveryAgentId !== undefined &&
             layer.nodes.some((n) => n.agentId === recoveryAgentId))),
     );
 
@@ -750,7 +718,7 @@ function AgentTreeCanvas({
         ? Math.max(1, firstLiveIdx - 1)
         : tree.layers.length - 3;
     return anchorIdx - 1 >= 2 ? anchorIdx : 1;
-  }, [tree.layers, tree.recovery]);
+  }, [tree.layers, recovery]);
 
   const hiddenStageCount = collapseCutoffIdx > 1 ? collapseCutoffIdx - 1 : 0;
   const hiddenAgentCount = useMemo(
@@ -832,17 +800,13 @@ function AgentTreeCanvas({
                 label={t.statusAttentionCount(tree.attentionCount)}
               />
             ) : null}
-            {tree.runningCount === 0 && tree.attentionCount === 0 ? (
+            {!recovery &&
+            tree.runningCount === 0 &&
+            tree.attentionCount === 0 ? (
               <StatusChip
                 theme={theme}
-                dotColor={theme.colors.statusSuccess}
-                borderColor={
-                  tree.totalAgents > 1
-                    ? theme.colors.statusSuccess
-                    : theme.colors.border
-                }
-                textColor={theme.colors.foreground}
-                label={tree.totalAgents > 1 ? t.statusDone : t.statusIdle}
+                dotColor={theme.colors.foregroundMuted}
+                label={t.statusNotRunning}
               />
             ) : null}
             <StatusChip
@@ -853,14 +817,19 @@ function AgentTreeCanvas({
         </View>
       ) : null}
 
-      {tree.recovery && onRecoveryControl ? (
+      {recovery ? (
         <CoordinatorRecoveryBanner
-          recovery={tree.recovery}
+          recovery={recovery}
+          agentLabel={
+            allNodes.find((n) => n.agentId === recovery.agentId)?.label
+          }
           theme={theme}
           lang={lang}
           busy={Boolean(recoveryBusy)}
-          onControl={(action) =>
-            onRecoveryControl(tree.recovery!.agentId, action)
+          onControl={
+            onRecoveryControl
+              ? (action) => onRecoveryControl(recovery.agentId, action)
+              : undefined
           }
         />
       ) : null}
@@ -1040,7 +1009,6 @@ function AgentTreeCanvas({
                     selected={selectedId === node.agentId}
                     compact={compact}
                     siblingCount={layer.nodes.length}
-                    treeRunningCount={tree.runningCount}
                     onSelect={() =>
                       setSelectedId((prev) =>
                         prev === node.agentId ? null : node.agentId,
@@ -1062,7 +1030,6 @@ function AgentTreeCanvas({
                     node={selectedInLayer}
                     theme={theme}
                     lang={lang}
-                    treeRunningCount={tree.runningCount}
                     onOpenAgent={onOpenAgent}
                   />
                 </View>
@@ -1071,7 +1038,7 @@ function AgentTreeCanvas({
           );
         })}
 
-        {tree.totalAgents > 1 && tree.runningCount === 0 ? (
+        {!recovery && tree.totalAgents > 1 && tree.runningCount === 0 ? (
           <View style={{ width: "100%", alignItems: "center" }}>
             <View style={{ alignItems: "center", paddingVertical: 4 }}>
               <View
@@ -1115,7 +1082,7 @@ function AgentTreeCanvas({
                 borderColor:
                   tree.attentionCount > 0
                     ? theme.colors.statusWarning
-                    : theme.colors.statusSuccess,
+                    : theme.colors.border,
                 backgroundColor:
                   hovered && onOpenAgent
                     ? theme.colors.surface2
@@ -1135,20 +1102,18 @@ function AgentTreeCanvas({
                   borderColor:
                     tree.attentionCount > 0
                       ? theme.colors.statusWarning
-                      : theme.colors.statusSuccess,
+                      : theme.colors.border,
                   alignItems: "center",
                   justifyContent: "center",
                 }}
               >
                 <Icon
-                  name={
-                    tree.attentionCount > 0 ? "AlertTriangle" : "CheckCircle2"
-                  }
+                  name={tree.attentionCount > 0 ? "AlertTriangle" : "Users"}
                   size={16}
                   color={
                     tree.attentionCount > 0
                       ? theme.colors.statusWarning
-                      : theme.colors.statusSuccess
+                      : theme.colors.foregroundMuted
                   }
                 />
               </View>
@@ -1162,8 +1127,9 @@ function AgentTreeCanvas({
                   }}
                 >
                   <Text
-                    numberOfLines={1}
+                    numberOfLines={2}
                     style={{
+                      flexShrink: 1,
                       color: theme.colors.foreground,
                       fontSize: 14,
                       fontWeight: "700",
@@ -1171,7 +1137,7 @@ function AgentTreeCanvas({
                   >
                     {tree.attentionCount > 0
                       ? t.terminalErrorTitle
-                      : t.terminalTitle}
+                      : t.statusNotRunning}
                   </Text>
                   <Text
                     style={{
@@ -1182,17 +1148,19 @@ function AgentTreeCanvas({
                     {formatShortTime(tree.updatedAt)}
                   </Text>
                 </View>
-                <Text
-                  numberOfLines={2}
-                  style={{
-                    color: theme.colors.foregroundMuted,
-                    fontSize: 12,
-                  }}
-                >
-                  {tree.attentionCount > 0
-                    ? t.terminalErrorSubtitle
-                    : t.terminalSubtitle}
-                </Text>
+                {tree.attentionCount > 0 || onOpenAgent ? (
+                  <Text
+                    numberOfLines={2}
+                    style={{
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                    }}
+                  >
+                    {tree.attentionCount > 0
+                      ? t.terminalErrorSubtitle
+                      : t.terminalSubtitle}
+                  </Text>
+                ) : null}
               </View>
             </Pressable>
           </View>
@@ -1584,13 +1552,15 @@ function CollapsibleTreeList({
       >
         {trees.map((tr) => {
           const expanded = expandedId === tr.rootAgentId;
+          const recovery = activeRecovery(tr);
           const statusDotColor =
-            tr.attentionCount > 0
+            tr.attentionCount > 0 || recovery
               ? theme.colors.statusWarning
               : tr.runningCount > 0
                 ? theme.colors.accent
                 : null;
           const metaLine = [
+            recovery ? recoveryLabel(recovery, lang) : "",
             showLiveStatus && tr.attentionCount > 0
               ? t.statusAttentionCount(tr.attentionCount)
               : "",
@@ -1678,7 +1648,7 @@ function CollapsibleTreeList({
                       </Text>
                     </View>
                     <Text
-                      numberOfLines={1}
+                      numberOfLines={compact ? 2 : 1}
                       style={{
                         color: theme.colors.foregroundMuted,
                         fontSize: 12,
@@ -1769,7 +1739,7 @@ export function GlobalTeamGraphScreen({
       (trees ?? []).filter(
         (tr) =>
           tr.runningCount + tr.attentionCount > 0 ||
-          Boolean(tr.recovery && tr.recovery.phase !== "handed_off"),
+          Boolean(activeRecovery(tr)),
       ),
     [trees],
   );
@@ -1777,8 +1747,7 @@ export function GlobalTeamGraphScreen({
     () =>
       (trees ?? []).filter(
         (tr) =>
-          tr.runningCount + tr.attentionCount === 0 &&
-          !(tr.recovery && tr.recovery.phase !== "handed_off"),
+          tr.runningCount + tr.attentionCount === 0 && !activeRecovery(tr),
       ),
     [trees],
   );

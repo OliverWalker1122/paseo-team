@@ -1,8 +1,15 @@
 {
   "id": "paseo-team",
   "name": "Paseo Team",
-  "description": "Role-separated multi-agent coding in Paseo: pick models per role, toggle Team mode in any composer, and watch the live Paseo agent graph.",
-  "media": [],
+  "description": "Assign coding tasks by role, choose models for independent reviews and follow each session in Paseo.",
+  "media": ["assets/team-en.png"],
+  "translations": {
+    "zh-CN": {
+      "name": "Paseo 团队",
+      "description": "在 Paseo 中按角色分派编程任务，为独立审查选择模型，查看各会话的实时状态。",
+      "media": ["assets/team-zh-CN.png"]
+    }
+  },
   "requirements": {
     "paseo": ">=0.17.3"
   }

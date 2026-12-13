@@ -40,14 +40,19 @@ import {
   type BufferedBatchState,
   DeliveryOutboxStore,
   formatSubagentDeliverySummary,
+  type FreshRelayRequest,
   type PendingDeliveryRecord,
 } from "./delivery.ts";
 import {
   fetchLiveAgentMap,
+  hasActiveTurn,
   inferTeamRole,
   isResumableClosedAgent,
   type LiveAgentRecord,
+  memberSpec,
+  savedTaskDirectives,
   readProviderCatalog,
+  sendFromAgent,
 } from "./handlers.ts";
 import {
   buildBridgedSubagentResultPrompt,
@@ -58,8 +63,8 @@ import {
   buildFreshCoordinatorTakeoverPrompt,
   buildMergedBatchResultPrompt,
   buildSubagentHandoffPrompt,
-  FRESH_COORDINATOR_CHECKLIST_MARKER_EN,
-  FRESH_COORDINATOR_CHECKLIST_MARKER_ZH,
+  withMemberFocus,
+  FRESH_COORDINATOR_CHECKLIST_MARKER,
   type HandoffSubagentBrief,
 } from "./prompts.ts";
 import {
@@ -79,8 +84,7 @@ import {
 } from "./quota.ts";
 import { formatPaseoToolName } from "./tool-names.ts";
 
-const DEFAULT_CONTINUE_PROMPT_ZH = "继续当前未完成的任务。";
-const DEFAULT_CONTINUE_PROMPT_EN = "Continue the unfinished task.";
+const DEFAULT_CONTINUE_PROMPT = "Continue the unfinished task.";
 const MAX_TRANSCRIPT_EXCERPTS = 10;
 const MAX_EXCERPT_CHARS = 700;
 const MAX_SUBAGENT_SUMMARY_CHARS = 600;
@@ -189,16 +193,29 @@ function extractLatestAssistantSummary(
 
 function extractLatestAssistantFullText(
   page: TimelinePageLike | null | undefined,
+  turnId?: string | null,
 ): string {
-  const entries = Array.isArray(page?.entries) ? page.entries : [];
+  const entries = page?.entries ?? [];
   for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const item = entries[i]?.item;
-    if (
-      item?.type === "assistant_message" &&
-      typeof item.text === "string" &&
-      item.text.trim()
-    ) {
-      return item.text;
+    const { item, turnId: entryTurn } = entries[i];
+    if (turnId && entryTurn && turnId !== entryTurn) continue;
+    if (item?.type === "user_message") break;
+    if (item?.type === "assistant_message" && typeof item.text === "string") {
+      const chunks = [item.text];
+      while (i > 0 && item.messageId?.trim()) {
+        const prev = entries[i - 1];
+        if (
+          prev.turnId !== entryTurn ||
+          prev.item?.type !== "assistant_message" ||
+          prev.item.messageId !== item.messageId ||
+          typeof prev.item.text !== "string"
+        )
+          break;
+        chunks.push(prev.item.text);
+        i -= 1;
+      }
+      const text = chunks.reverse().join("");
+      if (text.trim()) return text;
     }
     if (
       item?.type === "error" &&
@@ -427,19 +444,7 @@ export class CoordinatorFailoverManager {
     CoordinatorRecoveryStateDto
   >();
   private readonly inFlightHandoffs = new Set<string>();
-  private readonly pendingFreshRelays = new Map<
-    string,
-    {
-      agentId: string;
-      treeKey: string;
-      lang: UiLanguage;
-      marker: string;
-      requestedAt: number;
-      targetModel?: string;
-      targetModeId?: string;
-      targetThinkingOptionId?: string;
-    }
-  >();
+  private readonly pendingFreshRelays = new Map<string, FreshRelayRequest>();
   private readonly handedOffTo = new Map<string, string>();
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
@@ -454,7 +459,7 @@ export class CoordinatorFailoverManager {
     ReturnType<typeof setTimeout>
   >();
   private readonly outbox: DeliveryOutboxStore;
-  private recoveredOutbox = false;
+  private recoverOutbox: boolean;
   private disposed = false;
 
   constructor(options: FailoverManagerOptions = {}) {
@@ -474,6 +479,9 @@ export class CoordinatorFailoverManager {
       configDir: options.configDir,
       now: this.now,
     });
+    this.recoverOutbox =
+      this.outbox.listPendingDeliveries().length > 0 ||
+      this.outbox.listBufferedBatches().length > 0;
   }
 
   private emitStateChange(): void {
@@ -500,6 +508,7 @@ export class CoordinatorFailoverManager {
     return this.recoverySnapshots.get(agentId) ?? null;
   }
 
+  // Only a sent checklist may constrain the coordinator's tools.
   isFreshRelayPending(agentId: string): boolean {
     return this.pendingFreshRelays.has(agentId);
   }
@@ -683,6 +692,10 @@ export class CoordinatorFailoverManager {
   onAgentClosedOrArchived(agentId: string, paseo?: PaseoApi): void {
     this.clearWaitTimer(agentId, true);
     this.pendingFreshRelays.delete(agentId);
+    for (const rec of this.outbox.listPendingDeliveries()) {
+      if (rec.freshRelay && rec.targetCoordinatorId === agentId)
+        this.outbox.removePendingDelivery(rec.deliveryId);
+    }
     if (!paseo || this.disposed) return;
     const batches = this.outbox.listBufferedBatches();
     if (batches.length === 0) return;
@@ -693,21 +706,24 @@ export class CoordinatorFailoverManager {
    * Flushes any pending outbox deliveries or orphaned parallel-batch buffers
    * persisted before a plugin reload. Safe to call repeatedly.
    */
-  async flushPendingDeliveries(paseo: PaseoApi): Promise<void> {
+  async flushPendingDeliveries(
+    paseo: PaseoApi,
+    targetId?: string,
+  ): Promise<void> {
     if (this.disposed) return;
-    const pending = this.outbox.listPendingDeliveries();
-    for (const rec of pending) {
-      if (this.disposed) return;
-      if (this.outbox.hasDelivered(rec.deliveryId)) {
-        this.outbox.removePendingDelivery(rec.deliveryId);
+    for (const rec of this.outbox.listPendingDeliveries()) {
+      if (
+        targetId &&
+        (rec.targetCoordinatorId !== targetId ||
+          this.deliveryRetryTimers.has(rec.deliveryId) ||
+          rec.attempts >= MAX_DELIVERY_RETRY_ATTEMPTS)
+      )
         continue;
-      }
-      await this.withTreeLock(rec.treeKey, async () => {
-        if (this.disposed || this.outbox.hasDelivered(rec.deliveryId)) return;
-        await this.attemptPendingDeliveryLocked(paseo, rec);
-      });
+      await this.withTreeLock(rec.treeKey, () =>
+        this.attemptPendingDeliveryLocked(paseo, rec),
+      );
     }
-    await this.reconcileBufferedBatches(paseo, "complete");
+    if (!targetId) await this.reconcileBufferedBatches(paseo, "complete");
   }
 
   private clearBatchFlushTimer(batchKey: string): void {
@@ -760,60 +776,89 @@ export class CoordinatorFailoverManager {
     this.deliveryRetryTimers.set(deliveryId, timer);
   }
 
+  async notifyCoordinator(
+    paseo: PaseoApi,
+    targetCoordinatorId: string,
+    sourceAgentId: string,
+    prompt: string,
+    messageId: string,
+  ): Promise<void> {
+    const handle = paseo.agents.ref(targetCoordinatorId);
+    if (await sendFromAgent(handle, prompt, sourceAgentId, messageId)) return;
+    // Legacy host with a busy coordinator. Preserve the notice until turn.after.
+    this.outbox.upsertPendingDelivery({
+      deliveryId: messageId,
+      messageId,
+      targetCoordinatorId,
+      sourceAgentId,
+      prompt,
+      treeKey: targetCoordinatorId,
+      attempts: 0,
+      createdAt: new Date(this.now()).toISOString(),
+    });
+  }
+
   private async attemptPendingDeliveryLocked(
     paseo: PaseoApi,
     rec: PendingDeliveryRecord,
-    itemDeliveryKeys: string[] = [],
-  ): Promise<boolean> {
-    if (this.disposed) return false;
+  ): Promise<void> {
+    if (this.disposed) return;
     if (this.outbox.hasDelivered(rec.deliveryId)) {
       this.outbox.removePendingDelivery(rec.deliveryId);
       this.clearDeliveryRetryTimer(rec.deliveryId);
-      return true;
+      return;
     }
 
     const activeCoordId = await this.resolveCurrentCoordinatorId(
       paseo,
       rec.targetCoordinatorId,
     );
-    const activeSnap = (
-      await paseo.agents
-        .ref(activeCoordId)
-        .refresh()
-        .catch(() => null)
-    )?.agent;
-    if (
-      !activeSnap ||
-      activeSnap.archivedAt ||
-      (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
-    ) {
-      this.outbox.removePendingDelivery(rec.deliveryId);
-      this.clearDeliveryRetryTimer(rec.deliveryId);
-      return false;
-    }
-
+    const target = paseo.agents.ref(activeCoordId);
     try {
-      await paseo.agents.ref(activeCoordId).send(rec.prompt, {
-        activeTurnBehavior: "queue",
-        messageId: rec.messageId,
-      });
+      const live = (await target.refresh())?.agent;
+      if (
+        !live ||
+        live.archivedAt ||
+        (live.status === "closed" && !isResumableClosedAgent(live)) ||
+        (rec.freshRelay && activeCoordId !== rec.targetCoordinatorId)
+      ) {
+        this.outbox.removePendingDelivery(rec.deliveryId);
+        this.clearDeliveryRetryTimer(rec.deliveryId);
+        return;
+      }
+      if (activeCoordId !== rec.targetCoordinatorId) {
+        rec.targetCoordinatorId = activeCoordId;
+        this.outbox.upsertPendingDelivery(rec);
+      }
+      if (rec.sourceAgentId) {
+        const sent = await sendFromAgent(
+          target,
+          rec.prompt,
+          rec.sourceAgentId,
+          rec.messageId,
+        );
+        if (!sent) return;
+      } else {
+        if (hasActiveTurn(live)) return;
+        await target.send(rec.prompt, { messageId: rec.messageId });
+      }
+      if (rec.freshRelay)
+        this.pendingFreshRelays.set(activeCoordId, rec.freshRelay);
       this.clearDeliveryRetryTimer(rec.deliveryId);
-      const keysToMark = [
+      this.outbox.markDelivered([
         rec.deliveryId,
         ...(rec.itemDeliveryKeys ?? []),
-        ...itemDeliveryKeys,
-      ];
-      this.outbox.markDelivered(keysToMark);
-      return true;
+      ]);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      console.error(
-        "[paseo-team] failed to deliver subagent result to coordinator (scheduled retry):",
-        err,
-      );
+      console.error("[paseo-team] failed to deliver coordinator message:", err);
       this.outbox.recordDeliveryFailure(rec.deliveryId, msg);
+      if (rec.freshRelay && rec.attempts >= MAX_DELIVERY_RETRY_ATTEMPTS) {
+        this.outbox.removePendingDelivery(rec.deliveryId);
+        this.emitStateChange();
+        return;
+      }
       this.scheduleDeliveryRetry(paseo, rec.deliveryId);
-      return false;
     }
   }
 
@@ -1015,10 +1060,6 @@ export class CoordinatorFailoverManager {
       }
     }
 
-    const lang = detectPromptLanguage(
-      `${activeSnap.title ?? ""} ${batch.items.map((i) => `${i.title} ${i.summary}`).join(" ")}`,
-      "en",
-    );
     const prompt =
       batch.items.length === 1
         ? buildBridgedSubagentResultPrompt({
@@ -1032,7 +1073,6 @@ export class CoordinatorFailoverManager {
               ? { extraHint: batch.items[0].extraHint }
               : {}),
             coordinatorProvider: activeSnap.provider,
-            lang,
           })
         : buildMergedBatchResultPrompt({
             members: batch.items.map((item) => ({
@@ -1048,7 +1088,6 @@ export class CoordinatorFailoverManager {
             remainingInFlightIds,
             flushReason,
             coordinatorProvider: activeSnap.provider,
-            lang,
           });
 
     const itemKeys = batch.items.map((i) => i.deliveryItemKey);
@@ -1057,6 +1096,8 @@ export class CoordinatorFailoverManager {
       deliveryId,
       messageId: `paseo-team:delivery:${deliveryId}`,
       itemDeliveryKeys: itemKeys,
+      sourceAgentId:
+        batch.items.length === 1 ? batch.items[0].childAgentId : undefined,
       treeKey: batch.treeKey,
       targetCoordinatorId: activeCoordId,
       prompt,
@@ -1064,7 +1105,7 @@ export class CoordinatorFailoverManager {
       createdAt: new Date(this.now()).toISOString(),
     };
     this.outbox.upsertPendingDelivery(pendingRec);
-    await this.attemptPendingDeliveryLocked(paseo, pendingRec, itemKeys);
+    await this.attemptPendingDeliveryLocked(paseo, pendingRec);
   }
 
   private readFailoverConfig(): CoordinatorFailoverConfigDto {
@@ -1179,7 +1220,8 @@ export class CoordinatorFailoverManager {
       (groupLabel ||
         role === "code-reviewer" ||
         role === "plan-reviewer" ||
-        role === "developer")
+        role === "developer" ||
+        role === "devops")
         ? groupLabel
           ? `${treeKey}:group:${groupLabel}`
           : `${treeKey}:role:${role}`
@@ -1227,7 +1269,13 @@ export class CoordinatorFailoverManager {
 
     const turnKey = turnId ?? `${outcome.kind}:${this.now() >> 12}`;
     const itemDeliveryKey = `${agent.id}:${turnKey}`;
-    if (this.outbox.hasDelivered(itemDeliveryKey)) return;
+    if (
+      this.outbox.hasDelivered(itemDeliveryKey) ||
+      this.outbox
+        .listPendingDeliveries()
+        .some((rec) => rec.itemDeliveryKeys?.includes(itemDeliveryKey))
+    )
+      return;
 
     // Consume one-shot legacy bridge registration before preparing message.
     this.pendingBridgeChildren.delete(agent.id);
@@ -1250,21 +1298,15 @@ export class CoordinatorFailoverManager {
     const page = (await childHandle.timeline
       ?.refetch?.({ direction: "tail", limit: 8, wholeTurns: true })
       .catch(() => null)) as TimelinePageLike | null;
-    let rawReply = extractLatestAssistantFullText(page);
+    let rawReply = extractLatestAssistantFullText(page, turnId);
     if (!rawReply && outcome.kind === "failed") {
       rawReply = `Error: ${outcome.error.message}`;
     }
-
-    const lang = detectPromptLanguage(
-      `${activeSnap.title ?? ""} ${agent.title ?? ""} ${rawReply.slice(0, 600)}`,
-      "en",
-    );
 
     const formatted = formatSubagentDeliverySummary({
       agentId: agent.id,
       turnKey,
       rawText: rawReply,
-      lang,
       configDir: this.configDir,
       nowMs: this.now(),
       inlineMaxChars: this.inlineReplyMaxChars,
@@ -1285,7 +1327,6 @@ export class CoordinatorFailoverManager {
         failedProvider: childRec?.provider || agent.provider,
         coordinatorMetadata: activeMeta,
         coordinatorProvider: activeSnap.provider,
-        lang,
       });
     }
 
@@ -1394,7 +1435,6 @@ export class CoordinatorFailoverManager {
       remainingInFlightIds,
       ...(extraHint ? { extraHint } : {}),
       coordinatorProvider: activeSnap.provider,
-      lang,
     });
 
     const deliveryId = this.makeDeliveryId([itemDeliveryKey]);
@@ -1402,6 +1442,7 @@ export class CoordinatorFailoverManager {
       deliveryId,
       messageId: `paseo-team:delivery:${deliveryId}`,
       itemDeliveryKeys: [itemDeliveryKey],
+      sourceAgentId: agent.id,
       treeKey,
       targetCoordinatorId: activeCoordId,
       prompt,
@@ -1409,9 +1450,7 @@ export class CoordinatorFailoverManager {
       createdAt: new Date(this.now()).toISOString(),
     };
     this.outbox.upsertPendingDelivery(pendingRec);
-    await this.attemptPendingDeliveryLocked(paseo, pendingRec, [
-      itemDeliveryKey,
-    ]);
+    await this.attemptPendingDeliveryLocked(paseo, pendingRec);
   }
 
   /**
@@ -1428,10 +1467,6 @@ export class CoordinatorFailoverManager {
     paseo: PaseoApi,
   ): Promise<void> {
     if (this.disposed) return;
-    if (!this.recoveredOutbox) {
-      this.recoveredOutbox = true;
-      void this.flushPendingDeliveries(paseo).catch(() => {});
-    }
     const { agent } = event;
     if (agent.background) return;
 
@@ -1440,6 +1475,11 @@ export class CoordinatorFailoverManager {
       if (this.disposed) return;
       await this.handleTurnEndedLocked(event, paseo, treeKey);
     });
+
+    // Process the old turn before starting a deferred checklist or merged report.
+    const recover = this.recoverOutbox;
+    this.recoverOutbox = false;
+    await this.flushPendingDeliveries(paseo, recover ? undefined : agent.id);
   }
 
   private async handleTurnEndedLocked(
@@ -1608,11 +1648,7 @@ export class CoordinatorFailoverManager {
       hasNoUsageSource: currentUsage.state === "no_source",
       lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
       noticeId: interruption.noticeId ?? null,
-      continuePrompt:
-        failoverCfg.continuePrompt ||
-        (lang === "zh"
-          ? DEFAULT_CONTINUE_PROMPT_ZH
-          : DEFAULT_CONTINUE_PROMPT_EN),
+      continuePrompt: failoverCfg.continuePrompt || DEFAULT_CONTINUE_PROMPT,
     });
   }
 
@@ -1730,8 +1766,9 @@ export class CoordinatorFailoverManager {
       "en",
     );
 
-    const roleFallbacks = this.resolveSubagentFallbacks({
+    const primary = this.resolveSubagentSpec({
       cwd: snapshot.cwd || agent.cwd,
+      memberMetadata: snapshot.metadata,
       role: subRole,
       slotRaw: labels[TEAM_SLOT_LABEL_KEY],
       coordinatorMetadata: activeCoordSnap?.metadata,
@@ -1740,7 +1777,7 @@ export class CoordinatorFailoverManager {
     if (
       (failoverCfg.strategy === "handoff" ||
         failoverCfg.strategy === "handoff_then_wait") &&
-      roleFallbacks.length > 0
+      primary?.fallbacks?.length
     ) {
       const swapped = await this.tryHandoffSubagent({
         paseo,
@@ -1749,7 +1786,7 @@ export class CoordinatorFailoverManager {
         labels,
         activeCoordId,
         activeCoordSnap,
-        roleFallbacks,
+        primary,
         reason: interruption.reason,
         reasonDetail: interruption.detail,
         failoverCfg,
@@ -1796,11 +1833,7 @@ export class CoordinatorFailoverManager {
         hasNoUsageSource: currentUsage.state === "no_source",
         lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
         noticeId: interruption.noticeId ?? null,
-        continuePrompt:
-          failoverCfg.continuePrompt ||
-          (lang === "zh"
-            ? DEFAULT_CONTINUE_PROMPT_ZH
-            : DEFAULT_CONTINUE_PROMPT_EN),
+        continuePrompt: failoverCfg.continuePrompt || DEFAULT_CONTINUE_PROMPT,
       });
 
       // Notify active coordinator ONLY if its provider is not currently cooled down
@@ -1814,12 +1847,14 @@ export class CoordinatorFailoverManager {
           role: subRole,
           agentId: agent.id,
           resetsAt: effectiveResetAt,
-          lang,
         });
-        await paseo.agents
-          .ref(activeCoordId)
-          .send(notice, { activeTurnBehavior: "queue" })
-          .catch(() => {});
+        await this.notifyCoordinator(
+          paseo,
+          activeCoordId,
+          agent.id,
+          notice,
+          `paseo-team:waiting:${agent.id}:${turnId ?? this.now()}`,
+        ).catch(() => {});
       }
       return true;
     }
@@ -1833,46 +1868,30 @@ export class CoordinatorFailoverManager {
     return until !== undefined && until > this.now();
   }
 
-  private resolveSubagentFallbacks(options: {
+  private resolveSubagentSpec(options: {
     cwd: string;
-    role: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
+    role: "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
     slotRaw?: string;
     coordinatorMetadata?: Record<string, unknown>;
-  }): BaseRoleModelSpecDto[] {
+    memberMetadata?: Record<string, unknown>;
+  }): RoleModelSpecDto | undefined {
     try {
       const { config } = loadConfig();
-      const coordMeta = asMetadataRecord(options.coordinatorMetadata);
-      const savedDir = asMetadataRecord(
-        coordMeta[TEAM_DIRECTIVES_METADATA_KEY],
-      );
       const teamOverride =
-        typeof savedDir.teamOverride === "string"
-          ? savedDir.teamOverride
-          : undefined;
-      const eff = resolveEffectiveTeam(config, options.cwd, { teamOverride });
-      const slotIdx = Number.parseInt(options.slotRaw ?? "0", 10);
-      const safeSlot = Number.isFinite(slotIdx) && slotIdx >= 0 ? slotIdx : 0;
-
-      if (options.role === "developer") {
-        return eff.preset.developer.fallbacks ?? [];
-      }
-      if (options.role === "expert") {
-        return eff.preset.expert?.fallbacks ?? [];
-      }
-      if (options.role === "plan-reviewer") {
-        return (
-          eff.preset.planReviewers[safeSlot]?.fallbacks ??
-          eff.preset.planReviewers[0]?.fallbacks ??
-          []
-        );
-      }
+        savedTaskDirectives(options.memberMetadata)?.teamOverride ??
+        savedTaskDirectives(options.coordinatorMetadata)?.teamOverride;
+      const { preset } = resolveEffectiveTeam(config, options.cwd, {
+        teamOverride,
+      });
+      const { role } = options;
+      const slot = Number(options.slotRaw ?? 0);
+      const isReviewer = role === "code-reviewer" || role === "plan-reviewer";
       return (
-        eff.preset.codeReviewers[safeSlot]?.fallbacks ??
-        eff.preset.codeReviewers[0]?.fallbacks ??
-        []
+        memberSpec(preset, role, slot) ??
+        (isReviewer ? memberSpec(preset, role, 0) : undefined)
       );
     } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -1883,7 +1902,6 @@ export class CoordinatorFailoverManager {
     failedProvider?: string;
     coordinatorMetadata?: Record<string, unknown>;
     coordinatorProvider?: string | null;
-    lang: UiLanguage;
   }): string | undefined {
     try {
       const { config } = loadConfig();
@@ -1918,10 +1936,8 @@ export class CoordinatorFailoverManager {
       );
       const formatted = alternatives
         .map((a) => `slot=${a.slot} · \`${a.model}\``)
-        .join(options.lang === "zh" ? "、" : ", ");
-      return options.lang === "zh"
-        ? `提示：当前未自动切换备用模型；可直接用 \`${dispatchTool}\` 改派成员名单中其他审查员（${formatted}），无需再查成员名单。`
-        : `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`${dispatchTool}\` (${formatted}) without querying the roster again.`;
+        .join(", ");
+      return `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`${dispatchTool}\` (${formatted}) without querying the roster again.`;
     } catch {
       return undefined;
     }
@@ -1938,7 +1954,8 @@ export class CoordinatorFailoverManager {
       title?: string | null;
       metadata?: Record<string, unknown>;
     };
-    subRole: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
+    subRole:
+      "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
     labels: Record<string, string>;
     activeCoordId: string;
     activeCoordSnap?: {
@@ -1948,7 +1965,7 @@ export class CoordinatorFailoverManager {
       archivedAt?: string | null;
       metadata?: Record<string, unknown>;
     };
-    roleFallbacks: BaseRoleModelSpecDto[];
+    primary?: RoleModelSpecDto;
     reason: "quota" | "overload" | "manual";
     reasonDetail?: string;
     failoverCfg: CoordinatorFailoverConfigDto;
@@ -1966,7 +1983,7 @@ export class CoordinatorFailoverManager {
       labels,
       activeCoordId,
       activeCoordSnap,
-      roleFallbacks,
+      primary,
       reason,
       reasonDetail,
       failoverCfg,
@@ -2001,7 +2018,7 @@ export class CoordinatorFailoverManager {
       const { providers } = await readProviderCatalog(paseo, cwd);
 
       let selectedSpec: BaseRoleModelSpecDto | null = null;
-      for (const candidate of roleFallbacks) {
+      for (const candidate of primary?.fallbacks ?? []) {
         const candProvider = candidate.model.split("/")[0] ?? "";
         if (!candProvider || candProvider === oldAgent.provider) continue;
         const cat = providers.find(
@@ -2066,10 +2083,9 @@ export class CoordinatorFailoverManager {
         reasonDetail: reasonDetail
           ? truncateClean(reasonDetail, 180)
           : undefined,
-        originalPrompt,
+        originalPrompt: withMemberFocus(originalPrompt, primary?.focus),
         ...(partialProgress ? { partialProgress } : {}),
         ...(scopeLabel ? { scopeLabel } : {}),
-        lang,
       });
 
       const handoffGroupId =
@@ -2109,6 +2125,12 @@ export class CoordinatorFailoverManager {
         metadata: {
           [TEAM_SUBAGENT_METADATA_KEY]: true,
           [TEAM_DISPATCHED_METADATA_KEY]: true,
+          ...(oldMeta[TEAM_DIRECTIVES_METADATA_KEY]
+            ? {
+                [TEAM_DIRECTIVES_METADATA_KEY]:
+                  oldMeta[TEAM_DIRECTIVES_METADATA_KEY],
+              }
+            : {}),
           [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
           [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
           [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
@@ -2199,12 +2221,14 @@ export class CoordinatorFailoverManager {
           newModel: launch.provider,
           ...(scopeLabel ? { scopeLabel } : {}),
           coordinatorProvider: activeCoordSnap.provider,
-          lang,
         });
-        await paseo.agents
-          .ref(activeCoordId)
-          .send(notice, { activeTurnBehavior: "queue" })
-          .catch(() => {});
+        await this.notifyCoordinator(
+          paseo,
+          activeCoordId,
+          agentId,
+          notice,
+          `paseo-team:swapped:${agentId}:${newSubId}`,
+        ).catch(() => {});
       }
 
       return { ok: true, toAgentId: newSubId, toModel: launch.provider };
@@ -2375,7 +2399,13 @@ export class CoordinatorFailoverManager {
 
     return this.withTreeLock(treeKey, async () => {
       if (
-        this.pendingFreshRelays.has(input.agentId) ||
+        this.isFreshRelayPending(input.agentId) ||
+        this.outbox
+          .listPendingDeliveries()
+          .some(
+            (rec) =>
+              rec.freshRelay && rec.targetCoordinatorId === input.agentId,
+          ) ||
         this.inFlightHandoffs.has(input.agentId)
       ) {
         throw new Error(
@@ -2385,39 +2415,47 @@ export class CoordinatorFailoverManager {
         );
       }
 
-      const marker =
-        lang === "zh"
-          ? FRESH_COORDINATOR_CHECKLIST_MARKER_ZH
-          : FRESH_COORDINATOR_CHECKLIST_MARKER_EN;
-      const checklistPrompt = buildFreshCoordinatorChecklistRequestPrompt(lang);
+      const marker = FRESH_COORDINATOR_CHECKLIST_MARKER;
+      const checklistPrompt = buildFreshCoordinatorChecklistRequestPrompt();
 
       const targetModel = input.targetModel?.trim() || undefined;
       const targetModeId = input.targetModeId?.trim() || undefined;
       const targetThinkingOptionId =
         input.targetThinkingOptionId?.trim() || undefined;
 
-      this.pendingFreshRelays.set(input.agentId, {
-        agentId: input.agentId,
-        treeKey,
+      const freshRelay = {
         lang,
         marker,
-        requestedAt: this.now(),
         ...(targetModel ? { targetModel } : {}),
         ...(targetModeId ? { targetModeId } : {}),
         ...(targetThinkingOptionId ? { targetThinkingOptionId } : {}),
-      });
-      this.emitStateChange();
-
-      try {
-        await handle.send(checklistPrompt, {
-          activeTurnBehavior: "queue",
-          messageId: `paseo-team:fresh-relay:${input.agentId}:${this.now()}`,
+      };
+      const messageId = `paseo-team:fresh-relay:${input.agentId}:${this.now()}`;
+      const live = (await handle.refresh())?.agent;
+      if (
+        !live ||
+        live.archivedAt ||
+        this.isHandedOff(input.agentId, live.metadata)
+      )
+        throw new Error(
+          zh ? "原主控已不可用。" : "Coordinator no longer available.",
+        );
+      if (hasActiveTurn(live)) {
+        this.outbox.upsertPendingDelivery({
+          deliveryId: messageId,
+          messageId,
+          targetCoordinatorId: input.agentId,
+          treeKey,
+          prompt: checklistPrompt,
+          freshRelay,
+          attempts: 0,
+          createdAt: new Date(this.now()).toISOString(),
         });
-      } catch (err) {
-        this.pendingFreshRelays.delete(input.agentId);
-        this.emitStateChange();
-        throw err;
+      } else {
+        await handle.send(checklistPrompt, { messageId });
+        this.pendingFreshRelays.set(input.agentId, freshRelay);
       }
+      this.emitStateChange();
 
       return {
         fromAgentId: input.agentId,
@@ -2726,7 +2764,6 @@ export class CoordinatorFailoverManager {
         preservedSubagents,
         inFlightSubagentIds,
         targetProvider: targetProviderId,
-        lang,
       });
       await createdHandle.send(takeoverPrompt);
       this.emitStateChange();
@@ -2828,8 +2865,9 @@ export class CoordinatorFailoverManager {
                 metadata?: Record<string, unknown>;
               }
             | undefined;
-          const roleFallbacks = this.resolveSubagentFallbacks({
+          const primary = this.resolveSubagentSpec({
             cwd: snap.cwd ?? "",
+            memberMetadata: snap.metadata,
             role: subRole,
             slotRaw: labels[TEAM_SLOT_LABEL_KEY],
             coordinatorMetadata: activeCoordSnap?.metadata,
@@ -2841,7 +2879,7 @@ export class CoordinatorFailoverManager {
             labels,
             activeCoordId,
             activeCoordSnap,
-            roleFallbacks,
+            primary,
             reason: "manual",
             failoverCfg,
             usageResponse,
@@ -2887,9 +2925,7 @@ export class CoordinatorFailoverManager {
       };
     }
     const wait = this.waitStates.get(input.agentId);
-    const prompt =
-      wait?.continuePrompt ||
-      (zh ? DEFAULT_CONTINUE_PROMPT_ZH : DEFAULT_CONTINUE_PROMPT_EN);
+    const prompt = wait?.continuePrompt || DEFAULT_CONTINUE_PROMPT;
     this.clearWaitTimer(input.agentId, true);
     await handle.send(prompt);
     return {
@@ -3104,7 +3140,11 @@ export class CoordinatorFailoverManager {
         if (!isInFlight) {
           const subPage = (await paseo.agents
             .ref(sub.id)
-            .timeline?.refetch?.({ direction: "tail", limit: 6 })
+            .timeline?.refetch?.({
+              direction: "tail",
+              limit: 6,
+              wholeTurns: true,
+            })
             .catch(() => null)) as TimelinePageLike | null;
           const extracted = extractLatestAssistantSummary(
             subPage,
@@ -3165,7 +3205,6 @@ export class CoordinatorFailoverManager {
         preservedSubagents,
         inFlightSubagentIds,
         targetProvider: launch.provider,
-        lang,
       });
 
       const newMetadata: Record<string, unknown> = {

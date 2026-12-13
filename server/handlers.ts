@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
 import {
   defineAgentTool,
   type AgentToolDefinition,
@@ -36,6 +36,8 @@ import {
 import {
   AUTO_MODEL,
   type BaseRoleModelSpec,
+  configRevision,
+  type PaseoTeamConfig,
   loadConfig,
   normalizeCoordinatorFailover,
   resolveEffectiveTeam,
@@ -43,7 +45,12 @@ import {
   saveConfig,
   type TeamPreset,
 } from "./config-store.ts";
-import { buildCoordinatorTeamGuide, buildKickoffPrompt } from "./prompts.ts";
+import {
+  buildCoordinatorProtocol,
+  buildCoordinatorTeamGuide,
+  buildKickoffPrompt,
+  withMemberFocus,
+} from "./prompts.ts";
 import { isFallbackProviderEligible } from "./quota.ts";
 import { formatPaseoToolName } from "./tool-names.ts";
 
@@ -245,21 +252,23 @@ function loadAndUpgradeConfig() {
 export async function buildConfigBundle(
   paseo: PaseoApi,
   cwd?: string,
+  saved?: PaseoTeamConfig,
 ): Promise<ConfigBundleDto> {
   const { providers } = await readProviderCatalog(paseo, cwd);
-  const loaded = loadAndUpgradeConfig();
+  const config = saved ?? loadAndUpgradeConfig().config;
 
-  let effectiveTeamName: string | null = loaded.config.default;
+  let effectiveTeamName: string | null = config.default;
   if (cwd?.trim()) {
     try {
-      effectiveTeamName = resolveEffectiveTeam(loaded.config, cwd).teamName;
+      effectiveTeamName = resolveEffectiveTeam(config, cwd).teamName;
     } catch {
       // Fallback to default
     }
   }
 
   return {
-    config: loaded.config,
+    config,
+    revision: configRevision(config),
     effectiveTeamName,
     providers,
   };
@@ -287,16 +296,59 @@ function parseCountToken(raw: string | undefined): number | undefined {
   return Number.isFinite(n) && n >= 1 ? Math.min(20, n) : undefined;
 }
 
-export interface ParsedTaskDirectives {
-  goal: string;
-  teamOverride?: string;
-  useExpert?: boolean;
-  requireReview?: boolean;
-  requirePlanReview?: boolean;
-  skipReview?: boolean;
-  codeReviewerCount?: number | "all";
-  planReviewerCount?: number | "all";
-  parallelDevelopers?: number | boolean;
+const reviewerCount = z.union([z.number(), z.literal("all")]);
+const taskDirectives = z
+  .object({
+    teamOverride: z.string(),
+    useExpert: z.boolean(),
+    requireReview: z.boolean(),
+    requirePlanReview: z.boolean(),
+    skipReview: z.boolean(),
+    codeReviewerCount: reviewerCount,
+    planReviewerCount: reviewerCount,
+    parallelDevelopers: z.union([z.number(), z.boolean()]),
+  })
+  .partial();
+
+type TaskDirectives = z.infer<typeof taskDirectives>;
+export type ParsedTaskDirectives = { goal: string } & TaskDirectives;
+
+export function savedTaskDirectives(metadata?: Record<string, unknown> | null) {
+  return taskDirectives.safeParse(metadata?.[TEAM_DIRECTIVES_METADATA_KEY])
+    .data;
+}
+
+function mergeTeamOverrideInDirectives(
+  metadata: Record<string, unknown> | null | undefined,
+  teamOverride: string | null,
+): TaskDirectives {
+  const existing = savedTaskDirectives(metadata) ?? {};
+  const next: TaskDirectives = { ...existing };
+  if (teamOverride) {
+    next.teamOverride = teamOverride;
+  } else {
+    delete next.teamOverride;
+  }
+  return next;
+}
+
+function isTeamSubagentAgent(agent: {
+  parentAgentId?: string | null;
+  title?: string | null;
+  labels?: Record<string, string> | null;
+  metadata?: Record<string, unknown> | null;
+}): boolean {
+  const meta = (agent.metadata ?? {}) as Record<string, unknown>;
+  const labels = (agent.labels ?? {}) as Record<string, string>;
+  const hasParent = Boolean(
+    agent.parentAgentId || labels["paseo.parent-agent-id"],
+  );
+  return Boolean(
+    meta[TEAM_SUBAGENT_METADATA_KEY] === true ||
+    meta[TEAM_DISPATCHED_METADATA_KEY] === true ||
+    inferTeamRole({ labels }) !== null ||
+    (hasParent && inferTeamRole({ title: agent.title }) !== null),
+  );
 }
 
 export function parseInlineTaskDirectives(
@@ -524,8 +576,38 @@ function pickActiveRoleSpec(options: {
   return { chosen: spec };
 }
 
+export function hasConfiguredDevops(preset: TeamPreset): boolean {
+  return Boolean(preset.devops?.model && preset.devops.model !== AUTO_MODEL);
+}
+
+export function memberSpec(
+  preset: TeamPreset,
+  role: "developer" | "devops" | "expert" | "code-reviewer" | "plan-reviewer",
+  slot: number,
+) {
+  if (role === "devops") {
+    if (hasConfiguredDevops(preset)) return preset.devops!;
+    const dev = preset.developer;
+    const devopsFocus = preset.devops?.focus;
+    const devopsFallbacks = preset.devops?.fallbacks?.length
+      ? preset.devops.fallbacks
+      : dev.fallbacks;
+    return {
+      model: dev.model,
+      ...(dev.thinking ? { thinking: dev.thinking } : {}),
+      ...(dev.mode ? { mode: dev.mode } : {}),
+      ...(devopsFallbacks?.length ? { fallbacks: devopsFallbacks } : {}),
+      ...(devopsFocus ? { focus: devopsFocus } : {}),
+    };
+  }
+  if (role === "developer" || role === "expert") return preset[role];
+  return (
+    role === "plan-reviewer" ? preset.planReviewers : preset.codeReviewers
+  )[slot];
+}
+
 function resolveRoleLaunchSpec(options: {
-  role: "developer" | "expert" | "plan-reviewer" | "code-reviewer";
+  role: "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
   spec: RoleModelSpec;
   catalog: ProviderCatalogItemDto[];
   usageResponse?: unknown;
@@ -608,7 +690,6 @@ function selectActiveReviewers(
 function formatRosterLines(options: {
   preset: TeamPreset;
   providers: ProviderCatalogItemDto[];
-  lang: UiLanguage;
   skipReview?: boolean;
   codeReviewerCount?: number | "all";
   planReviewerCount?: number | "all";
@@ -618,17 +699,15 @@ function formatRosterLines(options: {
   const {
     preset,
     providers,
-    lang,
     skipReview,
     codeReviewerCount,
     planReviewerCount,
     usageResponse,
     providerCooldowns,
   } = options;
-  const zh = lang === "zh";
 
   const formatLine = (
-    role: "developer" | "expert" | "plan-reviewer" | "code-reviewer",
+    role: "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer",
     spec: RoleModelSpec,
     slotIndex?: number,
   ) => {
@@ -644,23 +723,22 @@ function formatRosterLines(options: {
         ? `\`role="${role}", slot=${slotIndex + 1}\``
         : `\`role="${role}"\``;
     const switchNote = launch.switchedFrom
-      ? zh
-        ? ` （主模型 ${launch.switchedFrom} 限额中，已自动预切备用）`
-        : ` (auto-switched from ${launch.switchedFrom} due to quota)`
+      ? ` (auto-switched from ${launch.switchedFrom} due to quota)`
       : "";
     return `${callHint} · model=\`${launch.providerArg}\`${switchNote}`;
   };
 
+  const devopsConfigured = hasConfiguredDevops(preset);
+  const devopsSpec = memberSpec(preset, "devops", 0);
   const lines: string[] = [
     `- Developer: ${formatLine("developer", preset.developer)}`,
-    `- Expert (${zh ? "按需启用：复杂方案设计 / 2 轮审查未收敛时换思路" : "on-demand: complex design contracts / post-R2 rethink"}): ${formatLine("expert", preset.expert)}`,
+    `- DevOps (ops/SSH inspection, logs/processes/containers, deployments & verification${devopsConfigured ? "" : "; falls back to Developer model"}): ${formatLine("devops", devopsSpec)}`,
+    `- Expert (on-demand: complex design contracts / post-R2 rethink): ${formatLine("expert", preset.expert)}`,
   ];
 
   if (skipReview) {
     lines.push(
-      zh
-        ? "- 方案/代码审查：用户已明确免审（无需派发审查员）"
-        : "- Plan / Code Review: waived by user (do not dispatch reviewers)",
+      "- Plan / Code Review: waived by user (do not dispatch reviewers)",
     );
     return lines;
   }
@@ -674,12 +752,10 @@ function formatRosterLines(options: {
       planReviewerCount === undefined &&
       activePlanReviewers.length > 2 &&
       idx >= 2
-        ? zh
-          ? " · 仅复杂/高风险任务或全员评审时追加"
-          : " · complex/high-risk tasks or all-review only"
+        ? " · complex/high-risk tasks or all-review only"
         : "";
     lines.push(
-      `- Plan Reviewer #${idx + 1} (${zh ? "独立全量方案审查" : "Independent full-scope plan review"}${tierNote}): ${formatLine("plan-reviewer", spec, idx)}`,
+      `- Plan Reviewer #${idx + 1} (Independent full-scope plan review${tierNote}): ${formatLine("plan-reviewer", spec, idx)}`,
     );
   });
 
@@ -692,12 +768,10 @@ function formatRosterLines(options: {
       codeReviewerCount === undefined &&
       activeCodeReviewers.length > 2 &&
       idx >= 2
-        ? zh
-          ? " · 仅复杂/高风险任务或全员评审时追加"
-          : " · complex/high-risk tasks or all-review only"
+        ? " · complex/high-risk tasks or all-review only"
         : "";
     lines.push(
-      `- Code Reviewer #${idx + 1} (${zh ? "独立全量代码审查" : "Independent full-scope code review"}${tierNote}): ${formatLine("code-reviewer", spec, idx)}`,
+      `- Code Reviewer #${idx + 1} (Independent full-scope code review${tierNote}): ${formatLine("code-reviewer", spec, idx)}`,
     );
   });
 
@@ -707,15 +781,7 @@ function formatRosterLines(options: {
 export async function resolveTeamGuideForCwd(
   paseo: PaseoApi,
   cwd: string,
-  options?: {
-    teamOverride?: string;
-    useExpert?: boolean;
-    requireReview?: boolean;
-    requirePlanReview?: boolean;
-    skipReview?: boolean;
-    codeReviewerCount?: number | "all";
-    planReviewerCount?: number | "all";
-    parallelDevelopers?: number | boolean;
+  options?: TaskDirectives & {
     providerCooldowns?: ReadonlyMap<string, number>;
     provider?: string | null;
     includeLiveQuotaStatus?: boolean;
@@ -723,6 +789,7 @@ export async function resolveTeamGuideForCwd(
   },
 ): Promise<{
   teamName: string;
+  coordinatorFocus?: string;
   rosterLines: string[];
   unset: string[];
   userConstraints: string[];
@@ -736,42 +803,28 @@ export async function resolveTeamGuideForCwd(
   });
 
   const lang = options?.lang ?? "en";
-  const zh = lang === "zh";
   const unset = unsetRoles(eff.preset, lang);
+  const unsetEn = lang === "en" ? unset : unsetRoles(eff.preset, "en");
   const userConstraints: string[] = [];
   if (options?.useExpert === true) {
     userConstraints.push(
-      zh
-        ? "- 用户已明确要求**启用专家（Expert）**：编码前必须先派发 Expert 深读源码并输出架构契约。"
-        : "- User explicitly requested **Expert**: dispatch Expert first to read the source and draft the architecture contract before coding.",
+      "- User explicitly requested **Expert**: dispatch Expert first to read the source and draft the architecture contract before coding.",
     );
   } else if (options?.useExpert === false) {
     userConstraints.push(
-      zh
-        ? "- 用户已明确要求**跳过专家阶段**：本轮不派发 Expert 做事前方案，划定验收契约后直接派发 Developer。"
-        : "- User explicitly skipped the up-front **Expert** stage: define acceptance criteria and dispatch Developer directly.",
+      "- User explicitly skipped the up-front **Expert** stage: define acceptance criteria and dispatch Developer directly.",
     );
   }
   if (options?.requirePlanReview) {
     userConstraints.push(
-      zh
-        ? "- 用户已明确要求**方案评审**（编码前必须先做方案审查）。"
-        : "- User explicitly requested **plan review** before coding.",
+      "- User explicitly requested **plan review** before coding.",
     );
   }
   if (options?.requireReview) {
-    userConstraints.push(
-      zh
-        ? "- 用户已明确要求**代码审查**。"
-        : "- User explicitly requested **code review**.",
-    );
+    userConstraints.push("- User explicitly requested **code review**.");
   }
   if (options?.skipReview) {
-    userConstraints.push(
-      zh
-        ? "- 用户已明确免审（跳过方案与代码审查）。"
-        : "- User explicitly waived review for this task.",
-    );
+    userConstraints.push("- User explicitly waived review for this task.");
   }
   if (!options?.skipReview && options?.codeReviewerCount !== undefined) {
     const total = eff.preset.codeReviewers.length;
@@ -780,9 +833,7 @@ export async function resolveTeamGuideForCwd(
         ? total
         : Math.max(1, Math.min(total, options.codeReviewerCount));
     userConstraints.push(
-      zh
-        ? `- 本轮代码审查人数：启用前 **${used}** 位审查员（预设共配置 ${total} 位）。`
-        : `- Code reviewers for this round: dispatch the first **${used}** reviewer(s) (of ${total} configured).`,
+      `- Code reviewers for this round: dispatch the first **${used}** reviewer(s) (of ${total} configured).`,
     );
   }
   if (!options?.skipReview && options?.planReviewerCount !== undefined) {
@@ -792,9 +843,7 @@ export async function resolveTeamGuideForCwd(
         ? total
         : Math.max(1, Math.min(total, options.planReviewerCount));
     userConstraints.push(
-      zh
-        ? `- 本轮方案审查人数：启用前 **${used}** 位方案审查员（预设共配置 ${total} 位）。`
-        : `- Plan reviewers for this round: dispatch the first **${used}** plan reviewer(s) (of ${total} configured).`,
+      `- Plan reviewers for this round: dispatch the first **${used}** plan reviewer(s) (of ${total} configured).`,
     );
   }
   const dispatchTool = formatPaseoToolName(
@@ -803,21 +852,15 @@ export async function resolveTeamGuideForCwd(
   );
   if (options?.parallelDevelopers === false) {
     userConstraints.push(
-      zh
-        ? "- 用户要求本轮使用**单 Developer**（不拆分并行开发）。"
-        : "- User requested a **single Developer** (do not split into parallel developers).",
+      "- User requested a **single Developer** (do not split into parallel developers).",
     );
   } else if (typeof options?.parallelDevelopers === "number") {
     userConstraints.push(
-      zh
-        ? `- 用户希望拆分为 **${options.parallelDevelopers} 路并行 Developer**（前提是文件写边界完全不重叠，并在调用 \`${dispatchTool}\` 时传入各自 \`scope\` 与共享 \`group\`）。`
-        : `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`group\` to \`${dispatchTool}\`).`,
+      `- User requested **${options.parallelDevelopers} parallel Developers** (split along disjoint file allowlists and pass each module's \`scope\` + shared \`group\` to \`${dispatchTool}\`).`,
     );
   } else if (options?.parallelDevelopers === true) {
     userConstraints.push(
-      zh
-        ? `- 用户希望按模块拆分为**多路并行 Developer**（划清不重叠文件白名单，并在调用 \`${dispatchTool}\` 时传入各自 \`scope\` 与共享 \`group\`）。`
-        : `- User requested **parallel Developers** along disjoint module file boundaries (pass each module's \`scope\` and shared \`group\` to \`${dispatchTool}\`).`,
+      `- User requested **parallel Developers** along disjoint module file boundaries (pass each module's \`scope\` and shared \`group\` to \`${dispatchTool}\`).`,
     );
   }
 
@@ -836,7 +879,6 @@ export async function resolveTeamGuideForCwd(
       ? formatRosterLines({
           preset: eff.preset,
           providers,
-          lang,
           skipReview: options?.skipReview,
           codeReviewerCount: options?.codeReviewerCount,
           planReviewerCount: options?.planReviewerCount,
@@ -852,24 +894,70 @@ export async function resolveTeamGuideForCwd(
   const autoFailoverEnabled =
     normalizeCoordinatorFailover(config.coordinatorFailover).strategy !== "off";
 
-  const guide = buildCoordinatorTeamGuide({
+  const resolved = {
     teamName: eff.teamName,
-    rosterLines,
-    unsetRoles: unset,
-    userConstraints,
-    autoFailoverEnabled,
-    provider: options?.provider,
-    lang,
-  });
-
-  return {
-    teamName: eff.teamName,
+    coordinatorFocus: eff.preset.coordinatorFocus,
     rosterLines,
     unset,
     userConstraints,
     autoFailoverEnabled,
-    guide,
   };
+  return {
+    ...resolved,
+    get guide() {
+      return buildCoordinatorTeamGuide({
+        ...resolved,
+        unsetRoles: unsetEn,
+        provider: options?.provider,
+      });
+    },
+  };
+}
+
+export function hasActiveTurn(agent: {
+  status?: string;
+  activeTurn?: unknown;
+}) {
+  return (
+    !!agent.activeTurn ||
+    agent.status === "running" ||
+    agent.status === "initializing" ||
+    agent.status === "awaiting_permission"
+  );
+}
+
+// Only this SDK preflight failure guarantees that no request reached the host.
+// Without provenance a plain send can steer a running turn, so defer when busy.
+export async function sendFromAgent(
+  target: PaseoAgentHandle,
+  text: string,
+  sourceAgentId: string,
+  messageId?: string,
+): Promise<boolean> {
+  try {
+    await target.send(text, {
+      sourceAgentId,
+      activeTurnBehavior: "queue",
+      messageId,
+    });
+  } catch (err) {
+    if (
+      !(err instanceof Error) ||
+      err.message !==
+        "Update the Paseo host to send messages with agent provenance."
+    )
+      throw err;
+    const live = (await target.refresh())?.agent;
+    if (
+      !live ||
+      live.archivedAt ||
+      (live.status === "closed" && !isResumableClosedAgent(live))
+    )
+      throw err;
+    if (hasActiveTurn(live)) return false;
+    await target.send(text, { messageId });
+  }
+  return true;
 }
 
 export async function startTeamTask(
@@ -900,16 +988,18 @@ export async function startTeamTask(
     );
   }
 
-  const parsed = parseInlineTaskDirectives(cleanedRawArgs);
-  const promptLang = detectPromptLanguage(parsed.goal, input.language ?? "en");
+  const { goal, ...parsedDirectives } =
+    parseInlineTaskDirectives(cleanedRawArgs);
+  const promptLang = detectPromptLanguage(goal, input.language ?? "en");
   const zh = promptLang === "zh";
 
   const coordHandle = paseo.agents.ref(input.agentId);
-  const refreshed = await coordHandle.refresh().catch(() => null);
-  const coordAgent = refreshed?.agent as
-    { status?: string; provider?: string } | undefined;
-  const status = coordAgent?.status;
-  if (status === "running" || status === "initializing") {
+  const coordAgent = (await coordHandle.refresh())?.agent;
+  if (!coordAgent)
+    throw new Error(
+      zh ? "无法读取主控会话。" : "Coordinator session unavailable.",
+    );
+  if (hasActiveTurn(coordAgent)) {
     throw new Error(
       zh
         ? "当前对话正在运行中，请等本轮回复结束后再运行 /paseo-team。"
@@ -917,17 +1007,26 @@ export async function startTeamTask(
     );
   }
 
+  // Keep conversation-scoped `teamOverride` when this task omits an explicit
+  // preset (falling back cleanly to default if that preset was removed), while
+  // replacing task-scoped flags (skipReview, useExpert, reviewer counts, etc.).
+  const savedOverride = savedTaskDirectives(coordAgent.metadata)?.teamOverride;
+  let inheritedOverride: string | undefined;
+  if (!parsedDirectives.teamOverride && savedOverride) {
+    const { config } = loadAndUpgradeConfig();
+    if (config.teams[savedOverride]) {
+      inheritedOverride = savedOverride;
+    }
+  }
+  const directives: TaskDirectives = {
+    ...parsedDirectives,
+    ...(inheritedOverride ? { teamOverride: inheritedOverride } : {}),
+  };
+
   const resolved = await resolveTeamGuideForCwd(paseo, input.cwd, {
-    teamOverride: parsed.teamOverride,
-    useExpert: parsed.useExpert,
-    requireReview: parsed.requireReview,
-    requirePlanReview: parsed.requirePlanReview,
-    skipReview: parsed.skipReview,
-    codeReviewerCount: parsed.codeReviewerCount,
-    planReviewerCount: parsed.planReviewerCount,
-    parallelDevelopers: parsed.parallelDevelopers,
+    ...directives,
     providerCooldowns: input.providerCooldowns,
-    provider: coordAgent?.provider,
+    provider: coordAgent.provider,
     lang: promptLang,
   });
 
@@ -940,45 +1039,41 @@ export async function startTeamTask(
   }
 
   const kickoffPrompt = buildKickoffPrompt({
-    goal: parsed.goal,
+    goal,
     teamName: resolved.teamName,
+    coordinatorFocus: resolved.coordinatorFocus,
     rosterLines: resolved.rosterLines,
     userConstraints: resolved.userConstraints,
     autoFailoverEnabled: resolved.autoFailoverEnabled,
-    provider: coordAgent?.provider,
-    lang: promptLang,
+    provider: coordAgent.provider,
   });
 
-  if (typeof coordHandle.setMetadata === "function") {
-    const directivesPatch: Record<string, string | number | boolean> = {};
-    if (parsed.teamOverride) directivesPatch.teamOverride = parsed.teamOverride;
-    if (parsed.useExpert !== undefined) {
-      directivesPatch.useExpert = parsed.useExpert;
+  const previous = {
+    [TEAM_ENABLED_METADATA_KEY]:
+      coordAgent.metadata?.[TEAM_ENABLED_METADATA_KEY] ?? null,
+    [TEAM_DIRECTIVES_METADATA_KEY]:
+      coordAgent.metadata?.[TEAM_DIRECTIVES_METADATA_KEY] ?? null,
+  };
+  // Replace the whole directive set, including an empty set for a new default task.
+  await coordHandle.setMetadata({
+    [TEAM_ENABLED_METADATA_KEY]: true,
+    [TEAM_DIRECTIVES_METADATA_KEY]: directives,
+  });
+  try {
+    await coordHandle.send(kickoffPrompt);
+  } catch (err) {
+    // A lost acknowledgement can follow a successful start. Never restore a
+    // previous (possibly more privileged) preset over a live or unknown turn.
+    const live = (await coordHandle.refresh().catch(() => null))?.agent;
+    if (
+      live &&
+      !hasActiveTurn(live) &&
+      live.lastUserMessageAt === coordAgent.lastUserMessageAt
+    ) {
+      await coordHandle.setMetadata(previous);
     }
-    if (parsed.requireReview) directivesPatch.requireReview = true;
-    if (parsed.requirePlanReview) directivesPatch.requirePlanReview = true;
-    if (parsed.skipReview) directivesPatch.skipReview = true;
-    if (parsed.codeReviewerCount !== undefined) {
-      directivesPatch.codeReviewerCount = parsed.codeReviewerCount;
-    }
-    if (parsed.planReviewerCount !== undefined) {
-      directivesPatch.planReviewerCount = parsed.planReviewerCount;
-    }
-    if (parsed.parallelDevelopers !== undefined) {
-      directivesPatch.parallelDevelopers = parsed.parallelDevelopers;
-    }
-
-    await coordHandle
-      .setMetadata({
-        [TEAM_ENABLED_METADATA_KEY]: true,
-        ...(Object.keys(directivesPatch).length > 0
-          ? { [TEAM_DIRECTIVES_METADATA_KEY]: directivesPatch }
-          : {}),
-      })
-      .catch(() => {});
+    throw err;
   }
-
-  await coordHandle.send(kickoffPrompt);
 
   return {
     coordinatorAgentId: input.agentId,
@@ -990,9 +1085,130 @@ export async function startTeamTask(
 }
 
 /**
- * Single stateless read-only fallback tool: returns the configured role models
- * and team protocol as plain text (never writes disk state, never locks anything,
- * and omits `structuredContent` so Paseo's MCP bridge preserves the full text).
+ * Persists or clears the conversation-scoped `teamOverride` without sending a
+ * message to the model (zero extra turns, zero prompt prefix mutation).
+ */
+export async function setConversationPreset(
+  paseo: PaseoApi,
+  input: {
+    agentId: string;
+    cwd?: string;
+    preset?: string | null;
+    language?: UiLanguage;
+  },
+  options?: {
+    resolveSupersededTarget?: (
+      paseo: PaseoApi,
+      agentId: string,
+      metadataHint?: Record<string, unknown> | null,
+    ) => Promise<string | null>;
+  },
+): Promise<{
+  agentId: string;
+  effectiveTeamName: string;
+  overrideTeamName: string | null;
+  unsetRoles: string[];
+}> {
+  const lang = input.language ?? "en";
+  const zh = lang === "zh";
+  const agentId = input.agentId.trim();
+  const handle = paseo.agents.ref(agentId);
+  const agent = (await handle.refresh())?.agent as
+    | {
+        id?: string;
+        cwd?: string | null;
+        title?: string | null;
+        parentAgentId?: string | null;
+        labels?: Record<string, string>;
+        metadata?: Record<string, unknown>;
+        archivedAt?: string | null;
+      }
+    | undefined;
+
+  if (!agent) {
+    throw new Error(
+      zh ? "无法读取当前对话。" : "Conversation session unavailable.",
+    );
+  }
+  if (agent.archivedAt) {
+    throw new Error(
+      zh
+        ? "当前对话已归档，无法切换预设。"
+        : "This conversation is archived and cannot switch presets.",
+    );
+  }
+
+  const meta = (agent.metadata ?? {}) as Record<string, unknown>;
+  if (isTeamSubagentAgent(agent)) {
+    throw new Error(
+      zh
+        ? "团队子会话不能切换预设，请在主控对话中切换。"
+        : "Team subagents cannot switch presets. Switch presets from the coordinator chat.",
+    );
+  }
+
+  const supersededBy = options?.resolveSupersededTarget
+    ? await options.resolveSupersededTarget(paseo, agentId, meta)
+    : typeof meta[TEAM_HANDOFF_TO_METADATA_KEY] === "string" &&
+        String(meta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+      ? String(meta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+      : null;
+  if (supersededBy) {
+    throw new Error(
+      zh
+        ? `当前主控已交接给 ${supersededBy}，请在新主控对话中切换预设。`
+        : `This coordinator already handed off to ${supersededBy}. Switch presets in the new coordinator chat.`,
+    );
+  }
+
+  const { config } = loadAndUpgradeConfig();
+  const requested = typeof input.preset === "string" ? input.preset.trim() : "";
+  if (requested && !config.teams[requested]) {
+    const available = Object.keys(config.teams);
+    const availableText = available.length
+      ? available.join(zh ? "、" : ", ")
+      : zh
+        ? "无"
+        : "none";
+    throw new Error(
+      zh
+        ? `预设「${requested}」不存在。可用预设：${availableText}。`
+        : `Preset "${requested}" does not exist. Available presets: ${availableText}.`,
+    );
+  }
+
+  const effectiveCwd =
+    input.cwd?.trim() ||
+    (typeof agent.cwd === "string" ? agent.cwd.trim() : "") ||
+    process.cwd();
+  const eff = resolveEffectiveTeam(
+    config,
+    effectiveCwd,
+    requested ? { teamOverride: requested } : undefined,
+  );
+  const unset = unsetRoles(eff.preset, lang);
+  const overrideTeamName = requested ? eff.teamName : null;
+  const nextDirectives = mergeTeamOverrideInDirectives(meta, overrideTeamName);
+
+  await handle.setMetadata({
+    [TEAM_ENABLED_METADATA_KEY]: true,
+    [TEAM_DIRECTIVES_METADATA_KEY]: nextDirectives,
+  });
+
+  return {
+    agentId,
+    effectiveTeamName: eff.teamName,
+    overrideTeamName,
+    unsetRoles: unset,
+  };
+}
+
+/**
+ * Single stateless fallback tool: returns the configured role models and team
+ * protocol as plain text (never writes disk state, never locks anything, and
+ * omits `structuredContent` so Paseo's MCP bridge preserves the full text).
+ * When an explicit valid `preset` is requested, persists `teamOverride` into
+ * the conversation metadata while keeping other saved directives intact.
  */
 export function createRosterTool(options?: {
   getProviderCooldowns?: () => ReadonlyMap<string, number>;
@@ -1001,8 +1217,9 @@ export function createRosterTool(options?: {
     name: "paseo_team_roster",
     title: "Paseo Team Roster",
     description:
-      "Read-only lookup for the user's configured Paseo Team role models (Developer, Expert, Plan/Code Reviewers) and workflow protocol. Call when `/paseo-team` is invoked directly, when switching presets, or when the user changes reviewer counts mid-task.",
+      "Read the Paseo Team protocol and active role models (default: all). Request only the missing section: protocol for workflow rules, roster for current members after preset or reviewer changes.",
     input: z.object({
+      section: z.enum(["all", "protocol", "roster"]).optional(),
       preset: z
         .string()
         .min(1)
@@ -1028,34 +1245,68 @@ export function createRosterTool(options?: {
       const parsed = args.rawArgs
         ? parseInlineTaskDirectives(args.rawArgs)
         : undefined;
-      const lang = detectPromptLanguage(
-        parsed?.goal || context?.agent?.title || "",
-        "en",
-      );
       try {
+        const provider = context.agent.provider;
+        if (args.section === "protocol") {
+          return { text: buildCoordinatorProtocol({ provider }) };
+        }
+        const agentId = context.agent.id?.trim();
+        const handle = agentId ? paseo.agents.ref(agentId) : undefined;
+        const live = (await handle?.refresh().catch(() => null))?.agent as
+          | {
+              parentAgentId?: string | null;
+              title?: string | null;
+              labels?: Record<string, string>;
+              metadata?: Record<string, unknown>;
+            }
+          | undefined;
+        const currentMeta = (live?.metadata ??
+          context.agent.metadata ??
+          {}) as Record<string, unknown>;
+        const saved = savedTaskDirectives(currentMeta);
+        const explicitPreset = args.preset?.trim() || undefined;
         const resolved = await resolveTeamGuideForCwd(paseo, cwd, {
-          teamOverride: args.preset ?? parsed?.teamOverride,
-          useExpert: parsed?.useExpert,
-          requireReview: parsed?.requireReview,
-          requirePlanReview: parsed?.requirePlanReview,
-          skipReview: parsed?.skipReview,
-          codeReviewerCount: parsed?.codeReviewerCount,
-          planReviewerCount: parsed?.planReviewerCount,
-          parallelDevelopers: parsed?.parallelDevelopers,
+          ...(parsed ?? saved),
+          teamOverride:
+            explicitPreset ?? parsed?.teamOverride ?? saved?.teamOverride,
           providerCooldowns: options?.getProviderCooldowns?.(),
-          provider: context?.agent?.provider,
-          lang,
+          provider,
         });
-        const agentId = context?.agent?.id?.trim();
-        if (agentId) {
-          const handle = paseo.agents.ref(agentId);
-          if (typeof handle.setMetadata === "function") {
-            await handle
-              .setMetadata({ [TEAM_ENABLED_METADATA_KEY]: true })
-              .catch(() => {});
+        const isSubagent = isTeamSubagentAgent({
+          parentAgentId: live?.parentAgentId ?? context.agent.parentAgentId,
+          title: live?.title ?? context.agent.title,
+          labels: live?.labels,
+          metadata: currentMeta,
+        });
+        const metadataPatch: {
+          [TEAM_ENABLED_METADATA_KEY]?: true;
+          [TEAM_DIRECTIVES_METADATA_KEY]?: TaskDirectives;
+        } = {};
+        if (currentMeta[TEAM_ENABLED_METADATA_KEY] !== true) {
+          metadataPatch[TEAM_ENABLED_METADATA_KEY] = true;
+        }
+        if (
+          explicitPreset &&
+          !isSubagent &&
+          !currentMeta[TEAM_HANDOFF_TO_METADATA_KEY]
+        ) {
+          const nextDirectives = mergeTeamOverrideInDirectives(
+            currentMeta,
+            resolved.teamName,
+          );
+          if (saved?.teamOverride !== resolved.teamName) {
+            metadataPatch[TEAM_DIRECTIVES_METADATA_KEY] = nextDirectives;
           }
         }
-        return { text: resolved.guide };
+        if (Object.keys(metadataPatch).length > 0) {
+          await handle?.setMetadata?.(metadataPatch).catch(() => {});
+        }
+        return {
+          text:
+            args.section === "roster" && !resolved.unset.length
+              ? resolved.rosterLines.join("\n")
+              : resolved.guide,
+        };
       } catch (err) {
         return {
           text: err instanceof Error ? err.message : String(err),
@@ -1103,10 +1354,16 @@ export function createTeamDispatchTool(
     name: "paseo_team_dispatch",
     title: "Dispatch Paseo Team Member",
     description:
-      "Create a Paseo Team role subagent (Developer, Expert, Plan Reviewer, or Code Reviewer) in the current workspace or send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
+      "Create a Paseo Team role subagent (Developer, DevOps, Expert, Plan Reviewer, or Code Reviewer) in the current workspace or send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
     input: z.object({
       role: z
-        .enum(["developer", "expert", "plan-reviewer", "code-reviewer"])
+        .enum([
+          "developer",
+          "devops",
+          "expert",
+          "plan-reviewer",
+          "code-reviewer",
+        ])
         .describe("Target team role to dispatch."),
       prompt: z
         .string()
@@ -1232,12 +1489,6 @@ export function createTeamDispatchTool(
               .setMetadata({ [TEAM_ENABLED_METADATA_KEY]: true })
               .catch(() => {});
           }
-
-          const lang = detectPromptLanguage(
-            `${args.prompt} ${refreshedCaller?.title ?? caller.title ?? ""}`,
-            "en",
-          );
-          const zh = lang === "zh";
 
           // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
@@ -1366,9 +1617,7 @@ export function createTeamDispatchTool(
               });
               const hint =
                 candidateLines.length > 0
-                  ? zh
-                    ? `\n当前团队中可复用的子会话：\n${candidateLines.join("\n")}\n请改用上方正确 \`agentId\` 重试（或省略 \`agentId\` 新建）。`
-                    : `\nReusable subagents in this team:\n${candidateLines.join("\n")}\nRetry with one of the IDs above (or omit \`agentId\` to create a new one).`
+                  ? `\nReusable subagents in this team:\n${candidateLines.join("\n")}\nRetry with one of the IDs above (or omit \`agentId\` to create a new one).`
                   : "";
               const reasonText = targetSnap?.archivedAt
                 ? `Subagent ${targetId} is archived and cannot be reused.`
@@ -1396,14 +1645,9 @@ export function createTeamDispatchTool(
               };
             }
 
-            if (
-              usableSnap.status === "running" ||
-              usableSnap.status === "initializing"
-            ) {
+            if (hasActiveTurn(usableSnap)) {
               return {
-                text: zh
-                  ? `子会话 ${targetId} 当前仍在运行中；请先等待本轮回传结果到达后再派发下一项任务，避免吞掉前轮汇报。`
-                  : `Subagent ${targetId} is still running its current turn; wait for its completion report before sending the next task.`,
+                text: `Subagent ${targetId} is still running its current turn; wait for its completion report before sending the next task.`,
                 isError: true,
               };
             }
@@ -1421,26 +1665,25 @@ export function createTeamDispatchTool(
             }
 
             const resumedFromClosed = usableSnap.status === "closed";
-
+            // Preserve the follow-up scope verbatim, especially for R2.
             try {
-              await targetRef.send(args.prompt, {
-                activeTurnBehavior: "queue",
-              });
+              if (!(await sendFromAgent(targetRef, args.prompt, caller.id))) {
+                return {
+                  text: "Subagent unavailable. Wait for its current turn to finish.",
+                  isError: true,
+                };
+              }
             } catch (err) {
               const detail = err instanceof Error ? err.message : String(err);
               return {
                 text: resumedFromClosed
-                  ? zh
-                    ? `恢复已关闭子会话 \`${targetId}\` 失败：${detail}。可省略 \`agentId\` 新建会话继续。`
-                    : `Failed to resume closed subagent \`${targetId}\`: ${detail}. Omit \`agentId\` to create a fresh subagent if needed.`
+                  ? `Failed to resume closed subagent \`${targetId}\`: ${detail}. Omit \`agentId\` to create a fresh subagent if needed.`
                   : detail,
                 isError: true,
               };
             }
             return {
-              text: zh
-                ? `已${resumedFromClosed ? "恢复并" : ""}向 ${args.role} 子会话 \`${targetId}\` 发送任务。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
-                : `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
               structuredContent: {
                 agentId: targetId,
                 role: args.role,
@@ -1451,56 +1694,39 @@ export function createTeamDispatchTool(
           }
 
           // 2. Create new role subagent in the current workspace
-          const savedDir =
-            liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] &&
-            typeof liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] === "object" &&
-            !Array.isArray(liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY])
-              ? (liveCallerMeta[TEAM_DIRECTIVES_METADATA_KEY] as Record<
-                  string,
-                  unknown
-                >)
-              : {};
-          const savedTeamOverride =
-            typeof savedDir.teamOverride === "string"
-              ? savedDir.teamOverride
-              : undefined;
-
           const { providers } = await readProviderCatalog(paseo, cwd);
-          const { config } = loadAndUpgradeConfig();
-          const eff = resolveEffectiveTeam(config, cwd, {
-            teamOverride: args.preset ?? savedTeamOverride,
+          const eff = resolveEffectiveTeam(loadAndUpgradeConfig().config, cwd, {
+            teamOverride:
+              args.preset ?? savedTaskDirectives(liveCallerMeta)?.teamOverride,
           });
-          const unset = unsetRoles(eff.preset, lang);
+          const rosterTool = formatPaseoToolName(
+            "paseo_team_roster",
+            caller.provider,
+          );
+          const unset = unsetRoles(eff.preset, "en");
           if (unset.length > 0) {
             return {
-              text: zh
-                ? `预设「${eff.teamName}」还有角色未选择模型：${unset.join("、")}。请先让用户在团队配置中选好模型。`
-                : `Preset "${eff.teamName}" has unset role models: ${unset.join(", ")}. Ask the user to configure them in Team settings first.`,
+              text: `Preset "${eff.teamName}" has unset role models: ${unset.join(", ")}. Ask the user to configure them in Team settings first, or call \`${rosterTool}\` with \`section="roster"\` to refresh the active preset roster.`,
               isError: true,
             };
           }
 
-          let spec: RoleModelSpec;
-          let slotIndex: number | undefined;
-          if (args.role === "developer") {
-            spec = eff.preset.developer;
-          } else if (args.role === "expert") {
-            spec = eff.preset.expert;
-          } else if (args.role === "plan-reviewer") {
-            const list = eff.preset.planReviewers;
-            slotIndex = Math.max(
-              0,
-              Math.min(list.length - 1, (args.slot ?? 1) - 1),
-            );
-            spec = list[slotIndex];
-          } else {
-            const list = eff.preset.codeReviewers;
-            slotIndex = Math.max(
-              0,
-              Math.min(list.length - 1, (args.slot ?? 1) - 1),
-            );
-            spec = list[slotIndex];
+          const seats =
+            args.role === "plan-reviewer"
+              ? eff.preset.planReviewers
+              : args.role === "code-reviewer"
+                ? eff.preset.codeReviewers
+                : undefined;
+          if (seats && args.slot !== undefined && args.slot > seats.length) {
+            return {
+              text: `Preset "${eff.teamName}" only configures ${seats.length} ${args.role} seat(s), so \`slot=${args.slot}\` is out of range. Call \`${rosterTool}\` with \`section="roster"\` to refresh the active preset roster.`,
+              isError: true,
+            };
           }
+          const slotIndex = seats
+            ? Math.min(seats.length - 1, (args.slot ?? 1) - 1)
+            : undefined;
+          const spec = memberSpec(eff.preset, args.role, slotIndex ?? 0);
 
           let usageResponse: unknown = null;
           if (typeof paseo.providers?.listUsage === "function") {
@@ -1531,11 +1757,15 @@ export function createTeamDispatchTool(
               ? trimmedScope
                 ? `Developer (${trimmedScope})`
                 : "Developer"
-              : args.role === "expert"
-                ? "Expert"
-                : args.role === "plan-reviewer"
-                  ? `Plan Reviewer #${(slotIndex ?? 0) + 1}`
-                  : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
+              : args.role === "devops"
+                ? trimmedScope
+                  ? `DevOps (${trimmedScope})`
+                  : "DevOps"
+                : args.role === "expert"
+                  ? "Expert"
+                  : args.role === "plan-reviewer"
+                    ? `Plan Reviewer #${(slotIndex ?? 0) + 1}`
+                    : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
           const resolvedTitle = args.title?.trim() || defaultTitle;
 
           const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
@@ -1553,8 +1783,15 @@ export function createTeamDispatchTool(
             metadata: {
               [TEAM_SUBAGENT_METADATA_KEY]: true,
               [TEAM_DISPATCHED_METADATA_KEY]: true,
+              ...(args.preset
+                ? {
+                    [TEAM_DIRECTIVES_METADATA_KEY]: {
+                      teamOverride: eff.teamName,
+                    },
+                  }
+                : {}),
             } as unknown as Record<string, never>,
-            prompt: args.prompt,
+            prompt: withMemberFocus(args.prompt, spec.focus),
           };
 
           const createdHandle =
@@ -1568,9 +1805,7 @@ export function createTeamDispatchTool(
                 });
 
           return {
-            text: zh
-              ? `已派发 ${resolvedTitle}（\`${createdHandle.id}\` · \`${launch.providerArg}\`）。请立即结束本轮，等待 \`[Team 子会话回传]\` 通知，不要轮询。`
-              : `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
             structuredContent: {
               agentId: createdHandle.id,
               role: args.role,
@@ -1609,6 +1844,7 @@ export function inferTeamRole(options: {
     .toLowerCase();
   if (
     explicit === "developer" ||
+    explicit === "devops" ||
     explicit === "expert" ||
     explicit === "plan-reviewer" ||
     explicit === "code-reviewer"
@@ -1625,6 +1861,14 @@ export function inferTeamRole(options: {
     ).test(title)
   ) {
     return "developer";
+  }
+  if (
+    new RegExp(
+      `^(?:\\[(?:DevOps|运维(?:部署)?)${ROLE_SLOT_SUFFIX}\\]|(?:DevOps|运维(?:部署)?)${ROLE_SLOT_SUFFIX}(?:\\s*[:：\\-–—·/(]|$))`,
+      "i",
+    ).test(title)
+  ) {
+    return "devops";
   }
   if (
     new RegExp(
@@ -1930,6 +2174,8 @@ function roleDisplayLabel(
       return `${zh ? "方案审查" : "Plan Reviewer"} #${slotIndex + 1}`;
     case "developer":
       return (zh ? "开发者" : "Developer") + suffix;
+    case "devops":
+      return (zh ? "运维部署" : "DevOps") + suffix;
     case "code-reviewer":
       return `${zh ? "代码审查" : "Code Reviewer"} #${slotIndex + 1}`;
     case "subagent":
@@ -2030,7 +2276,7 @@ function layerTitleForRole(
       : "";
   const seqSuffix = stageIndex > 1 ? ` · #${stageIndex}` : "";
   const parallelSuffix =
-    role === "developer" && parallelCount > 1
+    (role === "developer" || role === "devops") && parallelCount > 1
       ? UI_TEXT[lang].parallelLayerSuffix(parallelCount)
       : "";
   switch (role) {
@@ -2044,6 +2290,8 @@ function layerTitleForRole(
       return (
         (zh ? "开发实现" : "Development") + devStageSuffix + parallelSuffix
       );
+    case "devops":
+      return (zh ? "运维部署" : "DevOps") + seqSuffix + parallelSuffix;
     case "code-reviewer":
       return (zh ? "代码审查" : "Code Review") + roundSuffix;
     case "subagent":
@@ -2185,6 +2433,7 @@ export function buildAgentTree(
   // - Never pull a later sequential wave backward across intermediate review/expert stages.
   const roleLayerCounts = new Map<AgentRoleDto, number>();
   let devWaveIndex = 0;
+  let devopsStageIndex = 0;
   let expertStageIndex = 0;
   let codeReviewRoundInWave = 0;
   let planReviewRoundInStage = 0;
@@ -2219,6 +2468,9 @@ export function buildAgentTree(
       codeReviewRoundInWave = 0;
       planReviewRoundInStage = 0;
       displayStageIndex = devWaveIndex;
+    } else if (wave.role === "devops") {
+      devopsStageIndex += 1;
+      displayStageIndex = devopsStageIndex;
     } else if (wave.role === "expert") {
       expertStageIndex += 1;
       planReviewRoundInStage = 0;

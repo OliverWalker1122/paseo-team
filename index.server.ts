@@ -7,8 +7,8 @@ import {
   hasTeamSlashPrefix,
   relayCoordinatorRpc,
   saveConfigRpc,
+  setConversationPresetRpc,
   startTeamTaskRpc,
-  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -17,7 +17,6 @@ import {
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
-import { detectPromptLanguage, type UiLanguage } from "./shared/i18n.ts";
 import { saveConfig } from "./server/config-store.ts";
 import { CoordinatorFailoverManager } from "./server/failover.ts";
 import {
@@ -34,6 +33,8 @@ import {
   parseAgentEntriesToMap,
   parseInlineTaskDirectives,
   resolveTeamGuideForCwd,
+  savedTaskDirectives,
+  setConversationPreset,
   startTeamTask,
   subscribeConfigChanges,
   toLiveAgentRecord,
@@ -43,6 +44,7 @@ import {
   buildCoordinatorSubagentPermissionNotice,
   buildCoordinatorSubagentQuestionNotice,
   buildDeveloperPrompt,
+  buildDevopsPrompt,
   buildExpertPrompt,
   buildReviewerPrompt,
   buildSupersededCoordinatorNotice,
@@ -552,17 +554,31 @@ export default function contribute(
     return buildConfigBundle(paseo, cwd);
   });
 
-  server.handle(saveConfigRpc, async ({ config, cwd }, { paseo }) => {
-    saveConfig(config);
-    notifyConfigChanges();
-    return buildConfigBundle(paseo, cwd);
-  });
+  server.handle(
+    saveConfigRpc,
+    async ({ config, cwd, expectedRevision }, { paseo }) => {
+      const saved = saveConfig(config, undefined, expectedRevision);
+      notifyConfigChanges();
+      return buildConfigBundle(paseo, cwd, saved);
+    },
+  );
 
   server.handle(startTeamTaskRpc, async (input, { paseo }) => {
-    return startTeamTask(paseo, {
-      ...input,
-      providerCooldowns: failover.getProviderCooldowns(),
-    });
+    return failover.runInCoordinatorLock(paseo, { id: input.agentId }, () =>
+      startTeamTask(paseo, {
+        ...input,
+        providerCooldowns: failover.getProviderCooldowns(),
+      }),
+    );
+  });
+
+  server.handle(setConversationPresetRpc, async (input, { paseo }) => {
+    return failover.runInCoordinatorLock(paseo, { id: input.agentId }, () =>
+      setConversationPreset(paseo, input, {
+        resolveSupersededTarget: (client, agentId, metaHint) =>
+          failover.resolveSupersededTarget(client, agentId, metaHint),
+      }),
+    );
   });
 
   server.handle(handoffCoordinatorRpc, async (input, { paseo }) => {
@@ -778,8 +794,7 @@ export default function contribute(
           request.metadata as Record<string, unknown> | undefined,
         );
         if (handedOffTo) {
-          const lang = detectPromptLanguage(request.title ?? "", "en");
-          const notice = buildSupersededCoordinatorNotice(handedOffTo, lang);
+          const notice = buildSupersededCoordinatorNotice(handedOffTo);
           const existingPrompts = request.appendSystemPrompt ?? [];
           const hasTools = (request.tools ?? []).length > 0;
           if (existingPrompts.includes(notice) && !hasTools) {
@@ -883,29 +898,22 @@ export default function contribute(
                 .catch(() => {});
             }
           }
-          let lang: UiLanguage = detectPromptLanguage(
-            request.title ?? "",
-            "en",
-          );
-          if (lang !== "zh" && parentAgentId) {
-            const parentSnap = await loadParentSnap();
-            if (detectPromptLanguage(parentSnap?.title ?? "", "en") === "zh") {
-              lang = "zh";
-            }
-          }
           const prompt =
             subagentRole === "developer"
-              ? buildDeveloperPrompt(lang)
-              : subagentRole === "expert"
-                ? buildExpertPrompt(lang)
-                : buildReviewerPrompt({
-                    stage: subagentRole === "plan-reviewer" ? "plan" : "code",
-                    lang,
-                  });
+              ? buildDeveloperPrompt()
+              : subagentRole === "devops"
+                ? buildDevopsPrompt()
+                : subagentRole === "expert"
+                  ? buildExpertPrompt()
+                  : buildReviewerPrompt({
+                      stage: subagentRole === "plan-reviewer" ? "plan" : "code",
+                    });
           return {
             ...request,
             tools: [],
-            appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
+            appendSystemPrompt: request.appendSystemPrompt?.includes(prompt)
+              ? request.appendSystemPrompt
+              : [...(request.appendSystemPrompt ?? []), prompt],
           };
         }
 
@@ -935,7 +943,7 @@ export default function contribute(
           (t) => t.name === "paseo_team_dispatch",
         );
         const existingPrompts = request.appendSystemPrompt ?? [];
-        const promptsToAppend: string[] = [];
+        let guide = buildCoordinatorRosterHint(request.provider);
 
         if (teamEnabled && request.cwd) {
           if (request.metadata?.[TEAM_ENABLED_METADATA_KEY] !== true) {
@@ -947,90 +955,25 @@ export default function contribute(
             }
           }
           const parsed = parseInlineTaskDirectives(request.title ?? "");
-          const rawSavedDir = request.metadata?.[TEAM_DIRECTIVES_METADATA_KEY];
-          const savedDir =
-            rawSavedDir &&
-            typeof rawSavedDir === "object" &&
-            !Array.isArray(rawSavedDir)
-              ? (rawSavedDir as Record<string, unknown>)
-              : {};
-          const teamOverride =
-            parsed.teamOverride ??
-            (typeof savedDir.teamOverride === "string"
-              ? savedDir.teamOverride
-              : undefined);
-          const useExpert: boolean | undefined =
-            parsed.useExpert ??
-            (typeof savedDir.useExpert === "boolean"
-              ? savedDir.useExpert
-              : undefined);
-          const requireReview =
-            parsed.requireReview ??
-            (savedDir.requireReview === true ? true : undefined);
-          const requirePlanReview =
-            parsed.requirePlanReview ??
-            (savedDir.requirePlanReview === true ? true : undefined);
-          const skipReview =
-            parsed.skipReview ??
-            (savedDir.skipReview === true ? true : undefined);
-          const codeReviewerCount =
-            parsed.codeReviewerCount ??
-            (savedDir.codeReviewerCount === "all" ||
-            typeof savedDir.codeReviewerCount === "number"
-              ? savedDir.codeReviewerCount
-              : undefined);
-          const planReviewerCount =
-            parsed.planReviewerCount ??
-            (savedDir.planReviewerCount === "all" ||
-            typeof savedDir.planReviewerCount === "number"
-              ? savedDir.planReviewerCount
-              : undefined);
-          const parallelDevelopers =
-            parsed.parallelDevelopers ??
-            (typeof savedDir.parallelDevelopers === "boolean" ||
-            typeof savedDir.parallelDevelopers === "number"
-              ? savedDir.parallelDevelopers
-              : undefined);
-
-          const lang = detectPromptLanguage(
-            parsed.goal || request.title || "",
-            "en",
-          );
-          const rosterHint = buildCoordinatorRosterHint(request.provider);
+          const directives = savedTaskDirectives(request.metadata) ?? parsed;
           try {
             const resolved = await resolveTeamGuideForCwd(paseo, request.cwd, {
-              teamOverride,
-              useExpert,
-              requireReview,
-              requirePlanReview,
-              skipReview,
-              codeReviewerCount,
-              planReviewerCount,
-              parallelDevelopers,
+              ...directives,
               provider: request.provider,
               // Keep appendSystemPrompt prefix 100% static across reopens;
               // live quota failover still runs dynamically inside paseo_team_dispatch.
               includeLiveQuotaStatus: false,
-              lang,
             });
-            if (!existingPrompts.includes(resolved.guide)) {
-              promptsToAppend.push(resolved.guide);
-            }
+            guide = resolved.guide;
           } catch {
-            if (!existingPrompts.includes(rosterHint)) {
-              promptsToAppend.push(rosterHint);
-            }
-          }
-        } else {
-          const rosterHint = buildCoordinatorRosterHint(request.provider);
-          if (!existingPrompts.includes(rosterHint)) {
-            promptsToAppend.push(rosterHint);
+            // Retain the activation hint when the preset cannot be resolved.
           }
         }
 
-        if (hasRosterTool && hasDispatchTool && promptsToAppend.length === 0) {
-          return undefined;
-        }
+        // The SDK scopes appended instructions to this open.
+        const prompts = [...existingPrompts];
+        if (!prompts.includes(guide)) prompts.push(guide);
+        else if (hasRosterTool && hasDispatchTool) return undefined;
         const nextTools = [
           ...existingTools,
           ...(hasRosterTool ? [] : [rosterTool]),
@@ -1038,11 +981,7 @@ export default function contribute(
         ];
         return {
           ...request,
-          ...(promptsToAppend.length > 0
-            ? {
-                appendSystemPrompt: [...existingPrompts, ...promptsToAppend],
-              }
-            : {}),
+          appendSystemPrompt: prompts,
           tools: nextTools,
         };
       } catch (err) {
@@ -1148,10 +1087,6 @@ export default function contribute(
                 labels: childSnap.labels,
                 title: childSnap.title ?? agent.title,
               }) ?? "subagent";
-            const lang = detectPromptLanguage(
-              `${coordSnap.title ?? ""} ${childSnap.title ?? agent.title ?? ""}`,
-              "en",
-            );
             const rawInputJson = redactSensitiveText(
               JSON.stringify(
                 (request as { input?: unknown }).input ?? {},
@@ -1166,12 +1101,14 @@ export default function contribute(
               requestId: request.id,
               inputJson: rawInputJson,
               coordinatorProvider: coordSnap.provider,
-              lang,
             });
-            await paseo.agents.ref(activeCoordId).send(notice, {
-              activeTurnBehavior: "queue",
-              messageId: `paseo-team:${questionKey}`,
-            });
+            await failover.notifyCoordinator(
+              paseo,
+              activeCoordId,
+              agent.id,
+              notice,
+              `paseo-team:${questionKey}`,
+            );
             notifiedPermissions.add(questionKey);
             if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
               const first = notifiedPermissions.values().next().value;
@@ -1495,20 +1432,20 @@ export default function contribute(
                       labels: snap.labels,
                       title: snap.title ?? agent.title,
                     }) ?? "subagent";
-                  const lang = detectPromptLanguage(
-                    `${coordSnap.title ?? ""} ${snap.title ?? agent.title ?? ""}`,
-                    "en",
-                  );
                   const notice = buildCoordinatorSubagentPermissionNotice({
                     role,
                     agentId: agent.id,
                     title: snap.title ?? agent.title ?? role,
                     toolName,
-                    lang,
                   });
-                  await paseo.agents
-                    .ref(activeCoordId)
-                    .send(notice, { activeTurnBehavior: "queue" })
+                  await failover
+                    .notifyCoordinator(
+                      paseo,
+                      activeCoordId,
+                      agent.id,
+                      notice,
+                      `paseo-team:permission:${permKey}`,
+                    )
                     .catch(() => {});
                 })();
               }, permissionNotifyDelayMs);

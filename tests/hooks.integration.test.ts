@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { offlineClient, type SentMessage } from "./offline-client.ts";
 import contribute, {
   extractToolName,
   isAutoAllowedTeamPermission,
@@ -21,6 +22,7 @@ import {
   handoffCoordinatorRpc,
   relayCoordinatorRpc,
   saveConfigRpc,
+  setConversationPresetRpc,
   startTeamTaskRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
@@ -75,7 +77,19 @@ function createServerHarness(
 
   const hooks = new Map<string, HookHandler>();
   const rpcs = new Map<string, RpcHandler>();
-  const sentMessages: Array<{ agentId: string; text: string }> = [];
+  const sentMessages: SentMessage[] = [];
+  const timelines = new Map<string, Array<{ item: Record<string, unknown> }>>();
+  const createdAgents: Array<{
+    id: string;
+    workspaceId?: string;
+    options: Record<string, unknown>;
+  }> = [];
+  let createdSeq = 0;
+  const sdk = offlineClient(sentMessages, {
+    timeline: (id) => ({
+      entries: timelines.get(id) ?? [],
+    }),
+  });
   const permissionResponses: Array<{
     agentId: string;
     requestId: string;
@@ -194,8 +208,12 @@ function createServerHarness(
               };
             }
           },
-          async send(text: string) {
-            sentMessages.push({ agentId, text });
+          send: sdk.agents.ref(agentId).send,
+          timeline: {
+            refetch: sdk.agents.ref(agentId).timeline.refetch,
+            async append() {
+              return { seq: 1, epoch: "e1" };
+            },
           },
           async respondToPermission(opts: {
             requestId: string;
@@ -208,6 +226,41 @@ function createServerHarness(
                 ? { behavior: opts.response.behavior }
                 : {}),
             });
+          },
+        };
+      },
+    },
+    workspaces: {
+      ref(workspaceId: string) {
+        return {
+          agents: {
+            async create(options: Record<string, unknown>) {
+              createdSeq += 1;
+              const id = `created-${createdSeq}`;
+              createdAgents.push({ id, workspaceId, options });
+              const cfg = (options.config ?? {}) as Record<string, unknown>;
+              const fullProvider = String(cfg.provider ?? "claude/opus");
+              const [provider, model] = fullProvider.includes("/")
+                ? fullProvider.split("/", 2)
+                : [fullProvider, null];
+              agentDirectory.set(id, {
+                id,
+                workspaceId,
+                cwd: workspaceDir,
+                provider,
+                model,
+                title: String(options.title ?? ""),
+                status: "idle",
+                labels: (options.labels ?? {}) as Record<string, string>,
+                metadata: {
+                  ...((options.metadata as Record<string, unknown>) ?? {}),
+                },
+              });
+              return {
+                id,
+                send: sdk.agents.ref(id).send,
+              };
+            },
           },
         };
       },
@@ -238,6 +291,8 @@ function createServerHarness(
     hooks,
     rpcs,
     sentMessages,
+    timelines,
+    createdAgents,
     permissionResponses,
     agentDirectory,
     paseo: paseoMock,
@@ -393,10 +448,38 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(toggleOut.appendSystemPrompt[0], /Paseo Team 团队模式协议/);
+  assert.match(toggleOut.appendSystemPrompt[0], /# Paseo Team Mode Protocol/);
+  assert.match(
+    toggleOut.appendSystemPrompt[0],
+    /Always reply to the user in the user's language\./,
+  );
   assert.match(toggleOut.appendSystemPrompt[0], /antigravity\/gemini-4-neon/);
   assert.match(toggleOut.appendSystemPrompt[0], /claude\/claude-opus-5-5/);
   assert.match(toggleOut.appendSystemPrompt[0], /codex\/gpt-6\.2-astra/);
+
+  // DevOps subagent gets the pure English DevOps guide and ZERO custom tools
+  const devopsOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      ...baseReq,
+      agentId: "ops-sub-1",
+      provider: "codex",
+      title: "DevOps (staging)",
+      labels: {
+        "paseo.parent-agent-id": "nw-team-1",
+        [TEAM_ROLE_LABEL_KEY]: "devops",
+      },
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+    },
+  })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
+  assert.match(devopsOpen.appendSystemPrompt[0], /# Paseo Team DevOps Guide/);
+  assert.match(
+    devopsOpen.appendSystemPrompt[0],
+    /Never modify repository product source code/,
+  );
+  assert.deepEqual(devopsOpen.tools, []);
 
   // 4. Same-workspace non-team subagents stay untouched (even if titled "Developer:" or "Advisor:"!),
   //    while cross-workspace root spawns get the roster tool.
@@ -495,7 +578,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(devOut.appendSystemPrompt[0], /Developer 指引/);
+  assert.match(devOut.appendSystemPrompt[0], /# Paseo Team Developer Guide/);
   assert.deepEqual(devOut.tools, []);
   assert.equal(
     (h.agentDirectory.get("sub-dev")?.metadata as Record<string, unknown>)[
@@ -505,7 +588,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   );
 
   // Title-prefix fallback STILL works when the parent session IS an active Team chat,
-  // and inherits Chinese prompt language from the Chinese parent session even with an English subagent title!
+  // and always injects the pure English role guide.
   h.agentDirectory.set("sub-title-dev", { id: "sub-title-dev", metadata: {} });
   const titleDevOut = (await h.invokeHook("agent.open.before", {
     request: {
@@ -517,7 +600,10 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(titleDevOut.appendSystemPrompt[0], /Developer 指引/);
+  assert.match(
+    titleDevOut.appendSystemPrompt[0],
+    /# Paseo Team Developer Guide/,
+  );
 
   h.agentDirectory.set("en-team-1", {
     id: "en-team-1",
@@ -709,7 +795,10 @@ test("agent.permission.before auto-allows plugin dispatch/roster & read-only too
       mcpServers: {},
     },
   })) as { appendSystemPrompt: string[] };
-  assert.match(backupOpen.appendSystemPrompt[0], /免审/);
+  assert.match(
+    backupOpen.appendSystemPrompt[0],
+    /User explicitly waived review for this task/,
+  );
 
   const backupDirectivesOpen = (await h.invokeHook("agent.open.before", {
     request: {
@@ -742,7 +831,7 @@ test("agent.permission.before auto-allows plugin dispatch/roster & read-only too
   );
   assert.match(
     backupDirectivesOpen.appendSystemPrompt[0],
-    /2 路并行 Developer[\s\S]*共享 `group`/,
+    /2 parallel Developers[\s\S]*shared `group`/,
   );
   assert.doesNotMatch(
     backupDirectivesOpen.appendSystemPrompt[0],
@@ -1051,7 +1140,9 @@ test("Team subagents are auto-denied stray Paseo management tools and trigger co
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(h.sentMessages.length, 1);
   assert.equal(h.sentMessages[0].agentId, "coord-main");
-  assert.match(h.sentMessages[0].text, /\[Team 子会话等待授权\]/);
+  assert.match(h.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
+  assert.equal(h.sentMessages[0].options.sourceAgentId, "sub-stuck");
+  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "queue");
   assert.match(h.sentMessages[0].text, /sub-stuck/);
   assert.match(h.sentMessages[0].text, /bash/);
 
@@ -1164,7 +1255,9 @@ test("subagent question events route to active coordinator and scoped respond_to
   });
   assert.equal(h.sentMessages.length, 1);
   assert.equal(h.sentMessages[0].agentId, "coord-q");
-  assert.match(h.sentMessages[0].text, /\[Team 子会话提问\]/);
+  assert.match(h.sentMessages[0].text, /\[Team Subagent Question\]/);
+  assert.equal(h.sentMessages[0].options.sourceAgentId, "dev-q");
+  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "queue");
   assert.match(h.sentMessages[0].text, /perm-q-1/);
   assert.match(h.sentMessages[0].text, /mcp_paseo_respond_to_permission/);
 
@@ -1333,7 +1426,7 @@ test("subagent question events route to active coordinator and scoped respond_to
   assert.equal(relayRes.status, "started");
   assert.match(
     h.sentMessages.at(-1)?.text ?? "",
-    /\[Team 换新主控交接清单请求\]/,
+    /\[Team Fresh Coordinator Handoff Request\]/,
   );
 
   const beforeDeny = h.permissionResponses.length;
@@ -1359,4 +1452,207 @@ test("subagent question events route to active coordinator and scoped respond_to
   });
   assert.equal(h.permissionResponses.length, beforeDeny + 1);
   assert.equal(h.permissionResponses[beforeDeny].behavior, "deny");
+});
+
+test("config RPC revisions reject a stale editor and each open gets the current guide once", async (t) => {
+  const h = createServerHarness(t);
+  const cwd = h.workspaceDir;
+  const load = async () =>
+    (await h.invokeRpc(getConfigBundleRpc.name, { cwd })) as {
+      revision: string;
+    };
+  const initial = await load();
+  const save = async (expectedRevision: string, focus: string) =>
+    (await h.invokeRpc(saveConfigRpc.name, {
+      cwd,
+      expectedRevision,
+      config: {
+        schemaVersion: 5,
+        default: "A",
+        projects: {},
+        teams: {
+          A: { ...samplePreset, coordinatorFocus: focus },
+          B: { ...samplePreset, coordinatorFocus: "alternative" },
+        },
+      },
+    })) as { revision: string };
+  const first = await save(initial.revision, "alpha");
+  assert.match(first.revision, /^[a-f0-9]{64}$/);
+  assert.equal((await load()).revision, first.revision);
+  const open = async (appendSystemPrompt: string[], teamOverride = "A") => {
+    const result = (await h.invokeHook("agent.open.before", {
+      request: {
+        agentId: "coord",
+        cwd,
+        workspaceId: "work",
+        provider: "claude",
+        purpose: "interactive",
+        reason: "resume",
+        title: "Review",
+        labels: {},
+        metadata: {
+          [TEAM_ENABLED_METADATA_KEY]: true,
+          [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride },
+        },
+        appendSystemPrompt,
+        tools: [],
+      },
+    })) as { appendSystemPrompt: string[] };
+    return result.appendSystemPrompt;
+  };
+  const [guide] = await open([]);
+  assert.match(guide, /Focus: "alpha"/);
+  const external = guide + "\nexternal";
+  const updated = await save(first.revision, "second");
+  await assert.rejects(save(first.revision, "stale"), /changed/);
+  assert.equal((await load()).revision, updated.revision);
+  const reopened = await open([external]);
+  assert.deepEqual(reopened, [external, guide.replace('"alpha"', '"second"')]);
+  assert.deepEqual(await open(reopened), reopened);
+  const switched = await open([external], "B");
+  assert.equal(switched.length, 2);
+  assert.equal(switched[0], external);
+  assert.match(switched[1], /Active Preset: `B`[\s\S]*Focus: "alternative"/);
+  assert.doesNotMatch(switched[1], /second|alpha/);
+});
+
+test("setConversationPresetRpc switches preset with zero turns and Fresh coordinator relay inherits the new teamOverride", async (t) => {
+  const h = createServerHarness(t);
+  const cwd = h.workspaceDir;
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: samplePreset,
+      Astra63: {
+        developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+        expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5", thinking: "high" }],
+        coordinatorFocus: "Astra preset focus",
+      },
+    },
+  });
+
+  h.agentDirectory.set("coord-pin", {
+    id: "coord-pin",
+    workspaceId: "wks_pin",
+    cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    currentModeId: "auto",
+    thinkingOptionId: "xhigh",
+    title: "核心重构任务",
+    status: "idle",
+    labels: {},
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_DIRECTIVES_METADATA_KEY]: {
+        requireReview: true,
+        codeReviewerCount: 2,
+      },
+    },
+  });
+
+  // 1. Switch conversation preset via RPC: 0 messages sent, other directives preserved
+  const setRes = (await h.invokeRpc(setConversationPresetRpc.name, {
+    agentId: "coord-pin",
+    cwd,
+    preset: "Astra63",
+    language: "zh",
+  })) as {
+    agentId: string;
+    effectiveTeamName: string;
+    overrideTeamName: string | null;
+    unsetRoles: string[];
+  };
+  assert.deepEqual(setRes, {
+    agentId: "coord-pin",
+    effectiveTeamName: "Astra63",
+    overrideTeamName: "Astra63",
+    unsetRoles: [],
+  });
+  assert.equal(h.sentMessages.length, 0);
+  assert.deepEqual(
+    (h.agentDirectory.get("coord-pin")!.metadata as Record<string, unknown>)[
+      TEAM_DIRECTIVES_METADATA_KEY
+    ],
+    {
+      requireReview: true,
+      codeReviewerCount: 2,
+      teamOverride: "Astra63",
+    },
+  );
+
+  // 2. Trigger Fresh Coordinator relay; once checklist completes, new coordinator inherits Astra63
+  const relayRes = (await h.invokeRpc(relayCoordinatorRpc.name, {
+    agentId: "coord-pin",
+    language: "zh",
+  })) as { fromAgentId: string; status: string };
+  assert.equal(relayRes.status, "started");
+  assert.equal(h.sentMessages.length, 1);
+
+  h.timelines.set("coord-pin", [
+    { item: { type: "user_message", text: h.sentMessages[0].text } },
+    {
+      item: {
+        type: "assistant_message",
+        text: "1. 目标：继续核心重构。\n2. 状态：已切换至 Astra63 预设。",
+      },
+    },
+  ]);
+
+  await h.invokeHook("agent.turn.after", {
+    agent: h.agentDirectory.get("coord-pin")!,
+    turnId: "turn-fresh-checklist",
+    outcome: { kind: "completed" },
+  });
+
+  assert.equal(h.createdAgents.length, 1);
+  const freshAgentId = h.createdAgents[0].id;
+  const freshMeta = h.agentDirectory.get(freshAgentId)!.metadata as Record<
+    string,
+    unknown
+  >;
+  assert.deepEqual(freshMeta[TEAM_DIRECTIVES_METADATA_KEY], {
+    requireReview: true,
+    codeReviewerCount: 2,
+    teamOverride: "Astra63",
+  });
+
+  // 3. New coordinator's agent.open.before resolves Astra63 automatically
+  const openRes = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: freshAgentId,
+      cwd,
+      workspaceId: "wks_pin",
+      provider: "antigravity",
+      purpose: "interactive",
+      reason: "create",
+      title: "核心重构任务 (新主控)",
+      labels: {},
+      metadata: freshMeta,
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(openRes.appendSystemPrompt[0], /Active Preset: `Astra63`/);
+  assert.match(openRes.appendSystemPrompt[0], /Astra preset focus/);
+  assert.match(openRes.appendSystemPrompt[0], /codex\/gpt-6\.2-astra/);
+
+  // 4. Superseded old coordinator is now blocked from changing preset
+  await assert.rejects(
+    async () => {
+      await h.invokeRpc(setConversationPresetRpc.name, {
+        agentId: "coord-pin",
+        cwd,
+        preset: "Standard",
+        language: "zh",
+      });
+    },
+    new RegExp(`已交接给 ${freshAgentId}`),
+  );
 });
