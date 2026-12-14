@@ -27,6 +27,7 @@ import {
 import {
   AgentTreeSnapshotSchema,
   ConfigBundleSchema,
+  listHistoryTreesRpc,
   getConfigBundleRpc,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
@@ -36,7 +37,8 @@ import { UI_TEXT } from "../shared/i18n.ts";
 const sandbox = createUiSandbox({ defaultHovered: false });
 // The sandbox registers Node hooks for TSX and the virtual host before import.
 const { createElement } = await import("react");
-const { TeamConfigView } = await import("../client/TeamConfigScreen.tsx");
+const { TeamConfigView, SettingsTeamConfigSurface } =
+  await import("../client/TeamConfigScreen.tsx");
 const { ConversationTeamScreen, GlobalTeamGraphScreen } =
   await import("../client/TeamGraphPanel.tsx");
 const { createPresetSwitcherPopover } =
@@ -153,18 +155,18 @@ const scenes = [
   [
     "13-center-running-dark-zh",
     1280,
-    ["当前 (2)", "历史 (2)", "代码审查 #1", "发布前检查"],
+    ["当前 (2)", "历史", "代码审查 #1", "发布前检查"],
     [3],
   ],
   [
     "14-center-history-light-zh",
     1280,
-    ["历史 (2)", "导出审计记录", "修复分页边界"],
+    ["历史 (24)", "导出审计记录", "修复分页边界", "已归档", "加载更多"],
   ],
   [
     "15-center-empty-dark-en",
     1280,
-    ["No team sessions are running", "View history (2)"],
+    ["No team sessions are running", "View history"],
   ],
   [
     "16-popover-preset-dark-zh",
@@ -194,6 +196,11 @@ const scenes = [
       "→",
       "打开新主控",
     ],
+  ],
+  [
+    "19-center-history-dark-en",
+    1280,
+    ["History (24)", "Archived", "Load more", "Export audit log"],
   ],
 ].map(([name, width, mustContainText, rows]) => {
   const [id, kind] = name.split("-");
@@ -255,6 +262,11 @@ function configBundle({ id, lang }) {
     mode: "read-only",
   };
   const second = { model: "gemini/pro", thinking: "medium", mode: "read-only" };
+  if (id === "01" || id === "02")
+    Object.assign(second, {
+      model: "antigravity/gemini-4-carbon",
+      mode: "auto-review",
+    });
   const preset = {
     coordinatorFocus: zh
       ? "交付范围与回滚条件"
@@ -304,6 +316,19 @@ function configBundle({ id, lang }) {
     },
     effectiveTeamName: "Team",
     providers: [
+      ...(id === "01" || id === "02"
+        ? [
+            {
+              ...provider(
+                "antigravity",
+                "Antigravity",
+                ["auto-review"],
+                [["gemini-4-carbon", "Gemini 4 Carbon"]],
+              ),
+              modeOptions: [{ id: "auto-review", label: "Auto-review" }],
+            },
+          ]
+        : []),
       provider(
         "codex",
         "Codex",
@@ -501,7 +526,33 @@ async function renderScene(scene) {
     sandbox.rpcHandlers.set(getConfigBundleRpc.name, async () =>
       configBundle(scene),
     );
-    renderer.render(createElement(TeamConfigView, { theme, compact, cwd }));
+    if (id === "01")
+      renderer.render(createElement(SettingsTeamConfigSurface, props));
+    else if (id === "02")
+      renderer.render(
+        createElement(GlobalTeamGraphScreen, {
+          ...props,
+          params: { cwd, tab: "config" },
+        }),
+      );
+    else if (id === "03") {
+      renderer.render(
+        createElement(ConversationTeamScreen, {
+          ...props,
+          params: { workspaceId, agentId: "lead" },
+        }),
+      );
+      sandbox.emitSubscription(watchConversationGraphSubscription.name, {
+        workspaceId,
+        viewerAgentId: "lead",
+        rootAgentId: "lead",
+        tree: graph(scene),
+      });
+      renderer.rerender();
+      await press(t.configureTeam);
+      renderer.rerender();
+    } else
+      renderer.render(createElement(TeamConfigView, { theme, compact, cwd }));
     await flushAsync();
     renderer.rerender();
     if (id === "03")
@@ -526,22 +577,61 @@ async function renderScene(scene) {
     renderer.rerender();
     if (id === "07" || id === "12") await press(t.codeRevRoleTitle(1));
   } else if (kind === "center") {
+    const history = id === "14" || id === "19";
+    const titles =
+      lang === "zh"
+        ? [
+            "导出审计记录",
+            "修复分页边界",
+            "更新搜索索引",
+            "校验商品价格",
+            "迁移库存表",
+            "检查访问权限",
+            "补齐筛选测试",
+            "优化商品详情",
+            "同步分类目录",
+            "检查发布脚本",
+          ]
+        : [
+            "Export audit log",
+            "Fix pagination boundaries",
+            "Update search index",
+            "Validate product prices",
+            "Migrate inventory tables",
+            "Review access controls",
+            "Test catalog filters",
+            "Optimize product details",
+            "Sync categories",
+            "Check release scripts",
+          ];
+    const items = titles.map((title, i) => ({
+      ...graph(scene, "history-" + i, title, true),
+      ...(i % 3 === 1 ? { archived: true, archivedAt: timestamp } : {}),
+    }));
+    if (history)
+      sandbox.rpcHandlers.set(listHistoryTreesRpc.name, async () => ({
+        trees: items,
+        totalCount: 24,
+        truncated: false,
+        hasMore: true,
+        nextCursor: timestamp + "|history-9",
+      }));
     renderer.render(
       createElement(GlobalTeamGraphScreen, {
         ...props,
-        params: { tab: id === "14" ? "history" : "running" },
+        params: { tab: history ? "history" : "running" },
       }),
     );
     const live =
       id === "15" ? [] : [graph(scene), graph(scene, "release", "发布前检查")];
     sandbox.emitSubscription(watchActiveTreesSubscription.name, {
-      trees: [
-        ...live,
-        graph(scene, "audit", "导出审计记录", true),
-        graph(scene, "pages", "修复分页边界", true),
-      ],
+      trees: [...live, items[0], items[2]],
     });
     renderer.rerender();
+    if (history) {
+      await flushAsync();
+      renderer.rerender();
+    }
     if (id === "13") await press(live[0].title);
   } else if (kind === "popover") {
     const client = {
@@ -983,6 +1073,57 @@ function measure(scene, errors) {
     };
   });
 
+  let editorHeight = null;
+  if (scene.kind === "setup") {
+    const host = document.getElementById("scene");
+    host.style.height = "100vh";
+    const scroll = host.querySelector(".scroll");
+    editorHeight = rect(scroll).height;
+    check(
+      editorHeight > 0 &&
+        rect(scroll).bottom <= innerHeight + 1 &&
+        Math.abs(editorHeight - rect(scroll.parentElement).height) <= 1,
+      "Collapsed or overflowing editor",
+    );
+    host.style.height = "";
+  }
+  if (["01", "02"].includes(scene.id)) {
+    for (const label of ["antigravity / Gemini 4 Carbon", "Auto-review"]) {
+      const el = text.find((node) => node.textContent === label);
+      check(
+        el && el.clientWidth > 0 && el.scrollWidth <= el.clientWidth,
+        "Missing or truncated: " + label,
+      );
+    }
+  }
+  if (["13", "15"].includes(scene.id))
+    check(
+      text.some(
+        (el) =>
+          el.textContent === (scene.id === "13" ? "历史" : "View history"),
+      ),
+      "Unexpected history count before opening",
+    );
+  if (["14", "19"].includes(scene.id)) {
+    check(
+      all('[data-icon="ArrowUpRight"]').length === 10,
+      "Expected ten history rows",
+    );
+    const more = text
+      .find(
+        (el) =>
+          el.textContent === (scene.id === "14" ? "加载更多" : "Load more"),
+      )
+      ?.closest('[role="button"]');
+    check(
+      more &&
+        rect(more).width < 150 &&
+        rect(more).height < 40 &&
+        rect(more).top > rect(all('[data-icon="ArrowUpRight"]').at(-1)).bottom,
+      "Missing compact history footer",
+    );
+  }
+
   const { accent, statusDanger } = scene.theme.colors;
   const rgb = (hex) =>
     "rgb(" +
@@ -1124,6 +1265,7 @@ function measure(scene, errors) {
     scrollHeight,
     overflow,
     popoverHeight,
+    editorHeight,
     landmarks,
     contrast,
     canvasWidth,
@@ -1240,7 +1382,11 @@ async function capture(scene, chrome, tmp, out) {
   )
     throw new Error("Invalid PNG dimensions: " + captured.pixels);
   await writeFile(path.join(out, scene.file), png);
-  return { ...captured, measuredHeight: report.scrollHeight };
+  return {
+    ...captured,
+    editorHeight: report.editorHeight,
+    measuredHeight: report.scrollHeight,
+  };
 }
 
 async function main() {

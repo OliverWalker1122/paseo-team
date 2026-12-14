@@ -224,6 +224,8 @@ export const CoordinatorHandoffTimelineDataSchema = z.object({
 });
 
 export const AgentTreeSnapshotSchema = z.object({
+  archived: z.boolean().optional(),
+  archivedAt: z.string().nullable().optional(),
   rootAgentId: z.string(),
   workspaceId: z.string().nullable(),
   title: z.string(),
@@ -392,3 +394,31 @@ export const watchActiveTreesSubscription = defineSubscription({
     timestamp: z.string(),
   }),
 });
+
+export const HISTORY_PAGE_DEFAULT_LIMIT = 10;
+export const HISTORY_PAGE_MAX_LIMIT = 50;
+export const HistoryTreesPageSchema = z.object({
+  trees: z.array(AgentTreeSnapshotSchema),
+  totalCount: z.number().int().nonnegative(),
+  nextCursor: z.string().nullable(),
+  hasMore: z.boolean(),
+  truncated: z.boolean(),
+});
+export type HistoryTreesPageDto = z.infer<typeof HistoryTreesPageSchema>;
+export const listHistoryTreesRpc = defineRpc({
+  name: "paseo_team.history.list",
+  input: z.object({
+    language: UiLanguageSchema.optional(),
+    cursor: z.string().optional(),
+    limit: z.number().int().min(1).max(HISTORY_PAGE_MAX_LIMIT).optional(),
+  }),
+  output: HistoryTreesPageSchema,
+});
+
+type HistoryKey = Pick<AgentTreeSnapshotDto, "updatedAt" | "rootAgentId">;
+export function compareHistoryTrees(a: HistoryKey, b: HistoryKey) {
+  return (
+    Date.parse(b.updatedAt) - Date.parse(a.updatedAt) ||
+    (a.rootAgentId < b.rootAgentId ? -1 : a.rootAgentId > b.rootAgentId ? 1 : 0)
+  );
+}

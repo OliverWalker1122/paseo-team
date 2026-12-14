@@ -10,6 +10,7 @@ import { z } from "zod";
 import { saveConfig } from "../server/config-store.ts";
 import {
   buildAgentTree,
+  createHistoryTreePager,
   buildConfigBundle,
   buildConversationGraph,
   buildConversationGraphFromMap,
@@ -3677,4 +3678,159 @@ test("DAG resolves cross-workspace team edges in both directions without absorbi
       .sort(),
     ["new-coord", "root"],
   );
+});
+
+test("history scans once across raw pages, merges handoffs and pages by time and root id", async () => {
+  const stamp = "2026-12-01T00:00:00Z";
+  const root = (id: string, to?: string) => ({
+    id,
+    createdAt: stamp,
+    updatedAt: stamp,
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_HANDOFF_TO_METADATA_KEY]: to,
+    },
+  });
+  const child = (id: string, parentAgentId: string, status: string) => ({
+    id,
+    parentAgentId,
+    status,
+    createdAt: stamp,
+    updatedAt: stamp,
+    archivedAt: stamp,
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+  });
+  const first = [
+    root("first", "middle"),
+    { ...root("active"), status: "running" },
+    { ...root("blocked"), status: "error" },
+    { ...root("archived"), status: "running", archivedAt: stamp },
+    root("partial"),
+    child("orphan", "missing", "idle"),
+    child("running", "partial", "running"),
+    child("error", "partial", "error"),
+    ...Array.from({ length: 24 }, (_, i) => root("a|" + i)),
+  ];
+  const pages = [
+    [
+      ...first,
+      ...Array.from({ length: 200 - first.length }, (_, i) => ({
+        id: "plain-" + i,
+      })),
+    ],
+    [
+      root("middle", "latest"),
+      child("dev", "first", "idle"),
+      root("latest"),
+      child("review", "middle", "idle"),
+      child("sub", "dev", "idle"),
+      child("proof", "orphan", "idle"),
+    ],
+  ];
+  let calls = 0;
+  const paseo = {
+    agents: {
+      async list(opts: {
+        page: { cursor?: string; limit: number };
+        filter: { includeArchived: boolean };
+      }) {
+        calls++;
+        assert.equal(opts.filter.includeArchived, true);
+        assert.equal(opts.page.limit, 200);
+        const index = opts.page.cursor ? 1 : 0;
+        return {
+          entries: pages[index].map((agent) => ({ agent })),
+          pageInfo: { hasMore: !index, nextCursor: "second" },
+        };
+      },
+    },
+  } as never;
+  const pager = createHistoryTreePager();
+  const [a, duplicate] = await Promise.all([
+    pager.listHistoryTrees(paseo, {}),
+    pager.listHistoryTrees(paseo, {}),
+  ]);
+  assert.deepEqual(a, duplicate);
+  assert.equal(a.totalCount, 27);
+  assert.match(a.nextCursor!, /\|a\|/);
+  const b = await pager.listHistoryTrees(paseo, { cursor: a.nextCursor! });
+  const c = await pager.listHistoryTrees(paseo, { cursor: b.nextCursor! });
+  assert.deepEqual(
+    [a.trees.length, b.trees.length, c.trees.length],
+    [10, 10, 7],
+  );
+  assert.equal(c.nextCursor, null);
+  assert.equal(c.truncated, false);
+  const ids = [...a.trees, ...b.trees, ...c.trees].map((t) => t.rootAgentId);
+  assert.deepEqual(ids, [...new Set(ids)].sort());
+  const latest = c.trees.find((t) => t.rootAgentId === "latest")!;
+  assert.equal(latest.totalAgents, 6);
+  assert.equal(latest.layers[0].nodes.length, 3);
+  const archived = a.trees.find((t) => t.rootAgentId === "archived")!;
+  assert.equal(archived.archivedAt, stamp);
+  assert.equal(archived.archived, true);
+  assert.equal(archived.recovery, null);
+  assert.equal(archived.layers[0].nodes[0].status, "running");
+  assert.equal(archived.runningCount + archived.attentionCount, 0);
+  const partial = c.trees.find((t) => t.rootAgentId === "partial")!;
+  assert.equal(partial.archived, undefined);
+  assert.equal(partial.totalAgents, 3);
+  assert.equal(partial.runningCount + partial.attentionCount, 0);
+  for (const cursor of ["", stamp, stamp + "|", "bad|root"]) {
+    assert.deepEqual(await pager.listHistoryTrees(paseo, { cursor }), {
+      trees: [],
+      totalCount: 27,
+      nextCursor: null,
+      hasMore: false,
+      truncated: false,
+    });
+  }
+  const overlay = ["archived", "partial"].map((id) =>
+    toLiveAgentRecord({ ...root(id), status: "running" })!,
+  );
+  const merged = await pager.listHistoryTrees(paseo, {}, () => ({
+    liveMap: new Map(overlay.map((a) => [a.id, a])),
+  }));
+  assert.equal(merged.totalCount, 26);
+  assert.equal((await pager.listHistoryTrees(paseo, {})).totalCount, 27);
+  assert.equal(calls, 2);
+  pager.dispose();
+  await pager.listHistoryTrees(paseo, {});
+  assert.equal(calls, 4);
+});
+
+test("history retries failed scans, stops repeated cursors and flags only the raw page cap", async () => {
+  let calls = 0;
+  let repeat = false;
+  const paseo = {
+    agents: {
+      async list() {
+        if (++calls === 1) throw new Error("offline");
+        return {
+          entries: [
+            {
+              agent: {
+                id: String(calls),
+                metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+              },
+            },
+          ],
+          pageInfo: {
+            hasMore: true,
+            nextCursor: repeat ? "same" : String(calls),
+          },
+        };
+      },
+    },
+  } as never;
+  const pager = createHistoryTreePager();
+  await assert.rejects(pager.listHistoryTrees(paseo, {}), /offline/);
+  const capped = await pager.listHistoryTrees(paseo, {});
+  assert.equal(capped.totalCount, 25);
+  assert.equal(capped.truncated, true);
+  pager.dispose();
+  repeat = true;
+  const repeated = await pager.listHistoryTrees(paseo, {});
+  assert.equal(repeated.totalCount, 2);
+  assert.equal(repeated.truncated, false);
 });

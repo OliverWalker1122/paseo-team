@@ -13,7 +13,7 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   type AgentTreeSnapshotDto,
@@ -22,6 +22,10 @@ import {
   type CoordinatorRecoveryStateDto,
   type GraphNodeDto,
   handoffCoordinatorRpc,
+  compareHistoryTrees,
+  HISTORY_PAGE_DEFAULT_LIMIT,
+  type HistoryTreesPageDto,
+  listHistoryTreesRpc,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "../shared/contracts.ts";
@@ -723,9 +727,11 @@ function AgentTreeCanvas({
                 label={t.statusAttentionCount(tree.attentionCount)}
               />
             ) : null}
-            {!recovery &&
-            tree.runningCount === 0 &&
-            tree.attentionCount === 0 ? (
+            {tree.archived ? (
+              <ToneBadge theme={theme} label={t.statusArchived} />
+            ) : !recovery &&
+              tree.runningCount === 0 &&
+              tree.attentionCount === 0 ? (
               <ToneBadge theme={theme} dot label={t.statusNotRunning} />
             ) : null}
             <ToneBadge
@@ -1098,9 +1104,11 @@ function AgentTreeCanvas({
                       fontWeight: "700",
                     }}
                   >
-                    {tree.attentionCount > 0
-                      ? t.terminalErrorTitle
-                      : t.statusNotRunning}
+                    {tree.archived
+                      ? t.statusArchived
+                      : tree.attentionCount > 0
+                        ? t.terminalErrorTitle
+                        : t.statusNotRunning}
                   </Text>
                   <Text
                     style={{
@@ -1323,7 +1331,13 @@ function ConversationGraphPanelContent({
 
   if (viewMode === "config") {
     return (
-      <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      <View
+        style={{
+          flex: 1,
+          minHeight: 0,
+          backgroundColor: theme.colors.surface0,
+        }}
+      >
         <View
           style={{
             flexDirection: "row",
@@ -1535,6 +1549,7 @@ function CollapsibleTreeList({
   padding,
   openAgent,
   showLiveStatus,
+  footer,
 }: {
   trees: AgentTreeSnapshotDto[];
   expandedId: string | null;
@@ -1545,6 +1560,7 @@ function CollapsibleTreeList({
   padding: number;
   openAgent?: OpenAgentFn;
   showLiveStatus?: boolean;
+  footer?: ReactNode;
 }) {
   const t = UI_TEXT[lang];
   return (
@@ -1657,6 +1673,9 @@ function CollapsibleTreeList({
                       >
                         {tr.title}
                       </Text>
+                      {tr.archived ? (
+                        <ToneBadge theme={theme} label={t.statusArchived} />
+                      ) : null}
                     </View>
                     <Text
                       numberOfLines={compact ? 2 : 1}
@@ -1684,6 +1703,7 @@ function CollapsibleTreeList({
                     theme={theme}
                     icon="ArrowUpRight"
                     label={t.openSubagentBtn}
+                    compact={compact}
                     onPress={() => openAgent({ agentId: tr.rootAgentId })}
                   />
                 ) : null}
@@ -1712,9 +1732,128 @@ function CollapsibleTreeList({
             </View>
           );
         })}
+        {footer ? (
+          <View style={{ alignItems: "center", gap: 8 }}>{footer}</View>
+        ) : null}
       </View>
     </ScrollView>
   );
+}
+
+type HistoryFeed = Omit<HistoryTreesPageDto, "trees"> & {
+  lang: UiLanguage;
+  status: "idle" | "loading" | "ready" | "error";
+  items: AgentTreeSnapshotDto[];
+  loadingMore: boolean;
+  error: boolean;
+};
+
+function emptyHistory(lang: UiLanguage): HistoryFeed {
+  return {
+    lang,
+    status: "idle",
+    items: [],
+    totalCount: 0,
+    truncated: false,
+    nextCursor: null,
+    hasMore: false,
+    loadingMore: false,
+    error: false,
+  };
+}
+
+function useHistoryFeed(enabled: boolean, lang: UiLanguage) {
+  const list = useRpc(listHistoryTreesRpc);
+  const [feed, setFeed] = useState<HistoryFeed>(() => emptyHistory(lang));
+  const request = useRef(0);
+  async function load() {
+    const append = feed.lang === lang && feed.status === "ready";
+    const cursor = append ? feed.nextCursor : null;
+    if (append && (!cursor || feed.loadingMore)) return;
+    const seq = ++request.current;
+    setFeed(
+      append
+        ? { ...feed, loadingMore: true, error: false }
+        : { ...emptyHistory(lang), status: "loading" },
+    );
+    try {
+      const { trees, ...page } = await list({
+        language: lang,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (seq !== request.current) return;
+      const items = new Map<string, AgentTreeSnapshotDto>();
+      if (append)
+        feed.items.forEach((tree) => items.set(tree.rootAgentId, tree));
+      trees.forEach((tree) => items.set(tree.rootAgentId, tree));
+      setFeed({
+        ...page,
+        lang,
+        items: [...items.values()],
+        status: "ready",
+        loadingMore: false,
+        error: false,
+      });
+    } catch {
+      if (seq !== request.current) return;
+      setFeed(
+        append
+          ? { ...feed, loadingMore: false, error: true }
+          : { ...emptyHistory(lang), status: "error", error: true },
+      );
+    }
+  }
+  useEffect(() => {
+    if (enabled && (feed.status === "idle" || feed.lang !== lang)) void load();
+  }, [enabled, feed.status, feed.lang, lang]);
+  return { feed, load };
+}
+
+function visibleHistory(
+  feed: HistoryFeed,
+  running: AgentTreeSnapshotDto[],
+  idle: AgentTreeSnapshotDto[],
+) {
+  if (feed.status !== "ready")
+    return {
+      visibleHistoryTrees: feed.status === "error" ? idle : [],
+      prependedLiveIdleCount: 0,
+    };
+  const active = new Set(running.map((tr) => tr.rootAgentId));
+  const items = new Map(
+    feed.items
+      .filter((tr) => !active.has(tr.rootAgentId))
+      .map((tr) => [tr.rootAgentId, tr]),
+  );
+  const first = feed.items[0];
+  let prependedLiveIdleCount = 0;
+  idle.forEach((tr) => {
+    const previous = items.get(tr.rootAgentId);
+    if (previous) {
+      const updated = Date.parse(tr.updatedAt);
+      const previousTime = Date.parse(previous.updatedAt);
+      if (
+        previous.archived
+          ? updated >
+            Math.max(
+              previousTime,
+              Date.parse(previous.archivedAt ?? previous.updatedAt),
+            )
+          : updated >= previousTime
+      )
+        items.set(tr.rootAgentId, tr);
+    } else if (
+      !first ||
+      Date.parse(tr.updatedAt) >= Date.parse(first.updatedAt)
+    ) {
+      items.set(tr.rootAgentId, tr);
+      prependedLiveIdleCount++;
+    }
+  });
+  return {
+    visibleHistoryTrees: [...items.values()].sort(compareHistoryTrees),
+    prependedLiveIdleCount,
+  };
 }
 
 export function GlobalTeamGraphScreen({
@@ -1763,19 +1902,67 @@ export function GlobalTeamGraphScreen({
       ),
     [trees],
   );
-  const historyTrees = useMemo(
+  const fallbackIdleTrees = useMemo(
     () =>
       (trees ?? []).filter(
         (tr) =>
-          tr.runningCount + tr.attentionCount === 0 && !activeRecovery(tr),
+          !tr.archived &&
+          tr.runningCount + tr.attentionCount === 0 &&
+          !activeRecovery(tr),
       ),
     [trees],
   );
 
+  const { feed, load } = useHistoryFeed(tab === "history", lang);
+  const { visibleHistoryTrees, prependedLiveIdleCount } = useMemo(
+    () => visibleHistory(feed, runningTrees, fallbackIdleTrees),
+    [feed, runningTrees, fallbackIdleTrees],
+  );
+  const ready = feed.status === "ready" && feed.lang === lang;
+  const displayCount = Math.max(
+    visibleHistoryTrees.length,
+    feed.totalCount + prependedLiveIdleCount,
+  );
+  const suffix =
+    ready && displayCount > 0
+      ? ` (${displayCount}${feed.truncated ? "+" : ""})`
+      : "";
+  const retry = (
+    <ToolbarButton
+      compact
+      theme={theme}
+      icon="RotateCcw"
+      label={t.historyRetryBtn}
+      onPress={load}
+    />
+  );
+  const footer = feed.error ? (
+    <>
+      <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
+        {t.historyLoadError}
+      </Text>
+      {retry}
+    </>
+  ) : feed.hasMore ? (
+    <ToolbarButton
+      compact
+      theme={theme}
+      icon={feed.loadingMore ? "Loader" : "ChevronDown"}
+      label={feed.loadingMore ? t.loadingMoreHistory : t.loadMoreHistoryBtn}
+      onPress={load}
+    />
+  ) : visibleHistoryTrees.length > HISTORY_PAGE_DEFAULT_LIMIT &&
+    !feed.truncated ? (
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+      {t.historyEndCaption(visibleHistoryTrees.length)}
+    </Text>
+  ) : null;
   const padding = layout.compact ? 14 : 24;
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}
+    >
       <View
         style={{
           flexDirection: "row",
@@ -1811,10 +1998,7 @@ export function GlobalTeamGraphScreen({
               },
               {
                 key: "history" as const,
-                label:
-                  historyTrees.length > 0
-                    ? `${t.tabHistory} (${historyTrees.length})`
-                    : t.tabHistory,
+                label: t.tabHistory + suffix,
               },
               { key: "config" as const, label: t.tabConfig },
             ] as const
@@ -1863,16 +2047,16 @@ export function GlobalTeamGraphScreen({
           compact={layout.compact}
           cwd={params?.cwd || undefined}
         />
-      ) : trees === null ? (
-        <Loading />
       ) : tab === "running" ? (
-        runningTrees.length === 0 ? (
+        trees === null ? (
+          <Loading />
+        ) : runningTrees.length === 0 ? (
           <GraphEmptyState theme={theme} icon="Users" title={t.noRunningYet}>
-            {historyTrees.length > 0 ? (
+            {!ready || displayCount > 0 ? (
               <ToolbarButton
                 theme={theme}
                 icon="History"
-                label={`${t.viewHistoryBtn} (${historyTrees.length})`}
+                label={t.viewHistoryBtn + suffix}
                 onPress={() => setTab("history")}
               />
             ) : null}
@@ -1892,11 +2076,24 @@ export function GlobalTeamGraphScreen({
             showLiveStatus
           />
         )
-      ) : historyTrees.length === 0 ? (
+      ) : feed.lang !== lang ||
+        feed.status === "loading" ||
+        feed.status === "idle" ? (
+        <Loading />
+      ) : visibleHistoryTrees.length === 0 && feed.status === "error" ? (
+        <GraphEmptyState
+          theme={theme}
+          icon="AlertTriangle"
+          title={t.historyLoadError}
+        >
+          {retry}
+        </GraphEmptyState>
+      ) : visibleHistoryTrees.length === 0 && !feed.hasMore ? (
         <GraphEmptyState theme={theme} icon="History" title={t.noHistoryYet} />
       ) : (
         <CollapsibleTreeList
-          trees={historyTrees}
+          trees={visibleHistoryTrees}
+          footer={footer}
           expandedId={expandedHistoryId}
           onToggle={(id) =>
             setExpandedHistoryId((prev) => (prev === id ? null : id))

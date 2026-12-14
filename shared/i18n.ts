@@ -143,6 +143,12 @@ export const UI_TEXT = {
 
     // Sessions & Graph
     noRunningYet: "No team sessions are running right now.",
+    statusArchived: "Archived",
+    loadMoreHistoryBtn: "Load more",
+    loadingMoreHistory: "Loading…",
+    historyLoadError: "Couldn’t load history",
+    historyRetryBtn: "Retry",
+    historyEndCaption: (n: number) => `All ${n} sessions shown`,
     viewHistoryBtn: "View history",
     noHistoryYet:
       "No historical team sessions yet. Turn on the Team toggle or run /paseo-team in a chat.",
@@ -405,6 +411,12 @@ export const UI_TEXT = {
 
     // Sessions & Graph
     noRunningYet: "当前没有运行中的团队协作。",
+    statusArchived: "已归档",
+    loadMoreHistoryBtn: "加载更多",
+    loadingMoreHistory: "加载中…",
+    historyLoadError: "无法加载历史记录",
+    historyRetryBtn: "重试",
+    historyEndCaption: (n: number) => `已展示全部 ${n} 条记录`,
     viewHistoryBtn: "查看历史记录",
     noHistoryYet:
       "还没有历史团队协作记录。在输入框点亮双人团队图标，或输入 /paseo-team 即可开始。",

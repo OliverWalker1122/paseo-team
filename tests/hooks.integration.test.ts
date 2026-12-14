@@ -22,6 +22,8 @@ import {
   type ConversationGraphPayloadDto,
   controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
+  listHistoryTreesRpc,
+  HistoryTreesPageSchema,
   handoffCoordinatorRpc,
   relayCoordinatorRpc,
   saveConfigRpc,
@@ -104,6 +106,7 @@ function createServerHarness(
   const subCallbacks: Array<() => void> = [];
   let streamReleased = 0;
   let streamListCalls = 0;
+  const listRequests: unknown[] = [];
   let streamObserver: {
     snapshot?: (data: {
       entries: Array<{ agent: Record<string, unknown> }>;
@@ -168,7 +171,12 @@ function createServerHarness(
       },
     },
     agents: {
-      async list(opts?: { subscribe?: unknown; includeBackground?: boolean }) {
+      async list(opts?: {
+        subscribe?: unknown;
+        includeBackground?: boolean;
+        filter?: { includeArchived?: boolean };
+      }) {
+        listRequests.push(opts);
         const entries = [...agentDirectory.values()]
           .filter(
             (agent) =>
@@ -309,6 +317,7 @@ function createServerHarness(
     backgroundWorkspaces,
     sdk,
     paseo: paseoMock,
+    listRequests,
     getStreamStats: () => ({ streamListCalls, streamReleased }),
     emitAgentUpsert: (agent: Record<string, unknown>) => {
       agentDirectory.set(String(agent.id), agent);
@@ -1834,4 +1843,53 @@ test("registered dispatch crosses into a background workspace, reports back, app
   assert.equal(h.sentMessages[1].agentId, "remote-dev");
   assert.equal(h.sentMessages[1].text, "revise");
   assert.equal(h.sentMessages[1].options.sourceAgentId, "coord");
+});
+
+test("history RPC shares scans and overlays live changes without subscribing to archives", async (t) => {
+  const h = createServerHarness(t);
+  const agent = {
+    id: "team",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set("team", agent);
+  h.agentDirectory.set("old", {
+    ...agent,
+    id: "old",
+    archivedAt: "2026-12-10T12:00:00Z",
+  });
+  const ac = new AbortController();
+  t.after(() => ac.abort());
+  const initial = new Promise<void>((resolve) => {
+    h.rpcs.get(watchActiveTreesSubscription.name)!(
+      {},
+      { paseo: h.paseo, signal: ac.signal, push: async () => resolve() },
+    );
+  });
+  await initial;
+  assert.equal(h.listRequests.length, 1);
+  assert.equal(
+    JSON.stringify(h.listRequests).includes("includeArchived"),
+    false,
+  );
+  const fetchPage = async () =>
+    HistoryTreesPageSchema.parse(
+      await h.invokeRpc(listHistoryTreesRpc.name, {}),
+    );
+  const [a, b] = await Promise.all([fetchPage(), fetchPage()]);
+  assert.deepEqual(a, b);
+  assert.equal(a.totalCount, 2);
+  assert.ok(a.trees.some((tree) => tree.archived));
+  assert.deepEqual(h.listRequests[1], {
+    filter: { includeArchived: true },
+    includeBackground: true,
+    page: { limit: 200 },
+    sort: [{ key: "updated_at", direction: "desc" }],
+  });
+  h.emitAgentUpsert({ ...agent, status: "running" });
+  assert.deepEqual(
+    (await fetchPage()).trees.map((tree) => tree.rootAgentId),
+    ["old"],
+  );
+  assert.equal(h.listRequests.length, 2);
 });

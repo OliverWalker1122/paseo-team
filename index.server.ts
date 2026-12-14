@@ -9,6 +9,7 @@ import {
   getConfigBundleRpc,
   handoffCoordinatorRpc,
   hasTeamSlashPrefix,
+  listHistoryTreesRpc,
   relayCoordinatorRpc,
   saveConfigRpc,
   setConversationPresetRpc,
@@ -26,6 +27,7 @@ import { CoordinatorFailoverManager } from "./server/failover.ts";
 import {
   buildConfigBundle,
   buildConversationGraphFromMap,
+  createHistoryTreePager,
   createRosterTool,
   createTeamDispatchTool,
   fetchLiveAgentMapOrNull,
@@ -433,6 +435,9 @@ function createLiveAgentHubManager() {
   };
 
   return {
+    peek(paseo: PaseoApi) {
+      return hubs.get(paseo)?.liveMap;
+    },
     subscribe(
       paseo: PaseoApi,
       signal: AbortSignal,
@@ -552,6 +557,15 @@ export default function contribute(
     onStateChange: () => notifyConfigChanges(),
   });
   cleanups.push(() => failover.dispose());
+
+  const historyPager = createHistoryTreePager();
+  cleanups.push(() => historyPager.dispose());
+  server.handle(listHistoryTreesRpc, (input, { paseo }) =>
+    historyPager.listHistoryTrees(paseo, input, () => ({
+      liveMap: liveAgentHubs.peek(paseo),
+      recoveryStates: failover.getAllRecoveryStates(),
+    })),
+  );
 
   server.handle(getConfigBundleRpc, async ({ cwd }, { paseo }) => {
     return buildConfigBundle(paseo, cwd);

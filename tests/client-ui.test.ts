@@ -1414,7 +1414,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.equal(statusRails().length, 2);
   const runningViewText = collectText(uiSandbox.renderer.root);
   assert.match(runningViewText, /当前 \(2\)/);
-  assert.match(runningViewText, /历史 \(1\)/);
+  assert.doesNotMatch(runningViewText, /历史 \(/);
   assert.match(runningViewText, /实现用户偏好设置/);
   assert.match(runningViewText, /1 运行中/);
   assert.match(runningViewText, /第二个运行中任务/);
@@ -1450,7 +1450,16 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
       collectText(n).includes("历史"),
   )[0];
   assert.ok(historyTabBtn);
+  uiSandbox.rpcHandlers.set("paseo_team.history.list", async () => ({
+    trees: [],
+    totalCount: 0,
+    nextCursor: null,
+    hasMore: false,
+    truncated: false,
+  }));
   (historyTabBtn.props.onPress as () => void)();
+  uiSandbox.renderer.rerender();
+  await flushAsync();
   uiSandbox.renderer.rerender();
 
   const collapsedHistoryText = collectText(uiSandbox.renderer.root);
@@ -3695,4 +3704,308 @@ test("native settings hints show single-line focus snippets without moving sugge
     ).length,
     0,
   );
+});
+
+async function openHistory(list: (input: unknown) => Promise<unknown>) {
+  uiSandbox.reset();
+  uiSandbox.locale = "en";
+  const { GlobalTeamGraphScreen } =
+    await import("../client/TeamGraphPanel.tsx");
+  uiSandbox.rpcHandlers.set("paseo_team.history.list", list);
+  const { renderer } = uiSandbox;
+  renderer.render({
+    __vnode: true,
+    type: GlobalTeamGraphScreen,
+    props: {
+      theme: THEME,
+      layout: { compact: true },
+      params: { tab: "history" },
+    },
+  });
+  const text = () => collectText(renderer.root);
+  const flush = async () => {
+    await flushAsync();
+    renderer.rerender();
+  };
+  const press = (label: string) => {
+    const node = findNodes(
+      renderer.root,
+      (n) => n.type === "Pressable" && collectText(n).includes(label),
+    )[0];
+    assert.ok(node, label);
+    (node.props.onPress as () => void)();
+    renderer.rerender();
+  };
+  const live = (trees: AgentTreeSnapshotDto[]) => {
+    uiSandbox.emitSubscription("paseo_team.trees.watch", { trees });
+    renderer.rerender();
+  };
+  return { text, press, flush, live };
+}
+
+test("history loads before live subscription, retries each failed page explicitly and keeps expanded rows", async () => {
+  const calls: unknown[] = [];
+  const items = Array.from({ length: 11 }, (_, i) =>
+    sampleTree({
+      rootAgentId: "tree-" + i,
+      title: "Session-" + i,
+      runningCount: 0,
+      archived: i === 0,
+    }),
+  );
+  const { text, press, flush, live } = await openHistory(async (input) => {
+    calls.push(input);
+    if (calls.length % 2) throw new Error("offline");
+    const first = calls.length === 2;
+    return {
+      trees: first ? items.slice(0, 10) : items.slice(10),
+      totalCount: 11,
+      hasMore: first,
+      nextCursor: first ? "next" : null,
+      truncated: false,
+    };
+  });
+  assert.doesNotMatch(text(), /No historical|Retry/);
+  await flush();
+  assert.match(text(), /Couldn’t load history.*Retry/);
+  await flush();
+  assert.equal(calls.length, 1);
+  press("Retry");
+  await flush();
+  assert.match(text(), /History \(11\).*Session-0.*Archived.*Load more/);
+  assert.equal(text().match(/Session-/g)?.length, 10);
+  press("Session-0");
+  assert.doesNotMatch(text(), /No sessions running/);
+  assert.match(text(), /Select an agent card/);
+  press("Load more");
+  assert.match(text(), /Loading…/);
+  await flush();
+  assert.match(text(), /Session-9.*Retry/);
+  press("Retry");
+  await flush();
+  assert.match(
+    text(),
+    /Select an agent card.*Session-10.*All 11 sessions shown/,
+  );
+  assert.deepEqual(calls, [
+    { language: "en" },
+    { language: "en" },
+    { language: "en", cursor: "next" },
+    { language: "en", cursor: "next" },
+  ]);
+  live([
+    sampleTree({
+      title: "Newly done",
+      runningCount: 0,
+      updatedAt: "2026-12-01T00:00:00Z",
+    }),
+    { ...items[1], runningCount: 1 },
+    { ...items[2], title: "Updated title" },
+    sampleTree({
+      title: "Too old",
+      rootAgentId: "stale",
+      runningCount: 0,
+      updatedAt: "2020-01-01T00:00:00Z",
+    }),
+  ]);
+  assert.match(text(), /Newly done.*Session-0.*Updated title/);
+  assert.doesNotMatch(text(), /Session-1\s|Too old/);
+});
+
+test("history shows live fallback on error, empty after retry and prepends newly idle sessions", async () => {
+  let fail = true;
+  const { text, press, flush, live } = await openHistory(async () => {
+    if (fail) throw new Error("offline");
+    return {
+      trees: [],
+      totalCount: 0,
+      hasMore: false,
+      nextCursor: null,
+      truncated: false,
+    };
+  });
+  const idle = sampleTree({ runningCount: 0, title: "Just finished" });
+  live([idle]);
+  await flush();
+  assert.match(text(), /Just finished.*Retry/);
+  fail = false;
+  live([]);
+  press("Retry");
+  await flush();
+  assert.match(text(), /No historical team sessions/);
+  live([idle]);
+  assert.match(text(), /History \(1\).*Just finished/);
+});
+
+test("history drops stale language responses, marks partial counts and deduplicates appended roots", async () => {
+  let resolveOld!: (result: unknown) => void;
+  const old = new Promise((resolve) => {
+    resolveOld = resolve;
+  });
+  const item = sampleTree({ runningCount: 0, title: "Current session" });
+  const { text, press, flush } = await openHistory(async (input) => {
+    const { language, cursor } = input as { language: string; cursor?: string };
+    if (language === "en") return old;
+    return {
+      trees: [item],
+      totalCount: 2,
+      hasMore: !cursor,
+      nextCursor: cursor ? null : "next",
+      truncated: true,
+    };
+  });
+  uiSandbox.locale = "zh-CN";
+  uiSandbox.renderer.rerender();
+  await flush();
+  resolveOld({
+    trees: [],
+    totalCount: 0,
+    hasMore: false,
+    nextCursor: null,
+    truncated: false,
+  });
+  await flush();
+  assert.match(text(), /历史 \(2\+\)/);
+  press("加载更多");
+  await flush();
+  assert.equal(text().match(/Current session/g)?.length, 1);
+});
+
+test("PickerButton measures outside scroll, flips, clamps and ignores stale callbacks after dismiss", async () => {
+  const bundle = setupBundle();
+  bundle.config.teams.A.developer = {
+    model: "main/preferred",
+    thinking: "high",
+    mode: "read-only",
+  };
+  const { find, press } = await openTeamSetup(bundle, "/hover", "en");
+  const { renderer } = uiSandbox;
+  const label = "main / preferred";
+  const button = find("Pressable", label);
+  const hover = () => {
+    (button.onHoverIn as () => void)();
+    renderer.rerender();
+  };
+  const leave = () => {
+    (button.onHoverOut as () => void)();
+    renderer.rerender();
+  };
+  const tooltip = () =>
+    findNodes(renderer.root, (n) => styleOf(n).zIndex === 50)[0];
+  hover();
+  assert.equal(tooltip(), undefined);
+  type Measure = (x: number, y: number, w: number, h: number) => void;
+  function measure(node: RenderedNode, fn: (callback: Measure) => void) {
+    (node.props.ref as { current: unknown }).current = { measureInWindow: fn };
+  }
+  const root = renderer.root as RenderedNode;
+  measure(root, (cb) => cb(10, 20, 500, 600));
+  const anchor = findNodes(
+    root,
+    (n) =>
+      n.type === "View" &&
+      n.children.some(
+        (child) =>
+          typeof child !== "string" && child.props.accessibilityLabel === label,
+      ),
+  )[0];
+  measure(anchor, (cb) => cb(450, 30, 180, 32));
+  hover();
+  assert.match(collectText(tooltip()), /main \/ preferred.*main\/preferred/);
+  assert.equal(styleOf(tooltip()).left, 152);
+  assert.equal(styleOf(tooltip()).top, 48);
+  assert.equal(styleOf(tooltip()).pointerEvents, "none");
+  assert.equal(styleOf(tooltip()).position, "absolute");
+  assert.equal(
+    findNodes(
+      renderer.root,
+      (n) => n.type === "ScrollView",
+    )[0].children.includes(tooltip()),
+    false,
+  );
+  leave();
+  assert.equal(tooltip(), undefined);
+  measure(anchor, (cb) => cb(10, 120, 180, 32));
+  hover();
+  assert.equal(styleOf(tooltip()).bottom, 506);
+  assert.equal(styleOf(tooltip()).left, 8);
+  const scroll = () => {
+    (find("ScrollView").onScroll as () => void)();
+    renderer.rerender();
+  };
+  scroll();
+  assert.equal(tooltip(), undefined);
+  let late!: Measure;
+  measure(anchor, (cb) => {
+    late = cb;
+  });
+  hover();
+  leave();
+  late(10, 120, 180, 32);
+  renderer.rerender();
+  assert.equal(tooltip(), undefined);
+  hover();
+  scroll();
+  late(10, 120, 180, 32);
+  renderer.rerender();
+  assert.equal(tooltip(), undefined);
+  measure(anchor, (cb) => cb(10, 120, 180, 32));
+  hover();
+  press(label);
+  assert.equal(tooltip(), undefined);
+});
+
+test("history keeps pagination when every visible session resumes", async () => {
+  const idle = sampleTree({ runningCount: 0, title: "Resumed" });
+  const { text, press, flush, live } = await openHistory(async (input) => {
+    const more = !(input as { cursor?: string }).cursor;
+    return {
+      trees: more
+        ? [idle]
+        : [{ ...idle, rootAgentId: "older", title: "Older" }],
+      totalCount: 2,
+      hasMore: more,
+      nextCursor: more ? "next" : null,
+      truncated: false,
+    };
+  });
+  await flush();
+  live([{ ...idle, runningCount: 1 }]);
+  assert.doesNotMatch(text(), /Resumed|No historical/);
+  press("Load more");
+  await flush();
+  assert.match(text(), /Older/);
+});
+
+test("PickerButton passes hover measurements through both backup drawers", async () => {
+  const bundle = setupBundle();
+  bundle.config.teams.A.developer = {
+    model: "main/preferred",
+    fallbacks: [{ model: "other/other-model" }],
+  };
+  bundle.config.coordinatorFailover!.fallbacks = [{ model: "main/first" }];
+  const { press, find } = await openTeamSetup(bundle, "/hover-backups", "en");
+  const { renderer } = uiSandbox;
+  press("Developer · Backup (1)");
+  press("Coordinator · Backup (1)");
+  for (const node of findNodes(
+    renderer.root,
+    (n) => n.type === "View" && !!n.props.ref,
+  )) {
+    (node.props.ref as { current: unknown }).current = {
+      measureInWindow: (cb: (...coords: number[]) => void) => cb(0, 0, 480, 50),
+    };
+  }
+  for (const label of ["other / other-model", "main / first"]) {
+    const button = find("Pressable", label);
+    (button.onHoverIn as () => void)();
+    renderer.rerender();
+    const tooltip = findNodes(
+      renderer.root,
+      (n) => styleOf(n).zIndex === 50,
+    )[0];
+    assert.ok(collectText(tooltip).includes(label.replace(" / ", "/")));
+    (button.onHoverOut as () => void)();
+    renderer.rerender();
+  }
 });

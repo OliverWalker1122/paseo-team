@@ -48,9 +48,19 @@ import { CalloutBanner } from "./ui-primitives.tsx";
 const AUTO_EFFORT = "auto";
 const AUTO_MODE = "auto_default";
 const EMPTY_OPTIONAL_SPEC: RoleModelSpecDto = { model: "auto" };
-const MODEL_BUTTON_WIDTH = 196;
-const EFFORT_BUTTON_WIDTH = 96;
-const MODE_BUTTON_WIDTH = 122;
+type HoverPicker = (
+  anchor: View | null,
+  label?: string,
+  detail?: string,
+) => void;
+type PickerTooltip = {
+  label: string;
+  detail?: string;
+  left: number;
+  maxWidth: number;
+  top?: number;
+  bottom?: number;
+};
 
 function findModelMeta(
   fullId: string,
@@ -115,7 +125,10 @@ function modeChoicesFor(
 function PickerButton({
   theme,
   label,
-  width,
+  minWidth,
+  maxWidth = "100%",
+  detail,
+  onHoverPicker,
   model,
   icon,
   tone,
@@ -125,7 +138,10 @@ function PickerButton({
 }: {
   theme: PluginTheme;
   label: string;
-  width: number;
+  minWidth: number;
+  maxWidth?: number | "100%";
+  detail?: string;
+  onHoverPicker?: HoverPicker;
   model?: boolean;
   icon?: string;
   tone?: "warning";
@@ -133,6 +149,9 @@ function PickerButton({
   disabled?: boolean;
   onPress: () => void;
 }) {
+  const anchorRef = useRef<View>(null);
+  const sizing = { minWidth, maxWidth, flexShrink: 1 };
+  const dismiss = () => onHoverPicker?.(null);
   const fg =
     tone === "warning"
       ? theme.colors.statusWarning
@@ -140,50 +159,60 @@ function PickerButton({
         ? theme.colors.foregroundMuted
         : theme.colors.foreground;
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      disabled={disabled}
-      onPress={onPress}
-      style={({ hovered }: HoverState) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 6,
-        width,
-        maxWidth: "100%",
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor:
-          tone === "warning" ? theme.colors.statusWarning : theme.colors.border,
-        backgroundColor:
-          hovered && !disabled ? theme.colors.surface2 : theme.colors.surface1,
-        opacity: disabled ? 0.55 : 1,
-      })}
-    >
-      {icon ? <Icon name={icon} size={13} color={fg} /> : null}
-      <Text
-        numberOfLines={1}
-        style={{
-          flex: 1,
-          color: fg,
-          fontFamily: model ? MONO_FONT : undefined,
-          fontSize: 12,
-          fontWeight: "500",
+    <View ref={anchorRef} style={sizing}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={label}
+        disabled={disabled}
+        onHoverIn={() => onHoverPicker?.(anchorRef.current, label, detail)}
+        onHoverOut={dismiss}
+        onPress={() => {
+          dismiss();
+          onPress();
         }}
+        style={({ hovered }: HoverState) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 6,
+          ...sizing,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          borderRadius: 7,
+          borderWidth: 1,
+          borderColor:
+            tone === "warning"
+              ? theme.colors.statusWarning
+              : theme.colors.border,
+          backgroundColor:
+            hovered && !disabled
+              ? theme.colors.surface2
+              : theme.colors.surface1,
+          opacity: disabled ? 0.55 : 1,
+        })}
       >
-        {label}
-      </Text>
-      {disabled ? null : (
-        <Icon
-          name="ChevronsUpDown"
-          size={13}
-          color={theme.colors.foregroundMuted}
-        />
-      )}
-    </Pressable>
+        {icon ? <Icon name={icon} size={13} color={fg} /> : null}
+        <Text
+          numberOfLines={1}
+          style={{
+            flexShrink: 1,
+            color: fg,
+            fontFamily: model ? MONO_FONT : undefined,
+            fontSize: 12,
+            fontWeight: "500",
+          }}
+        >
+          {label}
+        </Text>
+        {disabled ? null : (
+          <Icon
+            name="ChevronsUpDown"
+            size={13}
+            color={theme.colors.foregroundMuted}
+          />
+        )}
+      </Pressable>
+    </View>
   );
 }
 
@@ -346,6 +375,7 @@ function DiffRow({
 
 /** One settings row per role: model + effort + mode pickers, plus optional collapsible backups and remove button. */
 function RoleModelRow({
+  onHoverPicker,
   theme,
   compact,
   lang,
@@ -378,6 +408,7 @@ function RoleModelRow({
   onFallbacksChange?: (next: BaseRoleModelSpecDto[]) => void;
   onReset?: () => void;
   onRemove?: () => void;
+  onHoverPicker?: HoverPicker;
   onChange: (next: RoleModelSpecDto | null) => void;
 }) {
   const t = UI_TEXT[lang];
@@ -526,7 +557,10 @@ function RoleModelRow({
           <PickerButton
             theme={theme}
             model
-            width={compact ? 190 : MODEL_BUTTON_WIDTH}
+            minWidth={compact ? 180 : 210}
+            maxWidth={compact ? "100%" : 340}
+            detail={currentModel}
+            onHoverPicker={onHoverPicker}
             muted={Boolean(unsetLabel && currentModel === "auto")}
             label={formatModelButtonLabel(
               currentModel,
@@ -538,7 +572,9 @@ function RoleModelRow({
           />
           <PickerButton
             theme={theme}
-            width={EFFORT_BUTTON_WIDTH}
+            minWidth={88}
+            detail={spec.thinking}
+            onHoverPicker={onHoverPicker}
             muted={effortChoices.length === 0 || currentEffort === AUTO_EFFORT}
             disabled={effortChoices.length === 0}
             label={effortLabel}
@@ -546,7 +582,12 @@ function RoleModelRow({
           />
           <PickerButton
             theme={theme}
-            width={MODE_BUTTON_WIDTH}
+            minWidth={112}
+            detail={
+              modeChoices.find((choice) => choice.id === effectiveMode)
+                ?.description || effectiveMode
+            }
+            onHoverPicker={onHoverPicker}
             icon={
               isDangerousModeId(effectiveMode) ? "ShieldOff" : "ShieldCheck"
             }
@@ -828,6 +869,7 @@ function RoleModelRow({
             <>
               {roleFallbacks.map((fb, idx) => (
                 <RoleModelRow
+                  onHoverPicker={onHoverPicker}
                   key={`${title}-fb-${idx}`}
                   theme={theme}
                   compact={compact}
@@ -1234,6 +1276,43 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
   const getBundle = useRpc(getConfigBundleRpc);
   const saveBundle = useRpc(saveConfigRpc);
 
+  const rootRef = useRef<View>(null);
+  const hoverTokenRef = useRef(0);
+  const [tooltip, setTooltip] = useState<PickerTooltip | null>(null);
+  const dismissTooltip = () => {
+    hoverTokenRef.current++;
+    setTooltip(null);
+  };
+  const onHoverPicker: HoverPicker = (anchor, label, detail) => {
+    dismissTooltip();
+    const token = hoverTokenRef.current;
+    const root = rootRef.current;
+    if (
+      !label ||
+      typeof anchor?.measureInWindow !== "function" ||
+      typeof root?.measureInWindow !== "function"
+    )
+      return;
+    root.measureInWindow((rx, ry, rw, rh) => {
+      if (token !== hoverTokenRef.current || !rw || !rh) return;
+      anchor.measureInWindow((ax, ay, _aw, ah) => {
+        if (token !== hoverTokenRef.current || root !== rootRef.current) return;
+        const maxWidth = Math.min(340, Math.max(180, rw - 16));
+        const left = Math.max(8, Math.min(ax - rx, rw - maxWidth - 8));
+        const y = ay - ry;
+        setTooltip({
+          label,
+          detail: detail !== label ? detail : undefined,
+          maxWidth,
+          left,
+          ...(y < 56
+            ? { top: y + ah + 6 }
+            : { bottom: Math.max(8, rh - y + 6) }),
+        });
+      });
+    });
+  };
+
   const cacheKey = cwd ?? "";
   const cached = bundleCache.get(cacheKey) ?? null;
   const [selection, setSelection] = useState({
@@ -1503,8 +1582,10 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
     ? (teamNames.find((name) => name !== activeName) ?? "")
     : (draft.default ?? "");
 
-  return (
+  const editor = (
     <ScrollView
+      onScroll={dismissTooltip}
+      scrollEventThrottle={16}
       keyboardShouldPersistTaps="handled"
       style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
       contentContainerStyle={{
@@ -1784,6 +1865,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                     <>
                       {failover.fallbacks.map((spec, idx) => (
                         <RoleModelRow
+                          onHoverPicker={onHoverPicker}
                           key={`coord-fallback-${idx}`}
                           theme={theme}
                           compact={compact}
@@ -1855,6 +1937,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             >
               <SettingsCard>
                 <RoleModelRow
+                  onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
                   lang={lang}
@@ -1884,6 +1967,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             <SettingsSection title={t.sectionDevops} info={t.sectionDevopsInfo}>
               <SettingsCard>
                 <RoleModelRow
+                  onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
                   lang={lang}
@@ -1969,6 +2053,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
               <SettingsCard>
                 {activePreset.codeReviewers.map((rev, idx) => (
                   <RoleModelRow
+                    onHoverPicker={onHoverPicker}
                     key={`code-rev-${idx}`}
                     theme={theme}
                     compact={compact}
@@ -2030,6 +2115,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             >
               <SettingsCard>
                 <RoleModelRow
+                  onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
                   lang={lang}
@@ -2070,6 +2156,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                   <>
                     {activePreset.planReviewers.map((rev, idx) => (
                       <RoleModelRow
+                        onHoverPicker={onHoverPicker}
                         key={`plan-rev-${idx}`}
                         theme={theme}
                         compact={compact}
@@ -2303,6 +2390,54 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
         </Modal.Content>
       </Modal>
     </ScrollView>
+  );
+  return (
+    <View
+      ref={rootRef}
+      style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}
+    >
+      {editor}
+      {tooltip ? (
+        <View
+          style={{
+            pointerEvents: "none",
+            position: "absolute",
+            left: tooltip.left,
+            top: tooltip.top,
+            bottom: tooltip.bottom,
+            maxWidth: tooltip.maxWidth,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            borderRadius: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            zIndex: 50,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.foreground,
+              fontSize: 12,
+              fontWeight: "600",
+            }}
+          >
+            {tooltip.label}
+          </Text>
+          {tooltip.detail ? (
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 11,
+                fontFamily: MONO_FONT,
+              }}
+            >
+              {tooltip.detail}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
   );
 }
 

@@ -11,6 +11,10 @@ import {
   readTeamRoleLabel,
 } from "../shared/agents.ts";
 import {
+  compareHistoryTrees,
+  HISTORY_PAGE_DEFAULT_LIMIT,
+  HISTORY_PAGE_MAX_LIMIT,
+  type HistoryTreesPageDto,
   type AgentRoleDto,
   type AgentTreeSnapshotDto,
   type ConfigBundleDto,
@@ -2120,36 +2124,63 @@ function resolveRootAgentId(
   return current;
 }
 
+// History visits every root. Index reverse links and groups once per snapshot.
+function indexHandoffs(liveMap: Map<string, LiveAgentRecord>) {
+  const groups = new Map<string, string[]>();
+  const reverse = new Map<string, string[]>();
+  function add(
+    index: Map<string, string[]>,
+    key: string | null | undefined,
+    id: string,
+  ) {
+    if (!key) return;
+    const bucket = index.get(key) ?? [];
+    bucket.push(id);
+    index.set(key, bucket);
+  }
+  for (const a of liveMap.values()) {
+    if (a.background || a.parentAgentId) continue;
+    add(groups, a.handoffGroup, a.id);
+    add(reverse, a.handoffTo, a.id);
+    add(reverse, a.handoffFrom, a.id);
+  }
+  return { groups, reverse };
+}
+
 function collectCoordinatorLineage(
   rootId: string,
   liveMap: Map<string, LiveAgentRecord>,
+  index?: ReturnType<typeof indexHandoffs>,
 ): LiveAgentRecord[] {
   const start = liveMap.get(rootId);
   if (!start) return [];
   const ids = new Set<string>([start.id]);
   const queue: LiveAgentRecord[] = [start];
+  const visitedGroups = new Set<string>();
 
-  while (queue.length > 0) {
-    const cur = queue.shift()!;
+  for (let i = 0; i < queue.length; i++) {
+    const cur = queue[i];
     const neighbors: Array<string | null | undefined> = [
       cur.handoffFrom,
       cur.handoffTo,
     ];
-    if (cur.handoffGroup) {
+    const group =
+      cur.handoffGroup && !visitedGroups.has(cur.handoffGroup)
+        ? cur.handoffGroup
+        : null;
+    if (group) visitedGroups.add(group);
+    if (index) {
+      if (group) neighbors.push(...(index.groups.get(group) ?? []));
+      neighbors.push(...(index.reverse.get(cur.id) ?? []));
+    } else {
       for (const candidate of liveMap.values()) {
+        if (candidate.background || candidate.parentAgentId) continue;
         if (
-          !candidate.background &&
-          !candidate.parentAgentId &&
-          candidate.handoffGroup === cur.handoffGroup
-        ) {
+          (group && candidate.handoffGroup === group) ||
+          candidate.handoffTo === cur.id ||
+          candidate.handoffFrom === cur.id
+        )
           neighbors.push(candidate.id);
-        }
-      }
-    }
-    for (const candidate of liveMap.values()) {
-      if (candidate.background || candidate.parentAgentId) continue;
-      if (candidate.handoffTo === cur.id || candidate.handoffFrom === cur.id) {
-        neighbors.push(candidate.id);
       }
     }
     for (const nextId of neighbors) {
@@ -2379,21 +2410,7 @@ function toGraphNode(
   };
 }
 
-export function buildAgentTree(
-  rootId: string,
-  liveMap: Map<string, LiveAgentRecord>,
-  lang: UiLanguage,
-  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>,
-): AgentTreeSnapshotDto | null {
-  const rawRoot = liveMap.get(rootId);
-  if (!rawRoot || rawRoot.background) return null;
-
-  const lineage = collectCoordinatorLineage(rootId, liveMap);
-  const activeRoot =
-    lineage.find((c) => !c.handoffTo || !liveMap.has(c.handoffTo)) ??
-    lineage[lineage.length - 1] ??
-    rawRoot;
-
+function buildChildrenByParentMap(liveMap: Map<string, LiveAgentRecord>) {
   const childrenByParent = new Map<string, LiveAgentRecord[]>();
   for (const agent of liveMap.values()) {
     if (
@@ -2409,6 +2426,30 @@ export function buildAgentTree(
   for (const list of childrenByParent.values()) {
     list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
+
+  return childrenByParent;
+}
+
+export function buildAgentTree(
+  rootId: string,
+  liveMap: Map<string, LiveAgentRecord>,
+  lang: UiLanguage,
+  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>,
+  precomputedChildren?: ReadonlyMap<string, LiveAgentRecord[]>,
+  precomputedLineage?: LiveAgentRecord[],
+): AgentTreeSnapshotDto | null {
+  const rawRoot = liveMap.get(rootId);
+  if (!rawRoot || rawRoot.background) return null;
+
+  const lineage =
+    precomputedLineage ?? collectCoordinatorLineage(rootId, liveMap);
+  const activeRoot =
+    lineage.find((c) => !c.handoffTo || !liveMap.has(c.handoffTo)) ??
+    lineage[lineage.length - 1] ??
+    rawRoot;
+
+  const childrenByParent =
+    precomputedChildren ?? buildChildrenByParentMap(liveMap);
 
   // Merge all subagents dispatched by any coordinator generation in the handoff chain.
   const rawDirectKids: LiveAgentRecord[] = [];
@@ -2570,11 +2611,14 @@ export function buildAgentTree(
     }
   }
 
+  const archived = activeRoot.archivedAt !== null;
   let runningCount = 0;
   let attentionCount = 0;
   let latestUpdated = activeRoot.updatedAt;
   const earliestCreated = lineage[0]?.createdAt ?? activeRoot.createdAt;
   for (const agent of allTreeAgents) {
+    if (agent.updatedAt > latestUpdated) latestUpdated = agent.updatedAt;
+    if (archived || agent.archivedAt !== null) continue;
     const isSuperseded = Boolean(
       agent.handoffTo && liveMap.has(agent.handoffTo),
     );
@@ -2586,19 +2630,20 @@ export function buildAgentTree(
     ) {
       attentionCount += 1;
     }
-    if (agent.updatedAt > latestUpdated) {
-      latestUpdated = agent.updatedAt;
-    }
   }
 
   let recovery: CoordinatorRecoveryStateDto | null = null;
-  if (recoveryStates) {
+  if (!archived && recoveryStates) {
     const activeCoordState = recoveryStates.get(activeRoot.id) ?? null;
     if (activeCoordState && activeCoordState.phase !== "handed_off") {
       recovery = activeCoordState;
     } else {
       for (const agent of allTreeAgents) {
-        if (agent.handoffTo && liveMap.has(agent.handoffTo)) continue;
+        if (
+          agent.archivedAt ||
+          (agent.handoffTo && liveMap.has(agent.handoffTo))
+        )
+          continue;
         const st = recoveryStates.get(agent.id);
         if (st && st.phase !== "handed_off") {
           recovery = st;
@@ -2612,6 +2657,9 @@ export function buildAgentTree(
   }
 
   return {
+    ...(archived
+      ? { archived: true, archivedAt: activeRoot.archivedAt, recovery: null }
+      : {}),
     rootAgentId: activeRoot.id,
     workspaceId: activeRoot.workspaceId,
     title:
@@ -2791,4 +2839,170 @@ export async function listActiveTrees(
 ): Promise<AgentTreeSnapshotDto[]> {
   const liveMap = await fetchLiveAgentMap(paseo);
   return listActiveTreesFromMap(liveMap, options);
+}
+
+// Bound local IPC latency and memory to 25 x 200 agents per client.
+const MAX_HISTORY_RAW_PAGES = 25;
+const MAX_CACHED_CLIENTS = 8;
+const HISTORY_CACHE_TTL_MS = 45_000;
+
+type HistorySnapshot = {
+  rawMap: ReadonlyMap<string, LiveAgentRecord>;
+  truncated: boolean;
+};
+type HistorySlot = {
+  snapshot: (HistorySnapshot & { expiresAt: number }) | null;
+  inFlight: Promise<HistorySnapshot> | null;
+};
+type HistoryInput = { language?: UiLanguage; cursor?: string; limit?: number };
+type HistoryOverlay = {
+  liveMap?: ReadonlyMap<string, LiveAgentRecord> | null;
+  recoveryStates?: ReadonlyMap<string, CoordinatorRecoveryStateDto>;
+};
+
+async function scanHistory(paseo: PaseoApi): Promise<HistorySnapshot> {
+  const rawMap = new Map<string, LiveAgentRecord>();
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 1; page <= MAX_HISTORY_RAW_PAGES; page++) {
+    const result = await listWorkspaceAgents(paseo, {
+      filter: { includeArchived: true },
+      sort: [{ key: "updated_at", direction: "desc" }],
+      page: { limit: 200, ...(cursor ? { cursor } : {}) },
+    });
+    for (const [id, agent] of parseAgentEntriesToMap(result.entries))
+      rawMap.set(id, agent);
+    if (!result.entries.length || !result.pageInfo?.hasMore) break;
+    if (page === MAX_HISTORY_RAW_PAGES) return { rawMap, truncated: true };
+    cursor = result.pageInfo.nextCursor ?? undefined;
+    if (!cursor || seen.has(cursor)) break;
+    seen.add(cursor);
+  }
+  return { rawMap, truncated: false };
+}
+
+export function listHistoryTreesFromMap(
+  { rawMap, truncated }: HistorySnapshot,
+  { language = "en", cursor, limit = HISTORY_PAGE_DEFAULT_LIMIT }: HistoryInput,
+  { liveMap, recoveryStates }: HistoryOverlay = {},
+): HistoryTreesPageDto {
+  const working = new Map(rawMap);
+  for (const agent of liveMap?.values() ?? []) {
+    if (agent.archivedAt) continue;
+    const cached = rawMap.get(agent.id);
+    if (
+      cached?.archivedAt &&
+      Math.max(Date.parse(cached.archivedAt), Date.parse(cached.updatedAt)) >=
+        Date.parse(agent.updatedAt)
+    )
+      continue;
+    working.set(agent.id, agent);
+  }
+  const children = buildChildrenByParentMap(working);
+  const handoffs = indexHandoffs(working);
+  const seen = new Set<string>();
+  const history: AgentTreeSnapshotDto[] = [];
+  for (const agent of working.values()) {
+    if (
+      agent.background ||
+      seen.has(agent.id) ||
+      hasSameTreeParent(agent, working)
+    )
+      continue;
+    if (agent.isTeamSubagent && !agent.isTeamEnabled) continue;
+    const lineage = collectCoordinatorLineage(agent.id, working, handoffs);
+    for (const coord of lineage) seen.add(coord.id);
+    const tree = buildAgentTree(
+      agent.id,
+      working,
+      language,
+      recoveryStates,
+      children,
+      lineage,
+    );
+    if (!tree?.isTeamChat) continue;
+    if (
+      !tree.archived &&
+      (tree.runningCount + tree.attentionCount > 0 || tree.recovery)
+    )
+      continue;
+    history.push(tree);
+  }
+  history.sort(compareHistoryTrees);
+  const totalCount = history.length;
+  let start = 0;
+  if (cursor !== undefined) {
+    const separator = cursor.indexOf("|");
+    const updatedAt = cursor.slice(0, separator);
+    const rootAgentId = cursor.slice(separator + 1);
+    const key = { updatedAt, rootAgentId };
+    start =
+      separator > 0 &&
+      rootAgentId.trim() &&
+      Number.isFinite(Date.parse(updatedAt))
+        ? history.findIndex((tree) => compareHistoryTrees(tree, key) > 0)
+        : -1;
+    if (start < 0)
+      return {
+        trees: [],
+        totalCount,
+        nextCursor: null,
+        hasMore: false,
+        truncated,
+      };
+  }
+  const trees = history.slice(
+    start,
+    start + Math.max(1, Math.min(limit, HISTORY_PAGE_MAX_LIMIT)),
+  );
+  const last = trees.at(-1);
+  const hasMore = start + trees.length < totalCount;
+  return {
+    trees,
+    totalCount,
+    truncated,
+    hasMore,
+    nextCursor:
+      hasMore && last ? `${last.updatedAt}|${last.rootAgentId}` : null,
+  };
+}
+
+export function createHistoryTreePager() {
+  const slots = new Map<PaseoApi, HistorySlot>();
+  async function snapshotFor(paseo: PaseoApi) {
+    let slot = slots.get(paseo);
+    if (!slot) {
+      if (slots.size >= MAX_CACHED_CLIENTS)
+        slots.delete(slots.keys().next().value!);
+      slot = { snapshot: null, inFlight: null };
+      slots.set(paseo, slot);
+    }
+    if (slot.snapshot && Date.now() < slot.snapshot.expiresAt)
+      return slot.snapshot;
+    if (slot.inFlight) return slot.inFlight;
+    slot.inFlight = scanHistory(paseo);
+    try {
+      const result = await slot.inFlight;
+      slot.snapshot = {
+        ...result,
+        expiresAt: Date.now() + HISTORY_CACHE_TTL_MS,
+      };
+      return result;
+    } finally {
+      slot.inFlight = null;
+    }
+  }
+  return {
+    async listHistoryTrees(
+      paseo: PaseoApi,
+      input: HistoryInput,
+      peek?: () => HistoryOverlay,
+    ) {
+      const snapshot = await snapshotFor(paseo);
+      return listHistoryTreesFromMap(snapshot, input, peek?.());
+    },
+    dispose() {
+      slots.clear();
+    },
+  };
 }
