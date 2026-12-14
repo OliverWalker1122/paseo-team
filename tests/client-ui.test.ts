@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import ts from "typescript";
+import { fileURLToPath } from "node:url";
+import {
+  applyLayoutWidth,
+  collectText,
+  createUiSandbox,
+  findNodes,
+  flushAsync,
+  type RenderedNode,
+} from "./support/virtual-rn.ts";
 import type {
   AgentTreeSnapshotDto,
   ConfigBundleDto,
@@ -12,398 +18,7 @@ import type {
 process.env.SKIP_DOTENV = "true";
 process.env.DOTENV_CONFIG_PATH = "/dev/null";
 
-interface RenderedNode {
-  type: string;
-  props: Record<string, unknown>;
-  children: Array<RenderedNode | string>;
-}
-
-interface HookSlot {
-  kind: "state" | "memo" | "effect";
-  value?: unknown;
-  deps?: readonly unknown[];
-  cleanup?: (() => void) | void;
-}
-
-class StatefulTreeRenderer {
-  private states = new Map<string, HookSlot[]>();
-  private pendingEffects: Array<{
-    slot: HookSlot;
-    effect: () => (() => void) | void;
-  }> = [];
-  private activeSlots: HookSlot[] | null = null;
-  private activeIdx = 0;
-  private lastElement: unknown = null;
-  public root: RenderedNode | string | null = null;
-
-  useState<T>(
-    initial: T | (() => T),
-  ): [T, (next: T | ((prev: T) => T)) => void] {
-    const slots = this.activeSlots!;
-    const idx = this.activeIdx++;
-    if (!slots[idx]) {
-      const initVal =
-        typeof initial === "function" ? (initial as () => T)() : initial;
-      slots[idx] = { kind: "state", value: initVal };
-    }
-    const slot = slots[idx];
-    const setter = (next: T | ((prev: T) => T)) => {
-      const prev = slot.value as T;
-      const resolved =
-        typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      if (!Object.is(prev, resolved)) slot.value = resolved;
-    };
-    return [slot.value as T, setter];
-  }
-
-  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-    const slots = this.activeSlots!;
-    const idx = this.activeIdx++;
-    const prev = slots[idx];
-    const unchanged =
-      prev?.deps &&
-      deps &&
-      prev.deps.length === deps.length &&
-      prev.deps.every((d, i) => Object.is(d, deps[i]));
-    if (unchanged) return prev.value as T;
-    const value = factory();
-    slots[idx] = { kind: "memo", value, deps };
-    return value;
-  }
-
-  useEffect(
-    effect: () => (() => void) | void,
-    deps?: readonly unknown[],
-  ): void {
-    const slots = this.activeSlots!;
-    const idx = this.activeIdx++;
-    const prev = slots[idx];
-    const unchanged =
-      prev?.deps &&
-      deps &&
-      prev.deps.length === deps.length &&
-      prev.deps.every((d, i) => Object.is(d, deps[i]));
-    if (unchanged) return;
-    const slot: HookSlot = prev ?? { kind: "effect" };
-    slot.deps = deps;
-    slots[idx] = slot;
-    this.pendingEffects.push({ slot, effect });
-  }
-
-  render(element: unknown): RenderedNode | string | null {
-    this.lastElement = element;
-    this.pendingEffects = [];
-    this.root = this.evalNode(element, "root");
-    const effects = [...this.pendingEffects];
-    this.pendingEffects = [];
-    for (const item of effects) {
-      if (typeof item.slot.cleanup === "function") item.slot.cleanup();
-      item.slot.cleanup = item.effect();
-    }
-    return this.root;
-  }
-
-  rerender(): RenderedNode | string | null {
-    return this.render(this.lastElement);
-  }
-
-  unmount(): void {
-    for (const slots of this.states.values()) {
-      for (const slot of slots) {
-        if (slot.kind === "effect" && typeof slot.cleanup === "function") {
-          slot.cleanup();
-          slot.cleanup = undefined;
-        }
-      }
-    }
-    this.states.clear();
-    this.root = null;
-  }
-
-  private evalNode(
-    node: unknown,
-    pathKey: string,
-  ): RenderedNode | string | null {
-    if (node === null || node === undefined || typeof node === "boolean") {
-      return null;
-    }
-    if (typeof node === "string" || typeof node === "number") {
-      return String(node);
-    }
-    if (Array.isArray(node)) {
-      const children = node
-        .map((c, idx) => this.evalNode(c, `${pathKey}[${idx}]`))
-        .filter((x): x is RenderedNode | string => x !== null);
-      return { type: "Fragment", props: {}, children };
-    }
-    if (typeof node === "object" && node !== null && "__vnode" in node) {
-      const vnode = node as unknown as {
-        type: unknown;
-        props: Record<string, unknown>;
-        key?: string | null;
-      };
-      const instanceKey = `${pathKey}/${
-        typeof vnode.type === "function"
-          ? vnode.type.name || "Anon"
-          : String(vnode.type)
-      }${vnode.key != null ? `#${vnode.key}` : ""}`;
-
-      if (typeof vnode.type === "function") {
-        const prevSlots = this.activeSlots;
-        const prevIdx = this.activeIdx;
-        let slots = this.states.get(instanceKey);
-        if (!slots) {
-          slots = [];
-          this.states.set(instanceKey, slots);
-        }
-        this.activeSlots = slots;
-        this.activeIdx = 0;
-        try {
-          const out = (vnode.type as (p: Record<string, unknown>) => unknown)(
-            vnode.props,
-          );
-          return this.evalNode(out, instanceKey);
-        } finally {
-          this.activeSlots = prevSlots;
-          this.activeIdx = prevIdx;
-        }
-      }
-
-      const resolvedProps = { ...vnode.props };
-      if (typeof resolvedProps.style === "function") {
-        resolvedProps.style = (
-          resolvedProps.style as (s: Record<string, boolean>) => unknown
-        )({ pressed: false, hovered: true });
-      }
-      const rawChildren = resolvedProps.children;
-      const childList = Array.isArray(rawChildren)
-        ? [...rawChildren]
-        : rawChildren !== undefined
-          ? [rawChildren]
-          : [];
-      if (resolvedProps.trailing !== undefined) {
-        childList.push(resolvedProps.trailing);
-      }
-      const children = childList
-        .map((c, idx) => this.evalNode(c, `${instanceKey}.${idx}`))
-        .filter((x): x is RenderedNode | string => x !== null);
-      return { type: String(vnode.type), props: resolvedProps, children };
-    }
-    return null;
-  }
-}
-
-function collectText(node: RenderedNode | string | null): string {
-  if (!node) return "";
-  if (typeof node === "string") return node;
-  const own = [node.props.label, node.props.title, node.props.hint]
-    .filter((v): v is string => typeof v === "string" && v.length > 0)
-    .join(" ");
-  const kids = node.children.map((c) => collectText(c)).join(" ");
-  return [own, kids].filter(Boolean).join(" ");
-}
-
-function findNodes(
-  node: RenderedNode | string | null,
-  pred: (n: RenderedNode) => boolean,
-  out: RenderedNode[] = [],
-): RenderedNode[] {
-  if (!node || typeof node === "string") return out;
-  if (pred(node)) out.push(node);
-  for (const c of node.children) findNodes(c, pred, out);
-  return out;
-}
-
-const uiSandbox = {
-  renderer: new StatefulTreeRenderer(),
-  locale: "zh-CN",
-  workspaces: new Map<
-    string,
-    { id: string; directory: string; name: string }
-  >(),
-  rpcHandlers: new Map<string, (input: unknown) => Promise<unknown>>(),
-  subListeners: new Map<
-    string,
-    Set<{ input: unknown; onEvent: (ev: unknown) => void }>
-  >(),
-  toasts: [] as Array<{ message: string; variant?: string }>,
-  composer: null as Record<string, unknown> | null,
-  emitSubscription(name: string, event: unknown) {
-    for (const sub of this.subListeners.get(name) ?? []) {
-      sub.onEvent(event);
-    }
-  },
-  reset() {
-    this.renderer.unmount();
-    this.renderer = new StatefulTreeRenderer();
-    this.locale = "zh-CN";
-    this.workspaces.clear();
-    this.rpcHandlers.clear();
-    this.subListeners.clear();
-    this.toasts.length = 0;
-    this.composer = null;
-  },
-};
-
-(globalThis as Record<string, unknown>).__paseoUiSandbox = uiSandbox;
-
-const VIRTUAL_PREFIX = pathToFileURL("/__paseo_virtual__/").href;
-const VIRTUAL_SPECIFIERS: Record<string, string> = {
-  react: `${VIRTUAL_PREFIX}react.mjs`,
-  "react/jsx-runtime": `${VIRTUAL_PREFIX}jsx-runtime.mjs`,
-  "react-native": `${VIRTUAL_PREFIX}react-native.mjs`,
-  "@getpaseo/plugin/client": `${VIRTUAL_PREFIX}paseo-client.mjs`,
-  "@getpaseo/plugin/client/ui": `${VIRTUAL_PREFIX}paseo-client-ui.mjs`,
-};
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (VIRTUAL_SPECIFIERS[specifier]) {
-      return { url: VIRTUAL_SPECIFIERS[specifier], shortCircuit: true };
-    }
-    return nextResolve(specifier, context);
-  },
-  load(url, context, nextLoad) {
-    if (url === VIRTUAL_SPECIFIERS.react) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `
-          const sb = () => globalThis.__paseoUiSandbox.renderer;
-          export const Fragment = "Fragment";
-          export function useState(init) { return sb().useState(init); }
-          export function useRef(initial) { return sb().useState(() => ({current: initial}))[0]; }
-          export function useMemo(fn, deps) { return sb().useMemo(fn, deps); }
-          export function useEffect(fn, deps) { return sb().useEffect(fn, deps); }
-          export function createElement(type, props, ...children) {
-            return { __vnode: true, type, props: { ...(props || {}), children } };
-          }
-          export default { Fragment, useState, useMemo, useEffect, createElement };
-        `,
-      };
-    }
-    if (url === VIRTUAL_SPECIFIERS["react/jsx-runtime"]) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `
-          export const Fragment = "Fragment";
-          export function jsx(type, props, key) {
-            return { __vnode: true, type, props: props || {}, key };
-          }
-          export const jsxs = jsx;
-        `,
-      };
-    }
-    if (url === VIRTUAL_SPECIFIERS["react-native"]) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `
-          export const View = "View";
-          export const Text = "Text";
-          export const Pressable = "Pressable";
-          export const ScrollView = "ScrollView";
-          export const TextInput = "TextInput";
-          export const Platform = { OS: "web" };
-        `,
-      };
-    }
-    if (url === VIRTUAL_SPECIFIERS["@getpaseo/plugin/client"]) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `
-          const sb = () => globalThis.__paseoUiSandbox;
-          export function defineTranslations(config) {
-            return {
-              resources: config.resources,
-              message(key) { return { __i18nKey: key, resources: config.resources }; },
-            };
-          }
-          export function useTranslation() {
-            return { locale: sb().locale };
-          }
-          export function useComposer() {
-            if (!sb().composer) throw new Error("Missing mock composer");
-            return sb().composer;
-          }
-          export function useWorkspace(workspaceId, selector) {
-            const ws = sb().workspaces.get(workspaceId) || { id: workspaceId, directory: "", name: workspaceId };
-            return selector(ws);
-          }
-          export function useRpc(contract) {
-            return sb().renderer.useMemo(() => async (input) => {
-              const fn = sb().rpcHandlers.get(contract.name);
-              if (!fn) throw new Error("Unhandled RPC: " + contract.name);
-              return await fn(input);
-            }, [contract.name]);
-          }
-          export function useSubscription(contract, input, onEvent) {
-            sb().renderer.useEffect(() => {
-              let set = sb().subListeners.get(contract.name);
-              if (!set) {
-                set = new Set();
-                sb().subListeners.set(contract.name, set);
-              }
-              const entry = { input, onEvent };
-              set.add(entry);
-              return () => { set.delete(entry); };
-            }, [contract.name, input]);
-          }
-        `,
-      };
-    }
-    if (url === VIRTUAL_SPECIFIERS["@getpaseo/plugin/client/ui"]) {
-      return {
-        format: "module",
-        shortCircuit: true,
-        source: `
-          const sb = () => globalThis.__paseoUiSandbox;
-          export const Icon = "Icon";
-          export const Loading = "Loading";
-          export const ScrollView = "ScrollView";
-          export const SidebarRow = "SidebarRow";
-          export const WorkspaceRowBadge = "WorkspaceRowBadge";
-          export const SettingsCard = "SettingsCard";
-          export const SettingsRow = "SettingsRow";
-          export const SettingsSection = "SettingsSection";
-          export const SettingsSelect = "SettingsSelect";
-          export const SettingsSwitch = "SettingsSwitch";
-          export const TextInput = "TextInput";
-          export const Toggle = "Toggle";
-          export const Modal = Object.assign(
-            function Modal(props) {
-              if (!props.open) return null;
-              return { __vnode: true, type: "Modal", props };
-            },
-            { Content: "ModalContent" }
-          );
-          export function useToast() {
-            return sb().renderer.useMemo(() => ({
-              show(message, opts) { sb().toasts.push({ message, variant: opts?.variant }); },
-              error(message) { sb().toasts.push({ message, variant: "error" }); },
-            }), []);
-          }
-        `,
-      };
-    }
-    if (url.endsWith(".tsx")) {
-      const filePath = fileURLToPath(url);
-      const raw = readFileSync(filePath, "utf8");
-      const out = ts.transpileModule(raw, {
-        fileName: filePath,
-        compilerOptions: {
-          module: ts.ModuleKind.ESNext,
-          target: ts.ScriptTarget.ES2022,
-          jsx: ts.JsxEmit.ReactJSX,
-        },
-      });
-      return { format: "module", shortCircuit: true, source: out.outputText };
-    }
-    return nextLoad(url, context);
-  },
-});
+const uiSandbox = createUiSandbox({ defaultHovered: true });
 
 const THEME = {
   appearance: "dark" as const,
@@ -970,6 +585,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
       });
       await new Promise((r) => setTimeout(r, 10));
       uiSandbox.renderer.rerender();
+      assertPopoverBudget(230);
       const textAfterLoad = collectText(uiSandbox.renderer.root);
       assert.match(textAfterLoad, /Antigravity/);
       assert.match(textAfterLoad, /Claude/);
@@ -1177,7 +793,8 @@ test("Fresh locks only the submitting RPC and retries without a handoff event", 
   // failed checklist without ever publishing handoffTo.
   const retry = openPopover();
   await retry();
-  assert.match(collectText(uiSandbox.renderer.rerender()), /交接清单仍在生成/);
+  uiSandbox.renderer.rerender();
+  assertUnclampedMessage(/交接清单仍在生成/);
   assert.equal(freshMenu().disabled, false);
   assert.equal(closes, 1);
   assert.equal(confirmButton().disabled, false);
@@ -1780,6 +1397,7 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
       sampleTree({
         rootAgentId: "coord-hist-1",
         title: "已完成历史任务",
+        cwd: "",
         runningCount: 0,
         attentionCount: 0,
       }),
@@ -1788,6 +1406,12 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.renderer.rerender();
 
   // Running tab starts collapsed just like History tab: shows both rows + live status counts, NOT expanded DAG cards yet
+  const statusRails = () =>
+    findNodes(
+      uiSandbox.renderer.root,
+      (n) => styleOf(n).width === 3 && styleOf(n).alignSelf === "stretch",
+    );
+  assert.equal(statusRails().length, 2);
   const runningViewText = collectText(uiSandbox.renderer.root);
   assert.match(runningViewText, /当前 \(2\)/);
   assert.match(runningViewText, /历史 \(1\)/);
@@ -1830,7 +1454,8 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   uiSandbox.renderer.rerender();
 
   const collapsedHistoryText = collectText(uiSandbox.renderer.root);
-  assert.match(collapsedHistoryText, /已完成历史任务/);
+  assert.equal(statusRails().length, 0);
+  assert.match(collapsedHistoryText, /已完成历史任务\s+3 个会话/);
   assert.doesNotMatch(collapsedHistoryText, /点击上方任意角色卡片/);
 
   // Click history row to expand its inline DAG
@@ -1930,6 +1555,23 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     /antigravity\/gemini-4-neon/,
   );
 
+  const command = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Text" && collectText(n) === "/paseo-team",
+  )[0];
+  assert.equal(styleOf(command).backgroundColor, "rgba(59, 130, 246, 0.12)");
+  assert.equal(styleOf(command).borderColor, "rgba(59, 130, 246, 0.4)");
+  const details = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Pressable",
+  )[0];
+  (details.props.onPress as () => void)();
+  const raw = findNodes(
+    uiSandbox.renderer.rerender(),
+    (n) => n.type === "Text" && collectText(n) === parsedV7.rawText,
+  )[0];
+  assert.equal(styleOf(raw).fontFamily, "monospace");
+
   // 4. CoordinatorHandoffCard + CoordinatorRecoveryBanner + Failover setup controls
   const { createCoordinatorHandoffCard } =
     await import("../client/HandoffTimelineItem.tsx");
@@ -1943,6 +1585,9 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
     __vnode: true,
     type: HandoffCard,
     props: {
+      navigation: {
+        openAgent: (x: { agentId: string }) => openedAgents.push(x),
+      },
       agentId: "coord-1",
       theme: THEME,
       item: {
@@ -1973,7 +1618,28 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   });
   const cardText = collectText(uiSandbox.renderer.root);
   assert.match(cardText, /主控已交接至备用模型标签页/);
-  assert.match(cardText, /claude\/claude-opus-5-5 -> codex\/gpt-6\.2-astra/);
+  assert.match(cardText, /claude\/claude-opus-5-5 → codex\/gpt-6\.2-astra/);
+  assert.doesNotMatch(cardText, /->/);
+  assert.equal(cardText.match(/→/g)?.length, 1);
+  assert.equal(
+    findNodes(uiSandbox.renderer.root, (n) => n.props.name === "ArrowRight")
+      .length,
+    0,
+  );
+  const openAgentBtn = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "Pressable" &&
+      styleOf(n).backgroundColor === THEME.colors.accent,
+  )[0];
+  assert.equal(
+    findNodes(openAgentBtn, (n) => n.type === "Icon")[0].props.color,
+    THEME.colors.accentForeground,
+  );
+  assert.equal(
+    styleOf(findNodes(openAgentBtn, (n) => n.type === "Text")[0]).color,
+    THEME.colors.accentForeground,
+  );
   assert.match(cardText, /已保留 1 个原 Developer/);
   const openGraphBtn = findNodes(
     uiSandbox.renderer.root,
@@ -1982,6 +1648,24 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.ok(openGraphBtn);
   (openGraphBtn.props.onPress as () => void)();
   assert.deepEqual(openedFromCard, [{ ws: "wks_demo", target: "coord-2" }]);
+  const freshCard = uiSandbox.renderer.render({
+    __vnode: true,
+    type: HandoffCard,
+    props: {
+      theme: THEME,
+      item: {
+        data: {
+          direction: "from",
+          reason: "fresh",
+          fromModel: "main/same",
+          toModel: "main/same",
+          preservedSubagents: [],
+        },
+      },
+    },
+  });
+  assert.equal(collectText(freshCard).match(/main\/same/g)?.length, 1);
+  assert.doesNotMatch(collectText(freshCard), /→|->/);
 
   // Recovery banner & manual handoff button in WorkspaceConversationGraphPanel
   const recoveryCalls: unknown[] = [];
@@ -2546,7 +2230,7 @@ async function openTeamSetup(
 
   const renderer = uiSandbox.renderer;
   const flush = async () => {
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await flushAsync();
     renderer.rerender();
   };
   renderer.render({
@@ -3366,6 +3050,7 @@ test("SwitchPresetPopover renders bilingual preset cards, switches preset zero-t
     });
     await new Promise((r) => setTimeout(r, 10));
     uiSandbox.renderer.rerender();
+    assertPopoverBudget(compact ? 190 : 210);
   };
 
   // 1. Open in Chinese compact mode: lists all presets with summaries and default badge
@@ -3430,10 +3115,7 @@ test("SwitchPresetPopover renders bilingual preset cards, switches preset zero-t
   await (draftBtn.props.onPress as () => Promise<void>)();
   uiSandbox.renderer.rerender();
   assert.equal(closeCount, 1); // Did not silently close with unset roles
-  assert.match(
-    collectText(uiSandbox.renderer.root),
-    /已切换为「DraftPreset」，但以下角色尚未选模型/,
-  );
+  assertUnclampedMessage(/已切换为「DraftPreset」，但以下角色尚未选模型/);
 
   // 4. Click "恢复跟随默认": sends preset: null, resets menu item title and closes
   const resetBtn = findNodes(
@@ -3486,10 +3168,7 @@ test("SwitchPresetPopover renders bilingual preset cards, switches preset zero-t
   await (enResetBtn.props.onPress as () => Promise<void>)();
   uiSandbox.renderer.rerender();
   assert.equal(closeCount, 2);
-  assert.match(
-    collectText(uiSandbox.renderer.root),
-    /already handed off to coord-2/,
-  );
+  assertUnclampedMessage(/already handed off to coord-2/);
 
   // Static Hermes safety check on PresetSwitcherPopover
   const switcherSrc = readFileSync(
@@ -3687,4 +3366,333 @@ test("composer pills include background workspace members and isolate unrelated 
   mock.pushAgentUpsert({ ...remote, id: "dev" });
   assert.equal(mock.pills.has("dev"), false);
   assert.equal(mock.pills.get("coord")?.label, "团队 · 1 运行中");
+});
+
+test("virtual RN keeps trailing controls separate and visits them after the body", () => {
+  const button = (label: string) => ({
+    __vnode: true,
+    type: "Pressable",
+    props: {
+      label,
+      style: ({ hovered }: { hovered: boolean }) => ({
+        opacity: hovered ? 0.9 : 1,
+      }),
+    },
+  });
+  for (const defaultHovered of [false, true]) {
+    uiSandbox.reset({ defaultHovered });
+    const root = uiSandbox.renderer.render({
+      __vnode: true,
+      type: "SettingsSection",
+      props: { children: button("body"), trailing: button("action") },
+    });
+    assert.ok(root && typeof root !== "string");
+    assert.equal(root.children.length, 1);
+    assert.equal(collectText(root.trailing ?? null), "action");
+    assert.equal(collectText(root), "body action");
+    const controls = findNodes(root, (n) => n.type === "Pressable");
+    assert.deepEqual(controls.map(collectText), ["body", "action"]);
+    assert.deepEqual(controls[1].props.style, {
+      opacity: defaultHovered ? 0.9 : 1,
+    });
+  }
+});
+
+test("withAlpha normalizes short and long hex, RGB and HSL and replaces existing alpha", async () => {
+  const { withAlpha } = await import("../client/ui-theme.ts");
+  for (const color of [
+    "#f80",
+    "#F803",
+    "#ff8800",
+    "#FF880080",
+    "rgb(255, 136, 0)",
+    "rgba(255,136,0,.7)",
+    "rgb(255 136 0)",
+    "rgba(255 136 0 / 80%)",
+    "hsl(32, 100%, 50%)",
+    "hsla(32, 100%, 50%, .5)",
+    "hsl(392deg 100% 50% / 20%)",
+    "hsla(-328 100% 50%/.6)",
+  ]) {
+    assert.equal(
+      withAlpha(color, 0.12, "fallback"),
+      "rgba(255, 136, 0, 0.12)",
+      color,
+    );
+  }
+  for (const color of [
+    "hsl(.5turn 100% 50%)",
+    "hsl(3.141592653589793rad 100% 50%)",
+    "RGB(0%, 100%, 100%)",
+    "rgba(0% 100% 100% / .75)",
+  ]) {
+    assert.equal(
+      withAlpha(color, 0.4, "fallback"),
+      "rgba(0, 255, 255, 0.4)",
+      color,
+    );
+  }
+  assert.equal(withAlpha("rgb(50% 50% 50%)", 2, "x"), "rgba(128, 128, 128, 1)");
+  assert.equal(withAlpha(" #000 ", -1, "x"), "rgba(0, 0, 0, 0)");
+  for (const color of [
+    "",
+    "#abcdz",
+    "#12345",
+    "#1234567",
+    "var(--accent)",
+    "red",
+    "rgb(a b c)",
+    "rgb(1,,3)",
+    "rgba(0 0 0 / bad)",
+    "rgb(1 2 3 / 1 / 2)",
+    "rgb(0,0,0,0,0)",
+    "rgb(0 0 0 0)",
+    "hsl(10 20 30)",
+    "hsla(2foo 30% 40%)",
+    "hsl(0 10% a%)",
+  ]) {
+    assert.equal(withAlpha(color, 0.4, "fallback"), "fallback", color);
+  }
+  for (const alpha of [NaN, Infinity, -Infinity])
+    assert.equal(withAlpha("#fff", alpha, "fallback"), "fallback");
+});
+
+test("UI tokens derive semantic pairs, font metrics and every role icon", async () => {
+  const { resolveUiTokens, roleIconName, MONO_FONT } =
+    await import("../client/ui-theme.ts");
+  const desktop = resolveUiTokens(THEME, false);
+  assert.equal(MONO_FONT, "monospace");
+  assert.deepEqual(desktop.telemetry, {
+    fontFamily: MONO_FONT,
+    fontVariant: ["tabular-nums"],
+  });
+  for (const [tone, rgb] of [
+    ["accent", "59, 130, 246"],
+    ["success", "34, 197, 94"],
+    ["warning", "245, 158, 11"],
+    ["danger", "239, 68, 68"],
+  ] as const) {
+    assert.equal(desktop[`${tone}Soft`], "rgba(" + rgb + ", 0.12)");
+    assert.equal(desktop[`${tone}Border`], "rgba(" + rgb + ", 0.4)");
+  }
+  const compact = resolveUiTokens(
+    { colors: { ...THEME.colors, accent: "named" } },
+    true,
+  );
+  assert.equal(compact.accentSoft, THEME.colors.surface2);
+  assert.equal(compact.accentBorder, "named");
+  assert.ok(compact.title < desktop.title && compact.body < desktop.body);
+  const custom = {
+    ...THEME,
+    fontSize: { sm: 10, base: 15, lg: 17, xl: 21, code: 13 },
+  };
+  const sizes = resolveUiTokens(custom, true);
+  assert.deepEqual(
+    [
+      sizes.small,
+      sizes.body,
+      sizes.title,
+      sizes.code,
+      resolveUiTokens(custom, false).title,
+    ],
+    [10, 15, 17, 13, 21],
+  );
+  const roles = [
+    "coordinator",
+    "expert",
+    "plan-reviewer",
+    "developer",
+    "devops",
+    "code-reviewer",
+    "subagent",
+  ] as const;
+  assert.deepEqual(roles.map(roleIconName), [
+    "Compass",
+    "Brain",
+    "FileSearch",
+    "Code2",
+    "Terminal",
+    "ScanSearch",
+    "Bot",
+  ]);
+});
+
+function assertUnclampedMessage(pattern: RegExp) {
+  const message = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "Text" && pattern.test(collectText(n)),
+  )[0];
+  assert.ok(message);
+  assert.equal(message.props.numberOfLines, undefined);
+}
+
+function assertPopoverBudget(scrollHeight: number) {
+  const root = uiSandbox.renderer.root;
+  assert.ok(root && typeof root !== "string");
+  assert.equal(styleOf(root).maxHeight, 440);
+  const scroll = findNodes(root, (n) => n.type === "ScrollView")[0];
+  assert.equal(styleOf(scroll).maxHeight, scrollHeight);
+  assert.equal(styleOf(scroll).flexShrink, 1);
+}
+
+function styleOf(node: RenderedNode) {
+  return (node.props.style ?? {}) as Record<string, unknown>;
+}
+
+test("AgentTreeCanvas connects only single-row branches and leaves wrapped peers unconnected", async () => {
+  uiSandbox.reset();
+  const { ConversationTeamScreen } =
+    await import("../client/TeamGraphPanel.tsx");
+  const { renderer } = uiSandbox;
+  const render = (compact: boolean) =>
+    renderer.render({
+      __vnode: true,
+      type: ConversationTeamScreen,
+      props: {
+        theme: THEME,
+        layout: { compact },
+        params: { workspaceId: "wks_demo", agentId: "coord-1" },
+      },
+    });
+  function publish(
+    count: number,
+    { summary = false, following = false, coordinators = false } = {},
+  ) {
+    const tree = sampleTree({
+      totalAgents: coordinators ? count : count + 2,
+      runningCount: summary ? 0 : 1,
+    });
+    const layer = tree.layers[coordinators ? 0 : 2];
+    layer.nodes = Array.from({ length: count }, (_, i) => ({
+      ...layer.nodes[0],
+      agentId: coordinators ? "coord-" + (i + 1) : "reviewer-" + i,
+      label: (coordinators ? "Coordinator " : "Reviewer ") + i,
+    }));
+    if (coordinators) tree.layers = [layer];
+    else if (following) tree.layers = [tree.layers[0], layer, tree.layers[1]];
+    uiSandbox.emitSubscription("paseo_team.conversation.watch", {
+      workspaceId: "wks_demo",
+      viewerAgentId: "coord-1",
+      rootAgentId: "coord-1",
+      tree,
+    });
+    renderer.rerender();
+  }
+  function resize(width: number) {
+    applyLayoutWidth(renderer.root, (n) => {
+      assert.equal(styleOf(n).paddingHorizontal ?? 0, 0);
+      return width;
+    });
+    renderer.rerender();
+  }
+  const buses = () =>
+    findNodes(renderer.root, (n) => styleOf(n).height === 2).map(
+      (n) => styleOf(n).width,
+    );
+  const rows = () =>
+    findNodes(
+      renderer.root,
+      (n) =>
+        n.type === "View" &&
+        styleOf(n).justifyContent === "center" &&
+        styleOf(n).width === "100%" &&
+        /Reviewer \d/.test(collectText(n)) &&
+        !!styleOf(n).flexWrap,
+    );
+  function assertPeers(counts: number[]) {
+    const peers = rows();
+    assert.deepEqual(
+      peers.map((row) => findNodes(row, (n) => n.type === "Pressable").length),
+      counts,
+    );
+    assert.ok(peers.every((n) => styleOf(n).flexWrap === "nowrap"));
+    assert.deepEqual(buses(), []);
+    const group = findNodes(renderer.root, (n) =>
+      n.children.includes(peers[0]),
+    )[0];
+    assert.equal(styleOf(group).gap, 12);
+    assert.deepEqual(group.children, peers);
+    assert.equal(findNodes(group, (n) => styleOf(n).width === 2).length, 0);
+  }
+
+  render(false);
+  publish(3);
+  assert.deepEqual(buses(), []);
+  assert.equal(styleOf(rows()[0]).flexWrap, "wrap");
+  resize(760);
+  assertPeers([2, 1]);
+  resize(587.4);
+  assertPeers([1, 1, 1]);
+  resize(587.6);
+  assertPeers([2, 1]);
+  publish(4, { following: true });
+  resize(1280);
+  assertPeers([3, 1]);
+  resize(760);
+  assertPeers([2, 2]);
+  resize(1280);
+  publish(3);
+  assert.deepEqual(buses(), [600]);
+  assert.deepEqual(
+    findNodes(renderer.root, (n) => styleOf(n).position === "absolute").map(
+      (n) => styleOf(n).left,
+    ),
+    [-2.5, 297.5, 597.5],
+  );
+  publish(2);
+  assert.deepEqual(buses(), [302]);
+  publish(2, { summary: true });
+  assert.deepEqual(buses(), [302, 302]);
+  publish(2, { coordinators: true });
+  assert.deepEqual(buses(), []);
+  assert.equal(
+    findNodes(renderer.root, (n) => styleOf(n).width === 2).length,
+    0,
+  );
+  publish(2, { coordinators: true, summary: true });
+  assert.deepEqual(buses(), [302]);
+  publish(3, { following: true });
+  assert.deepEqual(buses(), [600, 600]);
+  render(true);
+  resize(1280);
+  assert.deepEqual(buses(), []);
+  assert.equal(styleOf(rows()[0]).flexDirection, "column");
+  assert.equal(
+    findNodes(
+      rows()[0],
+      (n) => n.type === "Pressable" && styleOf(n).width === "100%",
+    ).length,
+    3,
+  );
+  renderer.unmount();
+});
+
+test("native settings hints show single-line focus snippets without moving suggestions inside the card", async () => {
+  const bundle = setupBundle();
+  bundle.config.teams.A.coordinatorFocus = "范围";
+  bundle.config.teams.A.developer.focus = "界".repeat(35) + "🔎继续";
+  const { find } = await openTeamSetup(bundle, "/focus-hints");
+  assert.match(String(find("SettingsRow", "主控").hint), / · 关注点: 范围$/);
+  assert.ok(
+    String(find("SettingsRow", "开发者").hint).endsWith(
+      " · 关注点: " + "界".repeat(35) + "🔎…",
+    ),
+  );
+  const trigger = find("Pressable", "开发者 · 关注点");
+  assert.equal(
+    (trigger.style as Record<string, unknown>).borderColor,
+    "rgba(59, 130, 246, 0.4)",
+  );
+  assert.ok(
+    collectText(uiSandbox.renderer.root).includes("尚未设置模型的角色"),
+  );
+  assert.equal(
+    findNodes(
+      uiSandbox.renderer.root,
+      (n) =>
+        n.type === "SettingsCard" &&
+        collectText(n).includes("尚未设置模型的角色"),
+    ).length,
+    0,
+  );
 });

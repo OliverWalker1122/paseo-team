@@ -12,6 +12,8 @@ import {
 import { UI_TEXT, type UiLanguage } from "../shared/i18n.ts";
 import { concreteModels } from "./model-suggestions.ts";
 import { toUiLanguage } from "./locale.ts";
+import { type HoverState, MONO_FONT, resolveUiTokens } from "./ui-theme.ts";
+import { ToneBadge } from "./ui-primitives.tsx";
 
 export interface FreshCoordinatorAgentMeta {
   agentId: string;
@@ -54,6 +56,8 @@ export function createFreshCoordinatorPopover(options: {
   return function FreshCoordinatorPopover(props: PluginButtonContentProps) {
     const agentId = props.context === "agent" ? props.agentId : "";
     const { theme, close } = props;
+    const isCompact = Boolean(props.layout?.compact);
+    const tokens = resolveUiTokens(theme, isCompact);
     const lang: UiLanguage = toUiLanguage(options.client.i18n?.locale);
     const t = UI_TEXT[lang];
     const meta = options.getAgentMeta(agentId);
@@ -217,14 +221,26 @@ export function createFreshCoordinatorPopover(options: {
       }
     };
 
-    const chipStyle = (selected: boolean) => ({
-      paddingHorizontal: 9,
-      paddingVertical: 5,
-      borderRadius: 7,
-      borderWidth: 1,
-      borderColor: selected ? theme.colors.accent : theme.colors.border,
-      backgroundColor: selected ? theme.colors.accent : theme.colors.surface2,
-    });
+    const chipStyle =
+      (selected: boolean) =>
+      ({ hovered }: HoverState) => ({
+        maxWidth: "100%" as const,
+        paddingHorizontal: 9,
+        paddingVertical: 5,
+        borderRadius: 7,
+        borderWidth: 1,
+        borderColor: selected
+          ? theme.colors.accent
+          : hovered
+            ? tokens.accentBorder
+            : theme.colors.border,
+        backgroundColor: selected
+          ? theme.colors.accent
+          : hovered
+            ? tokens.accentSoft
+            : theme.colors.surface0,
+        opacity: selected && hovered ? 0.9 : 1,
+      });
 
     const chipTextStyle = (selected: boolean) => ({
       color: selected ? theme.colors.accentForeground : theme.colors.foreground,
@@ -235,10 +251,11 @@ export function createFreshCoordinatorPopover(options: {
     return (
       <View
         style={{
-          width: 310,
+          width: isCompact ? 280 : 316,
+          maxHeight: 440,
           maxWidth: "100%",
           padding: 12,
-          gap: 10,
+          gap: 8,
           backgroundColor: theme.colors.surface1,
         }}
       >
@@ -266,17 +283,17 @@ export function createFreshCoordinatorPopover(options: {
           </Text>
         </View>
 
-        <ScrollView style={{ maxHeight: 280 }}>
+        <ScrollView style={{ maxHeight: isCompact ? 200 : 230, flexShrink: 1 }}>
           <View style={{ gap: 10 }}>
             {loading && availableProviders.length === 0 ? (
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 11.5,
-                }}
-              >
-                {t.freshPopoverLoading}
-              </Text>
+              <View style={{ alignItems: "flex-start" }}>
+                <ToneBadge
+                  theme={theme}
+                  tone="accent"
+                  dot
+                  label={t.freshPopoverLoading}
+                />
+              </View>
             ) : null}
 
             {availableProviders.length > 0 ? (
@@ -335,7 +352,12 @@ export function createFreshCoordinatorPopover(options: {
                         onPress={() => handleSelectModel(m.fullId)}
                         style={chipStyle(selected)}
                       >
-                        <Text style={chipTextStyle(selected)}>
+                        <Text
+                          style={{
+                            ...chipTextStyle(selected),
+                            fontFamily: MONO_FONT,
+                          }}
+                        >
                           {m.label || m.id}
                         </Text>
                       </Pressable>
@@ -431,6 +453,7 @@ export function createFreshCoordinatorPopover(options: {
 
         {errorText ? (
           <Text
+            accessibilityLabel={errorText}
             style={{
               color: theme.colors.statusDanger,
               fontSize: 11.5,
@@ -444,7 +467,7 @@ export function createFreshCoordinatorPopover(options: {
           accessibilityRole="button"
           disabled={busy}
           onPress={() => handleConfirm()}
-          style={{
+          style={({ hovered }: HoverState) => ({
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "center",
@@ -453,8 +476,8 @@ export function createFreshCoordinatorPopover(options: {
             paddingVertical: 8,
             borderRadius: 8,
             backgroundColor: theme.colors.accent,
-            opacity: busy ? 0.6 : 1,
-          }}
+            opacity: busy ? 0.6 : hovered ? 0.9 : 1,
+          })}
         >
           <Icon
             name="RefreshCw"

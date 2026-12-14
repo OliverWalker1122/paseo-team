@@ -12,6 +12,8 @@ import {
 } from "../shared/contracts.ts";
 import { UI_TEXT, type UiLanguage } from "../shared/i18n.ts";
 import { toUiLanguage } from "./locale.ts";
+import { type HoverState, MONO_FONT, resolveUiTokens } from "./ui-theme.ts";
+import { ToneBadge } from "./ui-primitives.tsx";
 
 export interface PresetSwitcherAgentMeta {
   agentId: string;
@@ -135,14 +137,16 @@ export function createPresetSwitcherPopover(options: {
     };
 
     const isCompact = Boolean(layout?.compact);
+    const tokens = resolveUiTokens(theme, isCompact);
 
     return (
       <View
         style={{
           width: isCompact ? 276 : 320,
+          maxHeight: 440,
           maxWidth: "100%",
           padding: 12,
-          gap: 10,
+          gap: 8,
           backgroundColor: theme.colors.surface1,
         }}
       >
@@ -196,6 +200,8 @@ export function createPresetSwitcherPopover(options: {
                 {t.presetPopoverActiveLabel}
               </Text>
               <Text
+                numberOfLines={1}
+                accessibilityLabel={activePresetName}
                 style={{
                   color: theme.colors.foreground,
                   fontSize: 12.5,
@@ -205,36 +211,19 @@ export function createPresetSwitcherPopover(options: {
                 {activePresetName}
               </Text>
             </View>
-            <View
-              style={{
-                paddingHorizontal: 7,
-                paddingVertical: 3,
-                borderRadius: 6,
-                backgroundColor: currentOverride
-                  ? theme.colors.accent
-                  : theme.colors.surface1,
-                borderWidth: currentOverride ? 0 : 1,
-                borderColor: theme.colors.border,
-              }}
-            >
-              <Text
-                style={{
-                  color: currentOverride
-                    ? theme.colors.accentForeground
-                    : theme.colors.foregroundMuted,
-                  fontSize: 10.5,
-                  fontWeight: "600",
-                }}
-              >
-                {currentOverride
+            <ToneBadge
+              theme={theme}
+              tone={currentOverride ? "accent" : "neutral"}
+              label={
+                currentOverride
                   ? t.presetPopoverPinnedBadge
-                  : t.presetPopoverDefaultBadge}
-              </Text>
-            </View>
+                  : t.presetPopoverDefaultBadge
+              }
+            />
           </View>
         ) : null}
 
-        <ScrollView style={{ maxHeight: isCompact ? 230 : 280 }}>
+        <ScrollView style={{ maxHeight: isCompact ? 190 : 210, flexShrink: 1 }}>
           <View style={{ gap: 7 }}>
             {loading && presetEntries.length === 0 ? (
               <Text
@@ -288,7 +277,7 @@ export function createPresetSwitcherPopover(options: {
                   accessibilityRole="button"
                   disabled={submitting}
                   onPress={() => handleSelectPreset(name)}
-                  style={{
+                  style={({ hovered }: HoverState) => ({
                     paddingHorizontal: 10,
                     paddingVertical: 8,
                     borderRadius: 8,
@@ -296,12 +285,15 @@ export function createPresetSwitcherPopover(options: {
                     borderColor: isActive
                       ? theme.colors.accent
                       : theme.colors.border,
-                    backgroundColor: isActive
-                      ? theme.colors.surface2
-                      : theme.colors.surface1,
+                    backgroundColor:
+                      hovered && !submitting
+                        ? theme.colors.surface2
+                        : isActive
+                          ? tokens.accentSoft
+                          : theme.colors.surface1,
                     opacity: submitting ? 0.65 : 1,
                     gap: 4,
-                  }}
+                  })}
                 >
                   <View
                     style={{
@@ -321,6 +313,8 @@ export function createPresetSwitcherPopover(options: {
                       }}
                     >
                       <Text
+                        numberOfLines={1}
+                        accessibilityLabel={name}
                         style={{
                           color: theme.colors.foreground,
                           fontSize: 12.5,
@@ -330,26 +324,18 @@ export function createPresetSwitcherPopover(options: {
                         {name}
                       </Text>
                       {isDefault ? (
-                        <Text
-                          style={{
-                            color: theme.colors.foregroundMuted,
-                            fontSize: 10.5,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {t.isGlobalDefault}
-                        </Text>
+                        <ToneBadge
+                          theme={theme}
+                          tone="neutral"
+                          label={t.isGlobalDefault}
+                        />
                       ) : null}
                       {incomplete ? (
-                        <Text
-                          style={{
-                            color: theme.colors.statusWarning,
-                            fontSize: 10.5,
-                            fontWeight: "600",
-                          }}
-                        >
-                          {t.presetPopoverIncompleteBadge}
-                        </Text>
+                        <ToneBadge
+                          theme={theme}
+                          tone="warning"
+                          label={t.presetPopoverIncompleteBadge}
+                        />
                       ) : null}
                     </View>
                     {isActive ? (
@@ -365,6 +351,7 @@ export function createPresetSwitcherPopover(options: {
                       color: theme.colors.foregroundMuted,
                       fontSize: 11,
                       lineHeight: 15,
+                      fontFamily: MONO_FONT,
                     }}
                   >
                     {summary}
@@ -377,6 +364,7 @@ export function createPresetSwitcherPopover(options: {
 
         {warningText ? (
           <Text
+            accessibilityLabel={warningText}
             style={{
               color: theme.colors.statusWarning,
               fontSize: 11.5,
@@ -389,6 +377,7 @@ export function createPresetSwitcherPopover(options: {
 
         {errorText ? (
           <Text
+            accessibilityLabel={errorText}
             style={{
               color: theme.colors.statusDanger,
               fontSize: 11.5,
@@ -404,16 +393,19 @@ export function createPresetSwitcherPopover(options: {
             accessibilityRole="button"
             disabled={submitting}
             onPress={() => handleSelectPreset(null)}
-            style={{
+            style={({ hovered }: HoverState) => ({
               paddingHorizontal: 10,
               paddingVertical: 8,
               borderRadius: 8,
               borderWidth: 1,
               borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface2,
+              backgroundColor:
+                hovered && !submitting
+                  ? tokens.accentSoft
+                  : theme.colors.surface2,
               opacity: submitting ? 0.6 : 1,
               gap: 2,
-            }}
+            })}
           >
             <View
               style={{ flexDirection: "row", alignItems: "center", gap: 6 }}
@@ -435,6 +427,10 @@ export function createPresetSwitcherPopover(options: {
             </View>
             {defaultPresetName ? (
               <Text
+                numberOfLines={1}
+                accessibilityLabel={t.presetPopoverFollowDefaultHint(
+                  defaultPresetName,
+                )}
                 style={{
                   color: theme.colors.foregroundMuted,
                   fontSize: 11,

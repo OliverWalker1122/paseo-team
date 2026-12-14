@@ -13,15 +13,9 @@ import {
   ScrollView,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import {
-  Pressable,
-  type PressableStateCallbackType,
-  Text,
-  View,
-} from "react-native";
-import {
-  type AgentRoleDto,
   type AgentTreeSnapshotDto,
   controlCoordinatorRecoveryRpc,
   type ConversationGraphPayloadDto,
@@ -34,8 +28,25 @@ import {
 import { UI_TEXT, type UiLanguage } from "../shared/i18n.ts";
 import { useUiLanguage } from "./locale.ts";
 import { TeamConfigView } from "./TeamConfigScreen.tsx";
+import {
+  type HoverState,
+  MONO_FONT,
+  resolveUiTokens,
+  roleIconName,
+} from "./ui-theme.ts";
+import {
+  ToneBadge,
+  CalloutBanner,
+  ExecutionBranchConnector,
+} from "./ui-primitives.tsx";
 
-type HoverState = PressableStateCallbackType & { hovered?: boolean };
+const CARD_WIDTH = 288;
+const layerTone = {
+  running: "accent",
+  awaiting_permission: "warning",
+  error: "danger",
+  idle: "neutral",
+} as const;
 type OpenAgentFn = (input: { agentId: string; focusHost?: boolean }) => void;
 
 const focusedAgentByWorkspace = new Map<string, string>();
@@ -86,25 +97,6 @@ function folderBasename(cwd: string): string {
   return parts[parts.length - 1] || cwd;
 }
 
-function roleIconName(role: AgentRoleDto): string {
-  switch (role) {
-    case "coordinator":
-      return "Compass";
-    case "expert":
-      return "Brain";
-    case "plan-reviewer":
-      return "FileSearch";
-    case "developer":
-      return "Code2";
-    case "devops":
-      return "Terminal";
-    case "code-reviewer":
-      return "ScanSearch";
-    case "subagent":
-      return "Bot";
-  }
-}
-
 function statusMeta(theme: PluginTheme, lang: UiLanguage, node: GraphNodeDto) {
   const t = UI_TEXT[lang];
   const status = node.handedOffTo ? "handed_off" : node.status;
@@ -114,27 +106,21 @@ function statusMeta(theme: PluginTheme, lang: UiLanguage, node: GraphNodeDto) {
       return {
         dot: theme.colors.accent,
         border: theme.colors.accent,
-        labelColor: theme.colors.foreground,
-        pillBg: theme.colors.surface2,
-        pillBorder: theme.colors.accent,
+        tone: "accent" as const,
         label: status === "running" ? t.statusRunning : t.statusInit,
       };
     case "awaiting_permission":
       return {
         dot: theme.colors.statusWarning,
         border: theme.colors.statusWarning,
-        labelColor: theme.colors.statusWarning,
-        pillBg: theme.colors.surface2,
-        pillBorder: theme.colors.statusWarning,
+        tone: "warning" as const,
         label: t.statusPerm,
       };
     case "error":
       return {
         dot: theme.colors.statusDanger,
         border: theme.colors.statusDanger,
-        labelColor: theme.colors.statusDanger,
-        pillBg: theme.colors.surface2,
-        pillBorder: theme.colors.statusDanger,
+        tone: "danger" as const,
         label: t.statusError,
       };
     case "closed":
@@ -143,9 +129,7 @@ function statusMeta(theme: PluginTheme, lang: UiLanguage, node: GraphNodeDto) {
       return {
         dot: theme.colors.foregroundMuted,
         border: theme.colors.border,
-        labelColor: theme.colors.foregroundMuted,
-        pillBg: theme.colors.surface0,
-        pillBorder: theme.colors.border,
+        tone: "neutral" as const,
         label: {
           closed: t.statusClosed,
           handed_off: t.statusHandedOff,
@@ -203,57 +187,6 @@ function ToolbarButton({
   );
 }
 
-function StatusChip({
-  theme,
-  dotColor,
-  borderColor,
-  textColor,
-  label,
-}: {
-  theme: PluginTheme;
-  dotColor?: string;
-  borderColor?: string;
-  textColor?: string;
-  label: string;
-}) {
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 6,
-        paddingHorizontal: 9,
-        paddingVertical: 4,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: borderColor ?? theme.colors.border,
-        backgroundColor: theme.colors.surface0,
-      }}
-    >
-      {dotColor ? (
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 4,
-            backgroundColor: dotColor,
-          }}
-        />
-      ) : null}
-      <Text
-        numberOfLines={1}
-        style={{
-          color: textColor ?? theme.colors.foregroundMuted,
-          fontSize: 12,
-          fontWeight: "600",
-        }}
-      >
-        {label}
-      </Text>
-    </View>
-  );
-}
-
 function NodeCard({
   node,
   theme,
@@ -272,11 +205,8 @@ function NodeCard({
   onSelect: () => void;
 }) {
   const pal = statusMeta(theme, lang, node);
-  const isActive =
-    !node.handedOffTo &&
-    (node.status === "running" ||
-      node.status === "initializing" ||
-      node.status === "awaiting_permission");
+  const tokens = resolveUiTokens(theme, compact);
+  const isActive = pal.tone !== "neutral";
   const isWideParallelRow = !compact && siblingCount >= 3;
 
   return (
@@ -284,8 +214,9 @@ function NodeCard({
       accessibilityRole="button"
       onPress={onSelect}
       style={({ hovered }: HoverState) => ({
-        width: compact ? "100%" : 288,
-        maxWidth: compact ? 380 : 300,
+        width: compact ? "100%" : CARD_WIDTH,
+        opacity: node.handedOffTo ? 0.72 : 1,
+        maxWidth: compact ? 380 : "100%",
         paddingHorizontal: isWideParallelRow ? 14 : 16,
         paddingVertical: 14,
         borderRadius: 14,
@@ -298,7 +229,7 @@ function NodeCard({
               ? theme.colors.foregroundMuted
               : theme.colors.border,
         backgroundColor: selected
-          ? theme.colors.surface2
+          ? tokens.accentSoft
           : hovered
             ? theme.colors.surface2
             : theme.colors.surface1,
@@ -341,7 +272,7 @@ function NodeCard({
             style={{
               flex: 1,
               color: theme.colors.foreground,
-              fontSize: 14,
+              fontSize: tokens.body,
               fontWeight: "700",
             }}
           >
@@ -349,47 +280,21 @@ function NodeCard({
           </Text>
         </View>
 
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 8,
-            paddingVertical: 3,
-            borderRadius: 999,
-            borderWidth: 1,
-            borderColor: pal.pillBorder,
-            backgroundColor: pal.pillBg,
-          }}
-        >
-          <View
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: 3,
-              backgroundColor: pal.dot,
-            }}
-          />
-          <Text
-            numberOfLines={1}
-            style={{
-              color: pal.labelColor,
-              fontSize: 11.5,
-              fontWeight: "600",
-            }}
-          >
-            {pal.label}
-          </Text>
-        </View>
+        <ToneBadge theme={theme} label={pal.label} tone={pal.tone} dot />
       </View>
-
-      <View style={{ gap: 3 }}>
+      <View style={{ gap: 6 }}>
         <Text
           numberOfLines={1}
           style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12,
-            fontWeight: "500",
+            fontFamily: MONO_FONT,
+            color: theme.colors.foreground,
+            fontSize: tokens.code,
+            backgroundColor: theme.colors.surface0,
+            paddingVertical: 4,
+            paddingHorizontal: 7,
+            borderRadius: 7,
+            alignSelf: "flex-start",
+            maxWidth: "100%",
           }}
         >
           {node.modelBadge}
@@ -397,7 +302,17 @@ function NodeCard({
         {node.scopeLabel ? (
           <Text
             numberOfLines={1}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
+            style={{
+              alignSelf: "flex-start",
+              maxWidth: "100%",
+              fontSize: tokens.small,
+              color: theme.colors.foregroundMuted,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+            }}
           >
             {UI_TEXT[lang].scopePrefix} {node.scopeLabel}
           </Text>
@@ -427,15 +342,7 @@ function NodeInspectorCard({
 }) {
   const t = UI_TEXT[lang];
   const pal = statusMeta(theme, lang, node);
-  const metaLine = [
-    node.modelBadge,
-    pal.label,
-    node.scopeLabel ? `${t.scopePrefix} ${node.scopeLabel}` : "",
-    formatShortTime(node.updatedAt),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-
+  const tokens = resolveUiTokens(theme, false);
   return (
     <View
       style={{
@@ -471,12 +378,6 @@ function NodeInspectorCard({
               {node.label}
             </Text>
           </View>
-          <Text
-            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
-            numberOfLines={2}
-          >
-            {metaLine}
-          </Text>
         </View>
         {onOpenAgent ? (
           <ToolbarButton
@@ -491,9 +392,44 @@ function NodeInspectorCard({
 
       <View
         style={{
-          paddingTop: 10,
-          borderTopWidth: 1,
-          borderTopColor: theme.colors.border,
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          gap: 8,
+        }}
+      >
+        <Text
+          style={{
+            fontFamily: MONO_FONT,
+            fontSize: tokens.code,
+            color: theme.colors.foreground,
+            flexShrink: 1,
+          }}
+        >
+          {node.modelBadge}
+        </Text>
+        <ToneBadge theme={theme} label={pal.label} tone={pal.tone} dot />
+        {node.scopeLabel ? (
+          <ToneBadge
+            theme={theme}
+            label={`${t.scopePrefix} ${node.scopeLabel}`}
+          />
+        ) : null}
+        <Text
+          style={{
+            ...tokens.telemetry,
+            fontSize: tokens.small,
+            color: theme.colors.foregroundMuted,
+          }}
+        >
+          {formatShortTime(node.updatedAt)}
+        </Text>
+      </View>
+      <View
+        style={{
+          padding: 10,
+          borderRadius: 8,
+          backgroundColor: theme.colors.surface0,
           gap: 4,
         }}
       >
@@ -577,43 +513,28 @@ function CoordinatorRecoveryBanner({
   ].filter(Boolean);
 
   return (
-    <View
-      style={{
-        padding: 14,
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor:
-          recovery.phase === "cooldown_exhausted"
-            ? theme.colors.statusDanger
-            : theme.colors.statusWarning,
-        backgroundColor: theme.colors.surface1,
-        gap: 10,
-      }}
+    <CalloutBanner
+      theme={theme}
+      tone={recovery.phase === "cooldown_exhausted" ? "danger" : "warning"}
+      icon={recovery.phase === "handing_off" ? "ArrowRightLeft" : "Clock"}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Icon
-          name={recovery.phase === "handing_off" ? "ArrowRightLeft" : "Clock"}
-          size={15}
-          color={
-            recovery.phase === "cooldown_exhausted"
-              ? theme.colors.statusDanger
-              : theme.colors.statusWarning
-          }
-        />
+      <Text
+        style={{
+          color: theme.colors.foreground,
+          fontSize: 13.5,
+          fontWeight: "700",
+        }}
+      >
+        {title}
+      </Text>
+      {metaParts.length > 0 ? (
         <Text
           style={{
-            flex: 1,
-            color: theme.colors.foreground,
-            fontSize: 13.5,
-            fontWeight: "700",
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            fontVariant: ["tabular-nums"],
           }}
         >
-          {title}
-        </Text>
-      </View>
-
-      {metaParts.length > 0 ? (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
           {metaParts.join(" · ")}
         </Text>
       ) : null}
@@ -657,7 +578,7 @@ function CoordinatorRecoveryBanner({
           ) : null}
         </View>
       ) : null}
-    </View>
+    </CalloutBanner>
   );
 }
 
@@ -684,6 +605,8 @@ function AgentTreeCanvas({
   recoveryBusy?: boolean;
 }) {
   const t = UI_TEXT[lang];
+  const tokens = resolveUiTokens(theme, compact);
+  const [canvasWidth, setCanvasWidth] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showEarlierStages, setShowEarlierStages] = useState(false);
 
@@ -741,6 +664,8 @@ function AgentTreeCanvas({
       ),
     [collapseCutoffIdx, selectedId, tree.layers],
   );
+  const showSummary =
+    !recovery && tree.totalAgents > 1 && tree.runningCount === 0;
   const earlierExpanded = showEarlierStages || selectedInHiddenRange;
 
   return (
@@ -766,7 +691,7 @@ function AgentTreeCanvas({
           <Text
             style={{
               color: theme.colors.foreground,
-              fontSize: compact ? 16 : 18,
+              fontSize: tokens.title,
               fontWeight: "700",
               lineHeight: 25,
             }}
@@ -783,33 +708,27 @@ function AgentTreeCanvas({
             }}
           >
             {tree.runningCount > 0 ? (
-              <StatusChip
+              <ToneBadge
                 theme={theme}
-                dotColor={theme.colors.accent}
-                borderColor={theme.colors.accent}
-                textColor={theme.colors.foreground}
+                dot
+                tone="accent"
                 label={t.statusRunningCount(tree.runningCount)}
               />
             ) : null}
             {tree.attentionCount > 0 ? (
-              <StatusChip
+              <ToneBadge
                 theme={theme}
-                dotColor={theme.colors.statusWarning}
-                borderColor={theme.colors.statusWarning}
-                textColor={theme.colors.statusWarning}
+                dot
+                tone="warning"
                 label={t.statusAttentionCount(tree.attentionCount)}
               />
             ) : null}
             {!recovery &&
             tree.runningCount === 0 &&
             tree.attentionCount === 0 ? (
-              <StatusChip
-                theme={theme}
-                dotColor={theme.colors.foregroundMuted}
-                label={t.statusNotRunning}
-              />
+              <ToneBadge theme={theme} dot label={t.statusNotRunning} />
             ) : null}
-            <StatusChip
+            <ToneBadge
               theme={theme}
               label={`${t.agentCountLabel(tree.totalAgents)} · ${formatShortTime(tree.updatedAt)}`}
             />
@@ -841,98 +760,39 @@ function AgentTreeCanvas({
           paddingHorizontal: compact ? 4 : 12,
         }}
       >
-        {tree.layers.map((layer, idx) => {
-          const isCollapsibleStage =
-            collapseCutoffIdx > 1 && idx >= 1 && idx < collapseCutoffIdx;
-          if (isCollapsibleStage && !earlierExpanded) {
-            if (idx !== 1) return null;
-            return (
-              <View
-                key="collapsed-earlier-stages"
-                style={{ width: "100%", alignItems: "center" }}
-              >
+        <View
+          style={{ width: "100%", alignItems: "center" }}
+          onLayout={({ nativeEvent }) => {
+            const width = Math.round(nativeEvent.layout.width);
+            if (width !== canvasWidth) setCanvasWidth(width);
+          }}
+        >
+          {tree.layers.map((layer, idx) => {
+            const isCollapsibleStage =
+              collapseCutoffIdx > 1 && idx >= 1 && idx < collapseCutoffIdx;
+            if (isCollapsibleStage && !earlierExpanded) {
+              if (idx !== 1) return null;
+              return (
                 <View
-                  style={{
-                    width: 2,
-                    height: 14,
-                    backgroundColor: theme.colors.border,
-                  }}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setShowEarlierStages(true)}
-                  style={({ hovered }: HoverState) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 8,
-                    paddingHorizontal: 14,
-                    paddingVertical: 8,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: hovered
-                      ? theme.colors.foregroundMuted
-                      : theme.colors.border,
-                    backgroundColor: hovered
-                      ? theme.colors.surface2
-                      : theme.colors.surface1,
-                  })}
+                  key="collapsed-earlier-stages"
+                  style={{ width: "100%", alignItems: "center" }}
                 >
-                  <Icon
-                    name="ChevronRight"
-                    size={14}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Icon
-                    name="History"
-                    size={13}
-                    color={theme.colors.foregroundMuted}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: 12,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t.collapsedStagesLabel(hiddenStageCount, hiddenAgentCount)}
-                  </Text>
-                </Pressable>
-              </View>
-            );
-          }
-
-          const selectedInLayer =
-            selectedNode &&
-            layer.nodes.some((n) => n.agentId === selectedNode.agentId)
-              ? selectedNode
-              : null;
-          return (
-            <View
-              key={layer.layerId}
-              style={{ width: "100%", alignItems: "center" }}
-            >
-              {idx === 1 && collapseCutoffIdx > 1 && earlierExpanded ? (
-                <View style={{ alignItems: "center", paddingTop: 4 }}>
                   <View
                     style={{
                       width: 2,
-                      height: 12,
+                      height: 14,
                       backgroundColor: theme.colors.border,
                     }}
                   />
                   <Pressable
                     accessibilityRole="button"
-                    onPress={() => {
-                      setShowEarlierStages(false);
-                      if (selectedInHiddenRange) setSelectedId(null);
-                    }}
+                    onPress={() => setShowEarlierStages(true)}
                     style={({ hovered }: HoverState) => ({
                       flexDirection: "row",
                       alignItems: "center",
-                      gap: 6,
-                      paddingHorizontal: 12,
-                      paddingVertical: 6,
+                      gap: 8,
+                      paddingHorizontal: 14,
+                      paddingVertical: 8,
                       borderRadius: 999,
                       borderWidth: 1,
                       borderColor: hovered
@@ -940,141 +800,244 @@ function AgentTreeCanvas({
                         : theme.colors.border,
                       backgroundColor: hovered
                         ? theme.colors.surface2
-                        : theme.colors.surface0,
+                        : theme.colors.surface1,
                     })}
                   >
                     <Icon
-                      name="ChevronDown"
+                      name="ChevronRight"
                       size={14}
+                      color={theme.colors.foregroundMuted}
+                    />
+                    <Icon
+                      name="History"
+                      size={13}
                       color={theme.colors.foregroundMuted}
                     />
                     <Text
                       numberOfLines={1}
                       style={{
                         color: theme.colors.foregroundMuted,
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: "600",
                       }}
                     >
-                      {t.collapseStagesBtn(hiddenStageCount)}
+                      {t.collapsedStagesLabel(
+                        hiddenStageCount,
+                        hiddenAgentCount,
+                      )}
                     </Text>
                   </Pressable>
                 </View>
-              ) : null}
+              );
+            }
 
-              {idx > 0 ? (
-                <View style={{ alignItems: "center", paddingVertical: 4 }}>
-                  <View
-                    style={{
-                      width: 2,
-                      height: 16,
-                      backgroundColor: theme.colors.border,
-                    }}
-                  />
-                  <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      paddingVertical: 3,
-                    }}
-                  >
-                    {layer.title}
-                  </Text>
-                  <View
-                    style={{
-                      width: 2,
-                      height: 12,
-                      backgroundColor: theme.colors.border,
-                    }}
-                  />
-                </View>
-              ) : null}
-
+            const gap = layer.nodes.length >= 3 ? 12 : 14;
+            const step = CARD_WIDTH + gap;
+            const measured = !compact && canvasWidth !== null;
+            const maxCols = measured
+              ? Math.max(1, Math.min(3, Math.floor((canvasWidth + gap) / step)))
+              : 1;
+            const rows: GraphNodeDto[][] = [];
+            if (!measured || layer.nodes.length <= maxCols) {
+              rows.push(layer.nodes);
+            } else {
+              for (
+                let start = 0;
+                start < layer.nodes.length;
+                start += maxCols
+              ) {
+                rows.push(layer.nodes.slice(start, start + maxCols));
+              }
+            }
+            // Wrapped cards are peers. A bus spanning only one row would imply a dependency.
+            const branch =
+              measured && rows.length === 1 && layer.nodes.length > 1;
+            const railColor =
+              branch && layer.status !== "idle"
+                ? tokens[`${layerTone[layer.status]}Border`]
+                : theme.colors.border;
+            const selectedInLayer =
+              selectedNode &&
+              layer.nodes.some((n) => n.agentId === selectedNode.agentId)
+                ? selectedNode
+                : null;
+            return (
               <View
-                style={{
-                  flexDirection: "row",
-                  justifyContent: "center",
-                  flexWrap: "wrap",
-                  gap: layer.nodes.length >= 3 ? 12 : 14,
-                  width: "100%",
-                }}
+                key={layer.layerId}
+                style={{ width: "100%", alignItems: "center" }}
               >
-                {layer.nodes.map((node) => (
-                  <NodeCard
-                    key={node.agentId}
-                    node={node}
-                    theme={theme}
-                    lang={lang}
-                    selected={selectedId === node.agentId}
-                    compact={compact}
-                    siblingCount={layer.nodes.length}
-                    onSelect={() =>
-                      setSelectedId((prev) =>
-                        prev === node.agentId ? null : node.agentId,
-                      )
-                    }
-                  />
-                ))}
-              </View>
+                {idx === 1 && collapseCutoffIdx > 1 && earlierExpanded ? (
+                  <View style={{ alignItems: "center", paddingTop: 4 }}>
+                    <View
+                      style={{
+                        width: 2,
+                        height: 12,
+                        backgroundColor: theme.colors.border,
+                      }}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setShowEarlierStages(false);
+                        if (selectedInHiddenRange) setSelectedId(null);
+                      }}
+                      style={({ hovered }: HoverState) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 6,
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: hovered
+                          ? theme.colors.foregroundMuted
+                          : theme.colors.border,
+                        backgroundColor: hovered
+                          ? theme.colors.surface2
+                          : theme.colors.surface0,
+                      })}
+                    >
+                      <Icon
+                        name="ChevronDown"
+                        size={14}
+                        color={theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: 11.5,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {t.collapseStagesBtn(hiddenStageCount)}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
 
-              {selectedInLayer ? (
+                {idx > 0 ? (
+                  <>
+                    <View
+                      style={{
+                        width: 2,
+                        height: 16,
+                        backgroundColor: theme.colors.border,
+                      }}
+                    />
+                    <ToneBadge
+                      theme={theme}
+                      label={layer.title}
+                      tone={layerTone[layer.status]}
+                      dot
+                    />
+                  </>
+                ) : null}
+
+                {idx > 0 && rows.length === 1 ? (
+                  <ExecutionBranchConnector
+                    columns={branch ? layer.nodes.length : 1}
+                    step={step}
+                    direction="out"
+                    color={railColor}
+                  />
+                ) : null}
                 <View
                   style={{
                     width: "100%",
-                    alignItems: "center",
-                    marginTop: 12,
+                    gap: 12,
+                    marginTop: idx > 0 && rows.length > 1 ? 12 : 0,
                   }}
                 >
-                  <NodeInspectorCard
-                    node={selectedInLayer}
-                    theme={theme}
-                    lang={lang}
-                    onOpenAgent={onOpenAgent}
-                  />
+                  {rows.map((row, rowIndex) => (
+                    <View
+                      key={rowIndex}
+                      style={{
+                        flexDirection: compact ? "column" : "row",
+                        alignItems: compact ? "center" : "stretch",
+                        justifyContent: "center",
+                        flexWrap: measured ? "nowrap" : "wrap",
+                        width: "100%",
+                        gap,
+                      }}
+                    >
+                      {row.map((node) => (
+                        <NodeCard
+                          key={node.agentId}
+                          node={node}
+                          theme={theme}
+                          lang={lang}
+                          selected={selectedId === node.agentId}
+                          compact={compact}
+                          siblingCount={layer.nodes.length}
+                          onSelect={() =>
+                            setSelectedId((prev) =>
+                              prev === node.agentId ? null : node.agentId,
+                            )
+                          }
+                        />
+                      ))}
+                    </View>
+                  ))}
                 </View>
-              ) : null}
-            </View>
-          );
-        })}
-
-        {!recovery && tree.totalAgents > 1 && tree.runningCount === 0 ? (
+                {branch && (idx < tree.layers.length - 1 || showSummary) ? (
+                  <ExecutionBranchConnector
+                    columns={layer.nodes.length}
+                    step={step}
+                    direction="in"
+                    color={railColor}
+                  />
+                ) : null}
+                {selectedInLayer ? (
+                  <View
+                    style={{
+                      width: "100%",
+                      alignItems: "center",
+                      marginTop: 12,
+                    }}
+                  >
+                    <NodeInspectorCard
+                      node={selectedInLayer}
+                      theme={theme}
+                      lang={lang}
+                      onOpenAgent={onOpenAgent}
+                    />
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+        {showSummary ? (
           <View style={{ width: "100%", alignItems: "center" }}>
-            <View style={{ alignItems: "center", paddingVertical: 4 }}>
-              <View
-                style={{
-                  width: 2,
-                  height: 16,
-                  backgroundColor: theme.colors.border,
-                }}
-              />
-              <Text
-                style={{
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 11,
-                  fontWeight: "600",
-                  paddingVertical: 3,
-                }}
-              >
-                {tree.attentionCount > 0
-                  ? t.terminalErrorStage
-                  : t.terminalStage}
-              </Text>
-              <View
-                style={{
-                  width: 2,
-                  height: 12,
-                  backgroundColor: theme.colors.border,
-                }}
-              />
-            </View>
+            <View
+              style={{
+                width: 2,
+                height: 16,
+                backgroundColor: theme.colors.border,
+              }}
+            />
+            <ToneBadge
+              theme={theme}
+              label={
+                tree.attentionCount > 0 ? t.terminalErrorStage : t.terminalStage
+              }
+              tone={tree.attentionCount > 0 ? "warning" : "neutral"}
+            />
+            <View
+              style={{
+                width: 2,
+                height: 12,
+                backgroundColor: theme.colors.border,
+              }}
+            />
             <Pressable
               accessibilityRole="button"
               disabled={!onOpenAgent}
               onPress={() => onOpenAgent?.({ agentId: tree.rootAgentId })}
               style={({ hovered }: HoverState) => ({
                 width: compact ? "100%" : 320,
-                maxWidth: 380,
+                maxWidth: "100%",
                 paddingHorizontal: 16,
                 paddingVertical: 12,
                 borderRadius: 14,
@@ -1177,6 +1140,78 @@ function AgentTreeCanvas({
             {t.pickNodeHint}
           </Text>
         ) : null}
+      </View>
+    </View>
+  );
+}
+
+function GraphEmptyState({
+  theme,
+  icon,
+  title,
+  description,
+  children,
+}: {
+  theme: PluginTheme;
+  icon: string;
+  title: string;
+  description?: string;
+  children?: ReactNode;
+}) {
+  return (
+    <View
+      style={{
+        flex: 1,
+        padding: 16,
+        alignItems: "center",
+        justifyContent: "center",
+      }}
+    >
+      <View
+        style={{
+          alignItems: "center",
+          backgroundColor: theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          borderRadius: 14,
+          width: "100%",
+          maxWidth: 480,
+          padding: 24,
+          gap: 12,
+        }}
+      >
+        <View
+          style={{
+            backgroundColor: theme.colors.surface0,
+            borderRadius: 12,
+            padding: 12,
+          }}
+        >
+          <Icon name={icon} size={24} color={theme.colors.foregroundMuted} />
+        </View>
+        <Text
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 15,
+            fontWeight: "600",
+            textAlign: "center",
+          }}
+        >
+          {title}
+        </Text>
+        {description ? (
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 13,
+              lineHeight: 20,
+              textAlign: "center",
+            }}
+          >
+            {description}
+          </Text>
+        ) : null}
+        {children}
       </View>
     </View>
   );
@@ -1409,37 +1444,12 @@ function ConversationGraphPanelContent({
             recoveryBusy={actionBusy}
           />
         ) : (
-          <View
-            style={{
-              paddingVertical: 56,
-              paddingHorizontal: 16,
-              alignItems: "center",
-              gap: 12,
-            }}
-          >
-            <Icon name="Users" size={30} color={theme.colors.foregroundMuted} />
-            <Text
-              style={{
-                color: theme.colors.foreground,
-                fontSize: 16,
-                fontWeight: "700",
-                textAlign: "center",
-              }}
-            >
-              {t.emptyTitle}
-            </Text>
-            <Text
-              style={{
-                color: theme.colors.foregroundMuted,
-                fontSize: 13.5,
-                textAlign: "center",
-                maxWidth: 440,
-                lineHeight: 21,
-              }}
-            >
-              {t.emptyDesc}
-            </Text>
-          </View>
+          <GraphEmptyState
+            theme={theme}
+            icon="Users"
+            title={t.emptyTitle}
+            description={t.emptyDesc}
+          />
         )}
       </ScrollView>
     </View>
@@ -1568,8 +1578,6 @@ function CollapsibleTreeList({
               ? t.statusRunningCount(tr.runningCount)
               : "",
             folderBasename(tr.cwd),
-            t.agentCountLabel(tr.totalAgents),
-            formatShortTime(tr.updatedAt),
           ]
             .filter(Boolean)
             .join(" · ");
@@ -1596,6 +1604,18 @@ function CollapsibleTreeList({
                   gap: 10,
                 }}
               >
+                {showLiveStatus && statusDotColor ? (
+                  <View
+                    style={{
+                      width: 3,
+                      borderRadius: 2,
+                      alignSelf: "stretch",
+                      marginVertical: 10,
+                      marginLeft: 10,
+                      backgroundColor: statusDotColor,
+                    }}
+                  />
+                ) : null}
                 <Pressable
                   accessibilityRole="button"
                   onPress={() => onToggle(tr.rootAgentId)}
@@ -1605,7 +1625,8 @@ function CollapsibleTreeList({
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 12,
-                    paddingHorizontal: 16,
+                    paddingLeft: showLiveStatus && statusDotColor ? 0 : 16,
+                    paddingRight: 16,
                     paddingVertical: 14,
                     backgroundColor: hovered
                       ? theme.colors.surface2
@@ -1625,16 +1646,6 @@ function CollapsibleTreeList({
                         gap: 7,
                       }}
                     >
-                      {showLiveStatus && statusDotColor ? (
-                        <View
-                          style={{
-                            width: 7,
-                            height: 7,
-                            borderRadius: 4,
-                            backgroundColor: statusDotColor,
-                          }}
-                        />
-                      ) : null}
                       <Text
                         numberOfLines={1}
                         style={{
@@ -1654,7 +1665,16 @@ function CollapsibleTreeList({
                         fontSize: 12,
                       }}
                     >
-                      {metaLine}
+                      {metaLine ? `${metaLine} · ` : ""}
+                      <Text
+                        style={{
+                          fontFamily: MONO_FONT,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {t.agentCountLabel(tr.totalAgents)} ·{" "}
+                        {formatShortTime(tr.updatedAt)}
+                      </Text>
                     </Text>
                   </View>
                 </Pressable>
@@ -1769,7 +1789,17 @@ export function GlobalTeamGraphScreen({
           gap: 10,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 3,
+            padding: 3,
+            borderRadius: 10,
+            backgroundColor: theme.colors.surface0,
+            maxWidth: "100%",
+          }}
+        >
           {(
             [
               {
@@ -1794,17 +1824,19 @@ export function GlobalTeamGraphScreen({
               <Pressable
                 key={item.key}
                 accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
                 onPress={() => setTab(item.key)}
                 style={({ hovered }: HoverState) => ({
-                  paddingHorizontal: 14,
+                  flexShrink: 1,
+                  paddingHorizontal: layout.compact ? 9 : 14,
                   paddingVertical: 7,
                   borderRadius: 8,
                   borderWidth: 1,
                   borderColor: active ? theme.colors.accent : "transparent",
                   backgroundColor: active
-                    ? theme.colors.surface2
+                    ? theme.colors.surface1
                     : hovered
-                      ? theme.colors.surface0
+                      ? theme.colors.surface2
                       : "transparent",
                 })}
               >
@@ -1835,26 +1867,7 @@ export function GlobalTeamGraphScreen({
         <Loading />
       ) : tab === "running" ? (
         runningTrees.length === 0 ? (
-          <View
-            style={{
-              flex: 1,
-              alignItems: "center",
-              justifyContent: "center",
-              padding: 36,
-              gap: 14,
-            }}
-          >
-            <Icon name="Users" size={30} color={theme.colors.foregroundMuted} />
-            <Text
-              style={{
-                color: theme.colors.foreground,
-                fontSize: 15,
-                fontWeight: "600",
-                textAlign: "center",
-              }}
-            >
-              {t.noRunningYet}
-            </Text>
+          <GraphEmptyState theme={theme} icon="Users" title={t.noRunningYet}>
             {historyTrees.length > 0 ? (
               <ToolbarButton
                 theme={theme}
@@ -1863,7 +1876,7 @@ export function GlobalTeamGraphScreen({
                 onPress={() => setTab("history")}
               />
             ) : null}
-          </View>
+          </GraphEmptyState>
         ) : (
           <CollapsibleTreeList
             trees={runningTrees}
@@ -1880,28 +1893,7 @@ export function GlobalTeamGraphScreen({
           />
         )
       ) : historyTrees.length === 0 ? (
-        <View
-          style={{
-            flex: 1,
-            alignItems: "center",
-            justifyContent: "center",
-            padding: 36,
-            gap: 12,
-          }}
-        >
-          <Icon name="History" size={28} color={theme.colors.foregroundMuted} />
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: 13.5,
-              textAlign: "center",
-              maxWidth: 420,
-              lineHeight: 20,
-            }}
-          >
-            {t.noHistoryYet}
-          </Text>
-        </View>
+        <GraphEmptyState theme={theme} icon="History" title={t.noHistoryYet} />
       ) : (
         <CollapsibleTreeList
           trees={historyTrees}

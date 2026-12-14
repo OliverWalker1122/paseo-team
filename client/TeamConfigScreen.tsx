@@ -13,13 +13,8 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
-import {
-  Pressable,
-  type PressableStateCallbackType,
-  Text,
-  View,
-} from "react-native";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import {
   type BaseRoleModelSpecDto,
   type ConfigBundleDto,
@@ -47,9 +42,8 @@ import {
   suggestModels,
   supportsEffort,
 } from "./model-suggestions.ts";
-
-/** react-native-web adds `hovered` to the Pressable state on pointer devices. */
-type HoverState = PressableStateCallbackType & { hovered?: boolean };
+import { type HoverState, MONO_FONT, resolveUiTokens } from "./ui-theme.ts";
+import { CalloutBanner } from "./ui-primitives.tsx";
 
 const AUTO_EFFORT = "auto";
 const AUTO_MODE = "auto_default";
@@ -122,6 +116,7 @@ function PickerButton({
   theme,
   label,
   width,
+  model,
   icon,
   tone,
   muted,
@@ -131,6 +126,7 @@ function PickerButton({
   theme: PluginTheme;
   label: string;
   width: number;
+  model?: boolean;
   icon?: string;
   tone?: "warning";
   muted?: boolean;
@@ -173,6 +169,7 @@ function PickerButton({
         style={{
           flex: 1,
           color: fg,
+          fontFamily: model ? MONO_FONT : undefined,
           fontSize: 12,
           fontWeight: "500",
         }}
@@ -235,7 +232,11 @@ function OptionRow({
         {subtitle ? (
           <Text
             numberOfLines={1}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11,
+              fontFamily: MONO_FONT,
+            }}
           >
             {subtitle}
           </Text>
@@ -256,12 +257,90 @@ function GroupLabel({ theme, text }: { theme: PluginTheme; text: string }) {
         fontSize: 11,
         fontWeight: "600",
         paddingHorizontal: 10,
-        paddingTop: 8,
-        paddingBottom: 2,
+        paddingTop: 12,
+        paddingBottom: 4,
+        letterSpacing: 0.4,
       }}
     >
       {text}
     </Text>
+  );
+}
+
+function focusHint(
+  hint: string | undefined,
+  focus: string | undefined,
+  label: string,
+) {
+  if (!focus) return hint;
+  const chars = Array.from(focus.trim().replace(/\s+/g, " "));
+  const snippet = chars.slice(0, 36).join("") + (chars.length > 36 ? "…" : "");
+  return `${hint ? hint + " · " : ""}${label}: ${snippet}`;
+}
+
+function BackupDrawer({
+  theme,
+  compact,
+  children,
+}: {
+  theme: PluginTheme;
+  compact: boolean;
+  children: ReactNode;
+}) {
+  const tokens = resolveUiTokens(theme, compact);
+  return (
+    <View
+      style={{
+        borderTopWidth: 1,
+        borderTopColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        paddingLeft: compact ? 10 : 20,
+        paddingRight: 8,
+        paddingVertical: 8,
+        gap: 4,
+      }}
+    >
+      <View
+        style={{
+          position: "absolute",
+          width: 2,
+          top: 10,
+          bottom: 10,
+          left: compact ? 6 : 12,
+          backgroundColor: tokens.accentBorder,
+        }}
+      />
+      {children}
+    </View>
+  );
+}
+
+function DiffRow({
+  theme,
+  children,
+}: {
+  theme: PluginTheme;
+  children: ReactNode;
+}) {
+  return (
+    <View
+      style={{
+        backgroundColor: theme.colors.surface0,
+        borderRadius: 8,
+        padding: 10,
+      }}
+    >
+      <Text
+        style={{
+          color: theme.colors.foreground,
+          fontFamily: MONO_FONT,
+          fontSize: 12,
+          lineHeight: 18,
+        }}
+      >
+        {children}
+      </Text>
+    </View>
   );
 }
 
@@ -431,7 +510,10 @@ function RoleModelRow({
 
   return (
     <View>
-      <SettingsRow label={title} {...(hint ? { hint } : {})}>
+      <SettingsRow
+        label={title}
+        hint={focusHint(hint, spec.focus, t.focusLabel)}
+      >
         <View
           style={{
             flexDirection: "row",
@@ -443,6 +525,7 @@ function RoleModelRow({
         >
           <PickerButton
             theme={theme}
+            model
             width={compact ? 190 : MODEL_BUTTON_WIDTH}
             muted={Boolean(unsetLabel && currentModel === "auto")}
             label={formatModelButtonLabel(
@@ -575,28 +658,24 @@ function RoleModelRow({
             <Modal.Content contentContainerStyle={{ gap: 6 }}>
               {picker.view === "confirm" ? (
                 <>
-                  <Text
-                    style={{ color: theme.colors.statusWarning, fontSize: 13 }}
-                  >
-                    {t.changeWarning}
-                  </Text>
-                  <Text
-                    style={{ color: theme.colors.foreground, fontSize: 13 }}
-                  >
+                  <CalloutBanner theme={theme}>
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 13 }}
+                    >
+                      {t.changeWarning}
+                    </Text>
+                  </CalloutBanner>
+                  <DiffRow theme={theme}>
                     {currentModel} → {picker.next.model}
-                  </Text>
-                  <Text
-                    style={{ color: theme.colors.foreground, fontSize: 13 }}
-                  >
+                  </DiffRow>
+                  <DiffRow theme={theme}>
                     {t.modeLabel} · {effectiveMode ?? t.unknownMode} →{" "}
                     {picker.nextMode ?? t.unknownMode}
-                  </Text>
-                  <Text
-                    style={{ color: theme.colors.foreground, fontSize: 13 }}
-                  >
+                  </DiffRow>
+                  <DiffRow theme={theme}>
                     {t.effortLabel} · {spec.thinking ?? t.effortDefault} →{" "}
                     {picker.next.thinking ?? t.effortDefault}
-                  </Text>
+                  </DiffRow>
                   <View
                     style={{
                       flexDirection: "row",
@@ -630,7 +709,8 @@ function RoleModelRow({
                       fontSize: 13,
                       paddingHorizontal: 10,
                       paddingVertical: 8,
-                      marginBottom: 6,
+                      marginBottom: 4,
+                      fontFamily: MONO_FONT,
                       borderRadius: 7,
                       borderWidth: 1,
                       borderColor: theme.colors.border,
@@ -709,17 +789,7 @@ function RoleModelRow({
       </SettingsRow>
 
       {onFallbacksChange && fallbacksOpen ? (
-        <View
-          style={{
-            borderTopWidth: 1,
-            borderTopColor: theme.colors.border,
-            backgroundColor: theme.colors.surface0,
-            paddingLeft: compact ? 10 : 20,
-            paddingRight: 8,
-            paddingVertical: 8,
-            gap: 4,
-          }}
-        >
+        <BackupDrawer theme={theme} compact={compact}>
           {roleFallbacks.length === 0 ? (
             <View
               style={{
@@ -807,7 +877,7 @@ function RoleModelRow({
               ) : null}
             </>
           )}
-        </View>
+        </BackupDrawer>
       ) : null}
     </View>
   );
@@ -887,6 +957,7 @@ function FocusControl({
 }) {
   const t = UI_TEXT[lang];
   const label = `${title} · ${t.focusLabel}`;
+  const tokens = resolveUiTokens(theme, false);
   // Reviewer indices are reused after removal. A draft belongs to the
   // exact seat that opened it, never to the next occupant of the row.
   const [edit, setEdit] = useState<{
@@ -903,13 +974,44 @@ function FocusControl({
   };
   return (
     <>
-      <ActionButton
-        theme={theme}
-        icon={value ? "Check" : "Pencil"}
-        label={t.focusLabel}
+      <Pressable
+        accessibilityRole="button"
         accessibilityLabel={label}
         onPress={() => setEdit({ owner, text: value ?? "" })}
-      />
+        style={({ hovered }: HoverState) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          paddingHorizontal: 9,
+          paddingVertical: 7,
+          borderRadius: 7,
+          borderWidth: 1,
+          borderColor: value ? tokens.accentBorder : theme.colors.border,
+          backgroundColor: value
+            ? tokens.accentSoft
+            : hovered
+              ? theme.colors.surface2
+              : theme.colors.surface1,
+          opacity: value && hovered ? 0.85 : 1,
+        })}
+      >
+        <Icon
+          name={value ? "Check" : "Pencil"}
+          color={value ? theme.colors.accent : theme.colors.foregroundMuted}
+          size={13}
+        />
+        <Text
+          style={{
+            fontSize: 12,
+            fontWeight: "500",
+            color: value
+              ? theme.colors.foreground
+              : theme.colors.foregroundMuted,
+          }}
+        >
+          {t.focusLabel}
+        </Text>
+      </Pressable>
       {open ? (
         <Modal
           title={label}
@@ -1025,39 +1127,32 @@ function ModelSuggestions({
         .filter(Boolean)
         .join(" ");
   return (
-    <View style={{ paddingHorizontal: 14, paddingVertical: 10, gap: 6 }}>
-      <View
-        style={{
-          flexDirection: "row",
-          flexWrap: "wrap",
-          alignItems: "center",
-          gap: 8,
-        }}
+    <>
+      <CalloutBanner
+        theme={theme}
+        action={
+          canApply ? (
+            <ActionButton
+              theme={theme}
+              primary
+              label={t.previewModels}
+              onPress={() => setPreview(preset)}
+            />
+          ) : null
+        }
       >
-        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 200, gap: 3 }}>
-          <Text
-            style={{
-              color: theme.colors.foreground,
-              fontSize: 13,
-              fontWeight: "600",
-            }}
-          >
-            {t.missingModels}
-          </Text>
-          <Text style={hintStyle}>
-            {missing.map((row) => row.title).join(" · ")}
-          </Text>
-        </View>
-        {canApply ? (
-          <ActionButton
-            theme={theme}
-            primary
-            label={t.previewModels}
-            onPress={() => setPreview(preset)}
-          />
-        ) : null}
-      </View>
-      {hint ? <Text style={hintStyle}>{hint}</Text> : null}
+        <Text
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 13,
+            fontWeight: "600",
+          }}
+        >
+          {t.missingModels}
+        </Text>
+        <Text style={hintStyle}>{missing.map((r) => r.title).join(" · ")}</Text>
+        {hint ? <Text style={hintStyle}>{hint}</Text> : null}
+      </CalloutBanner>
       {preview === preset && canApply ? (
         <Modal
           title={t.previewModels}
@@ -1067,17 +1162,15 @@ function ModelSuggestions({
           }}
         >
           <Modal.Content contentContainerStyle={{ gap: 12 }}>
-            <Text style={hintStyle}>{t.previewHint(name)}</Text>
-            {missing.map(({ title, model }) => (
-              <Text
-                key={title}
-                style={{ color: theme.colors.foreground, fontSize: 13 }}
-              >
-                {title} →{" "}
-                <Text style={{ fontWeight: "600" }}>
-                  {model ?? t.manualModel}
-                </Text>
+            <CalloutBanner theme={theme}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>
+                {t.previewHint(name)}
               </Text>
+            </CalloutBanner>
+            {missing.map(({ title, model }) => (
+              <DiffRow key={title} theme={theme}>
+                {title} → {model ?? t.manualModel}
+              </DiffRow>
             ))}
             {!preset.separatePlanReviewers ? (
               <Text style={hintStyle}>{t.sharedReview}</Text>
@@ -1109,7 +1202,7 @@ function ModelSuggestions({
           </Modal.Content>
         </Modal>
       ) : null}
-    </View>
+    </>
   );
 }
 
@@ -1509,16 +1602,6 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                   publish({ ...selection, selectedTeam });
               }}
             />
-            {activePreset ? (
-              <ModelSuggestions
-                theme={theme}
-                lang={lang}
-                name={activeName}
-                preset={activePreset}
-                providers={bundle.providers}
-                onApply={updatePreset}
-              />
-            ) : null}
             {isDefault ? (
               <SettingsRow
                 label={t.presetDefaultRow}
@@ -1545,6 +1628,16 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
               </SettingsRow>
             )}
           </SettingsCard>
+          {activePreset ? (
+            <ModelSuggestions
+              theme={theme}
+              lang={lang}
+              name={activeName}
+              preset={activePreset}
+              providers={bundle.providers}
+              onApply={updatePreset}
+            />
+          ) : null}
         </SettingsSection>
 
         <SettingsSection
@@ -1553,7 +1646,14 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
         >
           <SettingsCard>
             <View>
-              <SettingsRow label={t.coordRoleTitle} hint={t.coordRoleHint}>
+              <SettingsRow
+                label={t.coordRoleTitle}
+                hint={focusHint(
+                  t.coordRoleHint,
+                  activePreset?.coordinatorFocus,
+                  t.focusLabel,
+                )}
+              >
                 <View
                   style={{
                     flexDirection: "row",
@@ -1645,17 +1745,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
               </SettingsRow>
 
               {coordFallbacksOpen ? (
-                <View
-                  style={{
-                    borderTopWidth: 1,
-                    borderTopColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface0,
-                    paddingLeft: compact ? 10 : 20,
-                    paddingRight: 8,
-                    paddingVertical: 8,
-                    gap: 4,
-                  }}
-                >
+                <BackupDrawer theme={theme} compact={compact}>
                   {failover.fallbacks.length === 0 ? (
                     <View
                       style={{
@@ -1751,7 +1841,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                       ) : null}
                     </>
                   )}
-                </View>
+                </BackupDrawer>
               ) : null}
             </View>
           </SettingsCard>
@@ -1924,29 +2014,13 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                 ))}
               </SettingsCard>
               {sameModelBlindspot ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    gap: 6,
-                    alignItems: "flex-start",
-                    paddingTop: 8,
-                  }}
-                >
-                  <Icon
-                    name="AlertTriangle"
-                    size={13}
-                    color={theme.colors.statusWarning}
-                  />
+                <CalloutBanner theme={theme}>
                   <Text
-                    style={{
-                      flex: 1,
-                      color: theme.colors.statusWarning,
-                      fontSize: 12,
-                    }}
+                    style={{ color: theme.colors.foreground, fontSize: 12 }}
                   >
                     {t.sameModelHint(activePreset.developer.model)}
                   </Text>
-                </View>
+                </CalloutBanner>
               ) : null}
             </SettingsSection>
 
@@ -2139,29 +2213,11 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             ) : null}
           </SettingsCard>
           {showFallbackChain && !hasAnyBackupConfigured ? (
-            <View
-              style={{
-                flexDirection: "row",
-                gap: 6,
-                alignItems: "flex-start",
-                paddingTop: 8,
-              }}
-            >
-              <Icon
-                name="AlertTriangle"
-                size={13}
-                color={theme.colors.statusWarning}
-              />
-              <Text
-                style={{
-                  flex: 1,
-                  color: theme.colors.statusWarning,
-                  fontSize: 12,
-                }}
-              >
+            <CalloutBanner theme={theme}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
                 {t.failoverNoBackupsConfiguredHint}
               </Text>
-            </View>
+            </CalloutBanner>
           ) : null}
         </SettingsSection>
       </View>

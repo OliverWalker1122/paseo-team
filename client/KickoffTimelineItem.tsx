@@ -5,6 +5,7 @@ import { Pressable, Text, View } from "react-native";
 import { z } from "zod";
 import { UI_TEXT } from "../shared/i18n.ts";
 import { useUiLanguage } from "./locale.ts";
+import { type HoverState, MONO_FONT, resolveUiTokens } from "./ui-theme.ts";
 
 export const KICKOFF_TIMELINE_KIND = "team-kickoff";
 
@@ -68,6 +69,7 @@ export function TeamKickoffBubble({
   item,
   theme,
 }: PluginTimelineItemProps<KickoffTimelineData>) {
+  const tokens = resolveUiTokens(theme, false);
   const [expanded, setExpanded] = useState(false);
   const lang = useUiLanguage();
   const t = UI_TEXT[lang];
@@ -107,6 +109,13 @@ export function TeamKickoffBubble({
             <Text
               style={{
                 color: theme.colors.accent,
+                backgroundColor: tokens.accentSoft,
+                borderColor: tokens.accentBorder,
+                borderWidth: 1,
+                borderRadius: 999,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                fontFamily: MONO_FONT,
                 fontSize: 12,
                 fontWeight: "600",
               }}
@@ -114,7 +123,9 @@ export function TeamKickoffBubble({
               /paseo-team
             </Text>
             <Text
+              numberOfLines={1}
               style={{
+                flexShrink: 1,
                 color: theme.colors.foregroundMuted,
                 fontSize: 11,
               }}
@@ -125,7 +136,13 @@ export function TeamKickoffBubble({
           <Pressable
             onPress={() => setExpanded((prev) => !prev)}
             accessibilityRole="button"
-            style={{ paddingHorizontal: 4, paddingVertical: 2 }}
+            accessibilityState={{ expanded }}
+            style={({ hovered }: HoverState) => ({
+              paddingHorizontal: 6,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: hovered ? theme.colors.surface0 : "transparent",
+            })}
           >
             <Text
               style={{
@@ -154,7 +171,7 @@ export function TeamKickoffBubble({
               marginTop: 4,
               padding: 10,
               borderRadius: 8,
-              backgroundColor: theme.colors.surface1,
+              backgroundColor: theme.colors.surface0,
               borderColor: theme.colors.border,
               borderWidth: 1,
             }}
@@ -164,6 +181,7 @@ export function TeamKickoffBubble({
                 color: theme.colors.foregroundMuted,
                 fontSize: 11,
                 lineHeight: 16,
+                fontFamily: MONO_FONT,
               }}
             >
               {rawText}
