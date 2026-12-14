@@ -8,7 +8,9 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](./package.json)
 [![Paseo](https://img.shields.io/badge/paseo-%3E%3D0.17.3-informational)](https://paseo.sh)
 
-Paseo 团队让当前 [Paseo](https://paseo.sh) 对话担任主控。你可以让它修复一个错误、把跨模块改动分给多位开发者，或把方案交给独立审查员。每位成员默认在主控所在的工作区里使用自己的 Paseo 原生会话。打开团队图就能查看进展，跳转到原对话核对结果。
+把当前 [Paseo](https://paseo.sh) 对话变成多角色协作的 AI 研发团队（主控、开发、运维、专家与跨模型独立评审），在原生会话里自动分工、交叉把关并实时追踪进度。
+
+解决单模型「既写代码又自审」易留盲区、长任务上下文膨胀跑偏，以及撞到额度上限就中断工作的痛点。
 
 ## 开始使用
 

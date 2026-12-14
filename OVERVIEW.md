@@ -1,4 +1,8 @@
-Paseo Team lets your current chat coordinate coding and operational work. A Developer edits files and runs checks. An optional DevOps session handles remote inspection, logs, containers and authorized deployments without modifying product source code (falling back to the Developer model when unset). An Expert can investigate a design problem, while Plan Reviewers and Code Reviewers examine the proposal and the implementation independently. The Coordinator sets the scope, assigns work and weighs the findings. Internal model prompts are unified in pure English while the Coordinator replies in your language, and the UI stays bilingual in English and Simplified Chinese.
+Turn your Paseo chat into a role-separated AI engineering team (Coordinator, Developer, DevOps, Expert, and independent cross-provider Reviewers) with structured review gates and live session tracking.
+
+Solves self-review blind spots, single-thread context bloat on long tasks, and mid-task stalls when one model hits its usage limit.
+
+A Developer edits files and runs checks. An optional DevOps session handles remote inspection, logs, containers and authorized deployments without modifying product source code (falling back to the Developer model when unset). An Expert can investigate a design problem, while Plan Reviewers and Code Reviewers examine the proposal and the implementation independently. The Coordinator sets the scope, assigns work and weighs the findings. Internal model prompts are unified in pure English while the Coordinator replies in your language, and the UI stays bilingual in English and Simplified Chinese.
 
 ## Start a task
 

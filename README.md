@@ -8,7 +8,9 @@ English | [简体中文](./README.zh-CN.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](./package.json)
 [![Paseo](https://img.shields.io/badge/paseo-%3E%3D0.17.3-informational)](https://paseo.sh)
 
-Paseo Team turns the current [Paseo](https://paseo.sh) chat into a Coordinator. Ask it to fix a bug, divide a change across modules or send a proposal for independent review. Each member works in a native Paseo session in the Coordinator's workspace by default. Open the team graph to follow the work and inspect the original conversations.
+Turn your [Paseo](https://paseo.sh) chat into a role-separated AI engineering team (Coordinator, Developer, DevOps, Expert, and independent cross-provider Reviewers) with structured review gates and live session tracking.
+
+Solves self-review blind spots, single-thread context bloat on long tasks, and mid-task stalls when one model hits its usage limit.
 
 ## Get started
 
