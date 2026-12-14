@@ -8,7 +8,7 @@ English | [简体中文](./README.zh-CN.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](./package.json)
 [![Paseo](https://img.shields.io/badge/paseo-%3E%3D0.17.3-informational)](https://paseo.sh)
 
-Paseo Team turns the current [Paseo](https://paseo.sh) chat into a Coordinator. Ask it to fix a bug, divide a change across modules or send a proposal for independent review. Each member works in a native Paseo session in the same workspace. Open the team graph to follow the work and inspect the original conversations.
+Paseo Team turns the current [Paseo](https://paseo.sh) chat into a Coordinator. Ask it to fix a bug, divide a change across modules or send a proposal for independent review. Each member works in a native Paseo session in the Coordinator's workspace by default. Open the team graph to follow the work and inspect the original conversations.
 
 ## Get started
 
@@ -47,7 +47,7 @@ The protocol guides the Coordinator by risk. Explicit requests take priority. Th
 | Medium | Routine work across files                             | Start with one reviewer. Seek a second provider's opinion for blockers or sensitive boundaries. |
 | Heavy  | Shared storage, concurrency or unclear causes         | Expert first, plan review as needed, then two or more parallel Code Reviewers where available   |
 
-For disjoint file sets, request `2 parallel developers`. Give each a separate write scope and targeted checks. Keep coupled edits sequential, reusing a Developer within the same phase while opening a fresh session for independent phases or DevOps handoffs to avoid context bloat. All members share the selected checkout or worktree.
+For disjoint file sets, request `2 parallel developers`. Give each a separate write scope and targeted checks. Keep coupled edits sequential, reusing a Developer within the same phase while opening a fresh session for independent phases or DevOps handoffs to avoid context bloat. For a new session, the Coordinator can pass `workspaceId` to `paseo_team_dispatch` to select another active workspace in the same Paseo project or Git repository, including a background workspace. Reusing `agentId` keeps the session in its original workspace.
 
 In round one, each reviewer independently examines the full assigned scope and reports `APPROVE`, `REQUEST_CHANGES` or `BLOCKED`. Reviewers separate `blocking:` findings from `advice:`. For a local fix, round two reuses the relevant reviewer and checks accepted blockers and new regressions. If serious issues remain, the protocol calls for one Expert rethink, then a user decision if the revised approach still fails to converge.
 

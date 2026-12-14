@@ -4,6 +4,11 @@ import type {
   PluginClientContext,
 } from "@getpaseo/plugin/client";
 import {
+  canLinkTeamWorkspaces,
+  hasTeamSubagentIdentity,
+  listWorkspaceAgents,
+} from "../shared/agents.ts";
+import {
   hasTeamSlashPrefix,
   relayCoordinatorRpc,
   TEAM_DIRECTIVES_METADATA_KEY,
@@ -11,8 +16,6 @@ import {
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
-  TEAM_ROLE_LABEL_KEY,
-  TEAM_SUBAGENT_METADATA_KEY,
 } from "../shared/contracts.ts";
 import { UI_TEXT } from "../shared/i18n.ts";
 import {
@@ -67,7 +70,9 @@ export function registerTeamComposerPills(
     while (cur && !seen.has(cur)) {
       seen.add(cur);
       const a = agents.get(cur);
-      if (!a?.parentAgentId || !agents.has(a.parentAgentId)) break;
+      if (!a?.parentAgentId) break;
+      const parent = agents.get(a.parentAgentId);
+      if (!parent || !canLinkTeamWorkspaces(a, parent.workspaceId)) break;
       cur = a.parentAgentId;
     }
     // Follow handoff chain to canonical active coordinator so old & new tabs share counts
@@ -410,14 +415,7 @@ export function registerTeamComposerPills(
     const isTeamEnabled =
       meta[TEAM_ENABLED_METADATA_KEY] === true ||
       hasTeamSlashPrefix(typeof raw.title === "string" ? raw.title : "");
-    const isTeamSubagent =
-      meta[TEAM_SUBAGENT_METADATA_KEY] === true ||
-      Boolean(
-        raw.labels &&
-        typeof raw.labels === "object" &&
-        typeof raw.labels[TEAM_ROLE_LABEL_KEY] === "string" &&
-        raw.labels[TEAM_ROLE_LABEL_KEY].trim(),
-      );
+    const isTeamSubagent = hasTeamSubagentIdentity(meta, raw.labels);
     const handoffGroup =
       typeof meta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
       meta[TEAM_HANDOFF_GROUP_METADATA_KEY]
@@ -484,8 +482,11 @@ export function registerTeamComposerPills(
     syncPills();
   };
 
-  void client.paseo.agents
-    .list({ page: { limit: 200 }, subscribe: {}, signal: lifetime.signal })
+  void listWorkspaceAgents(client.paseo, {
+    page: { limit: 200 },
+    subscribe: {},
+    signal: lifetime.signal,
+  })
     .then((result) => {
       const res = result as unknown as {
         entries?: Array<{ agent?: unknown }>;

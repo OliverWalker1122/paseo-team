@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createPaseoApi } from "@getpaseo/client";
+import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { offlineClient, type SentMessage } from "./offline-client.ts";
 import contribute, {
   extractToolName,
@@ -17,6 +19,7 @@ import {
   COORDINATOR_ROSTER_HINT,
 } from "../server/prompts.ts";
 import {
+  type ConversationGraphPayloadDto,
   controlCoordinatorRecoveryRpc,
   getConfigBundleRpc,
   handoffCoordinatorRpc,
@@ -85,7 +88,10 @@ function createServerHarness(
     options: Record<string, unknown>;
   }> = [];
   let createdSeq = 0;
+  const agentDirectory = new Map<string, Record<string, unknown>>();
+  const backgroundWorkspaces = new Set<string>();
   const sdk = offlineClient(sentMessages, {
+    agents: agentDirectory,
     timeline: (id) => ({
       entries: timelines.get(id) ?? [],
     }),
@@ -95,7 +101,6 @@ function createServerHarness(
     requestId: string;
     behavior?: string;
   }> = [];
-  const agentDirectory = new Map<string, Record<string, unknown>>();
   const subCallbacks: Array<() => void> = [];
   let streamReleased = 0;
   let streamListCalls = 0;
@@ -163,10 +168,16 @@ function createServerHarness(
       },
     },
     agents: {
-      async list(opts?: { subscribe?: unknown }) {
-        const entries = [...agentDirectory.values()].map((agent) => ({
-          agent,
-        }));
+      async list(opts?: { subscribe?: unknown; includeBackground?: boolean }) {
+        const entries = [...agentDirectory.values()]
+          .filter(
+            (agent) =>
+              opts?.includeBackground ||
+              !backgroundWorkspaces.has(String(agent.workspaceId)),
+          )
+          .map((agent) => ({
+            agent,
+          }));
         if (opts?.subscribe) {
           streamListCalls += 1;
           return {
@@ -295,6 +306,8 @@ function createServerHarness(
     createdAgents,
     permissionResponses,
     agentDirectory,
+    backgroundWorkspaces,
+    sdk,
     paseo: paseoMock,
     getStreamStats: () => ({ streamListCalls, streamReleased }),
     emitAgentUpsert: (agent: Record<string, unknown>) => {
@@ -560,6 +573,33 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
         },
       }),
     /paseo_team_dispatch/,
+  );
+
+  const crossRequest = {
+    ...baseReq,
+    agentId: "cross-native",
+    workspaceId: "elsewhere",
+    provider: "claude",
+    labels: { "paseo.parent-agent-id": "nw-team-1" },
+    title: "Independent conversation",
+  };
+  for (const request of [
+    { ...crossRequest, title: "Developer: native" },
+    {
+      ...crossRequest,
+      labels: { ...crossRequest.labels, [TEAM_ROLE_LABEL_KEY]: "expert" },
+    },
+  ]) {
+    await assert.rejects(
+      async () => h.invokeHook("agent.open.before", { request }),
+      /paseo_team_dispatch/,
+    );
+  }
+  const independent = (await h.invokeHook("agent.open.before", {
+    request: crossRequest,
+  })) as { tools: AgentToolDefinition[] };
+  assert.ok(
+    independent.tools.some((tool) => tool.name === "paseo_team_dispatch"),
   );
 
   // 5b. Plugin-dispatched Team subagents get concise role guides, ZERO custom tools,
@@ -1655,4 +1695,143 @@ test("setConversationPresetRpc switches preset with zero turns and Fresh coordin
     },
     new RegExp(`已交接给 ${freshAgentId}`),
   );
+});
+
+test("registered dispatch crosses into a background workspace, reports back, appears in the DAG and reuses the same session", async (t) => {
+  const h = createServerHarness(t);
+  saveConfig({
+    schemaVersion: 5,
+    default: "test",
+    teams: { test: samplePreset },
+    projects: {},
+  });
+  const coord = {
+    id: "coord",
+    workspaceId: "main",
+    cwd: h.workspaceDir,
+    provider: "claude",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coord.id, coord);
+  const remoteDir = path.join(h.workspaceDir, "remote");
+  mkdirSync(remoteDir);
+  h.backgroundWorkspaces.add("remote");
+  const opened = (await h.invokeHook("agent.open.before", {
+    request: {
+      ...coord,
+      agentId: coord.id,
+      reason: "create",
+      purpose: "interactive",
+    },
+  })) as { tools: AgentToolDefinition[] };
+  const tool = opened.tools.find((t) => t.name === "paseo_team_dispatch")!;
+  // Use the installed SDK's workspace handle, parent encoding and agent sends.
+  const created: Record<string, unknown>[] = [];
+  const api = createPaseoApi({
+    getLastServerInfoMessage: () => ({ serverId: "offline" }),
+    findWorkspace: async (id: string) => ({
+      id,
+      projectId: "project",
+      workspaceDirectory: id === "main" ? h.workspaceDir : remoteDir,
+      background: h.backgroundWorkspaces.has(id),
+    }),
+    createAgent: async (input: {
+      workspaceId: string;
+      config: { cwd: string; provider: string; title: string };
+      labels: Record<string, string>;
+      metadata: Record<string, unknown>;
+    }) => {
+      created.push(input);
+      const agent = {
+        id: "remote-dev",
+        workspaceId: input.workspaceId,
+        ...input.config,
+        labels: input.labels,
+        metadata: input.metadata,
+        status: "idle",
+        background: false,
+        parentAgentId: input.labels["paseo.parent-agent-id"],
+      };
+      h.agentDirectory.set(agent.id, agent);
+      return agent;
+    },
+  } as never);
+  t.after(() => api.dispose());
+  const paseo = {
+    ...h.paseo,
+    workspaces: api.workspaces,
+    agents: { ...h.paseo.agents, ref: h.sdk.agents.ref },
+  };
+  const dispatch = (agentId?: string) =>
+    tool.execute(
+      tool.input.parse({
+        role: "developer",
+        workspaceId: "remote",
+        agentId,
+        prompt: agentId ? "revise" : "implement",
+      }),
+      { agent: coord, paseo } as never,
+    );
+  const result = await dispatch();
+  assert.notEqual(result.isError, true, result.text);
+  assert.equal(created[0].callerAgentId, "coord");
+  assert.equal(created[0].workspaceId, "remote");
+  const child = h.agentDirectory.get("remote-dev")!;
+  assert.equal(child.cwd, remoteDir);
+  assert.equal(child.parentAgentId, "coord");
+  const roleOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      ...child,
+      agentId: child.id,
+      reason: "create",
+      purpose: "interactive",
+    },
+  })) as { tools: AgentToolDefinition[]; appendSystemPrompt: string[] };
+  assert.deepEqual(roleOpen.tools, []);
+  assert.match(roleOpen.appendSystemPrompt[0], /Developer Guide/);
+  h.agentDirectory.set("daemon", { ...child, id: "daemon", background: true });
+  h.agentDirectory.set("unrelated", {
+    id: "unrelated",
+    workspaceId: "remote",
+    parentAgentId: "coord",
+    status: "running",
+  });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const events: ConversationGraphPayloadDto[] = [];
+  h.rpcs.get(watchConversationGraphSubscription.name)!(
+    { agentId: coord.id, workspaceId: "main" },
+    {
+      paseo: h.paseo,
+      signal: controller.signal,
+      push: async (event) => {
+        events.push(event as ConversationGraphPayloadDto);
+      },
+    },
+  );
+  await new Promise((r) => setImmediate(r));
+  const tree = events[0]?.tree;
+  assert.equal(tree?.totalAgents, 2);
+  assert.equal(tree.layers[1].nodes[0].agentId, child.id);
+  assert.equal(tree.layers[1].nodes[0].workspaceId, "remote");
+  h.timelines.set("remote-dev", [
+    { item: { type: "assistant_message", text: "remote work complete" } },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: child,
+    turnId: "dev-turn",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].agentId, "coord");
+  assert.match(h.sentMessages[0].text, /Developer|developer/);
+  assert.match(h.sentMessages[0].text, /remote work complete/);
+  assert.doesNotMatch(h.sentMessages[0].text, /unrelated/);
+  const followUp = await dispatch("remote-dev");
+  assert.notEqual(followUp.isError, true, followUp.text);
+  assert.equal(created.length, 1);
+  assert.equal(h.sentMessages[1].agentId, "remote-dev");
+  assert.equal(h.sentMessages[1].text, "revise");
+  assert.equal(h.sentMessages[1].options.sourceAgentId, "coord");
 });

@@ -664,3 +664,41 @@ test("withMemberFocus attaches quoted focus once and deduplicates on handoff", (
   assert.match(assignment, /Focus: "latency"/);
   assert.equal(withMemberFocus(assignment, "latency"), assignment);
 });
+
+test("dispatch protocol and both takeover prompts preserve workspace placement", () => {
+  assert.match(
+    buildCoordinatorProtocol(),
+    /current Paseo workspace by default.*`workspaceId`.*`agentId`/,
+  );
+  const member = {
+    role: "developer",
+    title: "Developer",
+    modelBadge: "model",
+    status: "idle",
+  };
+  const common = {
+    fromAgentId: "old",
+    preservedSubagents: [
+      { ...member, agentId: "near" },
+      { ...member, agentId: "far", workspaceId: "remote", lastSummary: "done" },
+    ],
+    inFlightSubagentIds: [],
+  };
+  for (const prompt of [
+    buildCoordinatorHandoffPrompt({
+      ...common,
+      fromModel: "model",
+      reason: "quota",
+      goal: "goal",
+      recentTranscript: [],
+    }),
+    buildFreshCoordinatorTakeoverPrompt({
+      ...common,
+      modelLabel: "model",
+      checklist: "checklist",
+    }),
+  ]) {
+    assert.match(prompt, /`far`.* \| workspaceId=`remote`/);
+    assert.doesNotMatch(prompt, /`near`.*workspaceId=/);
+  }
+});

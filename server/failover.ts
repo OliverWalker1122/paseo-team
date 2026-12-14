@@ -45,8 +45,10 @@ import {
   type PendingDeliveryRecord,
 } from "./delivery.ts";
 import {
+  collectGroupCoordinatorIds,
   fetchLiveAgentMap,
   hasActiveTurn,
+  hasSameTreeParent,
   inferTeamRole,
   isResumableClosedAgent,
   type LiveAgentRecord,
@@ -405,6 +407,20 @@ function extractParentAgentId(
     return fromLabel.trim();
   }
   return null;
+}
+
+// Live lists can be incomplete. Only reject a callback or recovery when
+// both ends of the parent link are known and the child is a separate tree.
+function isSeparateTree(
+  liveMap: Map<string, LiveAgentRecord>,
+  agentId: string,
+): boolean {
+  const child = liveMap.get(agentId);
+  return Boolean(
+    child?.parentAgentId &&
+    liveMap.has(child.parentAgentId) &&
+    !hasSameTreeParent(child, liveMap),
+  );
 }
 
 function isTeamCoordinatorSnapshot(agent: {
@@ -880,6 +896,31 @@ export class CoordinatorFailoverManager {
     this.batchFlushTimers.set(batchKey, timer);
   }
 
+  private collectPreservedSubagents(
+    liveMap: Map<string, LiveAgentRecord>,
+    agentId: string,
+    handoffGroupId: string,
+  ): LiveAgentRecord[] {
+    const lineageCoordIds = collectGroupCoordinatorIds(liveMap, agentId, {
+      groupId: handoffGroupId,
+    });
+    return [...liveMap.values()]
+      .filter(
+        (rec) =>
+          !rec.background &&
+          !rec.archivedAt &&
+          rec.parentAgentId !== null &&
+          lineageCoordIds.has(rec.parentAgentId) &&
+          hasSameTreeParent(rec, liveMap) &&
+          !(
+            (rec.handoffTo && liveMap.has(rec.handoffTo)) ||
+            (this.handedOffTo.has(rec.id) &&
+              liveMap.has(this.handedOffTo.get(rec.id)!))
+          ),
+      )
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
   private findHealthyParallelPeers(options: {
     liveMap: Map<string, LiveAgentRecord>;
     groupCoordIds: Set<string>;
@@ -897,7 +938,11 @@ export class CoordinatorFailoverManager {
       ) {
         continue;
       }
-      if (!rec.parentAgentId || !options.groupCoordIds.has(rec.parentAgentId)) {
+      if (
+        !rec.parentAgentId ||
+        !options.groupCoordIds.has(rec.parentAgentId) ||
+        !hasSameTreeParent(rec, options.liveMap)
+      ) {
         continue;
       }
       if (rec.status !== "running" && rec.status !== "initializing") {
@@ -937,10 +982,10 @@ export class CoordinatorFailoverManager {
           current.parentId,
           liveMap,
         );
-        const groupCoordIds = this.collectGroupCoordinatorIds(
+        const groupCoordIds = collectGroupCoordinatorIds(
           liveMap,
-          current.parentId,
           activeCoordId,
+          { parentId: current.parentId },
         );
         const bufferedIds = new Set(current.items.map((i) => i.childAgentId));
         const healthyPeers = this.findHealthyParallelPeers({
@@ -991,22 +1036,26 @@ export class CoordinatorFailoverManager {
     });
   }
 
-  private collectGroupCoordinatorIds(
+  private remainingInFlightIds(
     liveMap: Map<string, LiveAgentRecord>,
-    parentId: string,
-    activeCoordId: string,
-  ): Set<string> {
-    const groupId =
-      liveMap.get(activeCoordId)?.handoffGroup ??
-      liveMap.get(parentId)?.handoffGroup ??
-      parentId;
-    const groupCoordIds = new Set<string>([parentId, activeCoordId]);
+    groupCoordIds: Set<string>,
+    completedIds: Set<string>,
+  ): string[] {
+    const ids: string[] = [];
     for (const rec of liveMap.values()) {
-      if (rec.handoffGroup && rec.handoffGroup === groupId) {
-        groupCoordIds.add(rec.id);
+      if (
+        !completedIds.has(rec.id) &&
+        !rec.background &&
+        !rec.archivedAt &&
+        rec.parentAgentId &&
+        groupCoordIds.has(rec.parentAgentId) &&
+        hasSameTreeParent(rec, liveMap) &&
+        hasActiveTurn(rec)
+      ) {
+        ids.push(rec.id);
       }
     }
-    return groupCoordIds;
+    return ids;
   }
 
   private async flushBufferedBatchLocked(
@@ -1040,26 +1089,15 @@ export class CoordinatorFailoverManager {
       return;
     }
 
-    const groupCoordIds = this.collectGroupCoordinatorIds(
-      liveMap,
-      batch.parentId,
-      activeCoordId,
-    );
+    const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
+      parentId: batch.parentId,
+    });
     const completedIds = new Set(batch.items.map((i) => i.childAgentId));
-    const remainingInFlightIds: string[] = [];
-    for (const rec of liveMap.values()) {
-      if (completedIds.has(rec.id) || rec.background || rec.archivedAt)
-        continue;
-      if (rec.parentAgentId && groupCoordIds.has(rec.parentAgentId)) {
-        if (
-          rec.status === "running" ||
-          rec.status === "initializing" ||
-          rec.status === "awaiting_permission"
-        ) {
-          remainingInFlightIds.push(rec.id);
-        }
-      }
-    }
+    const remainingInFlightIds = this.remainingInFlightIds(
+      liveMap,
+      groupCoordIds,
+      completedIds,
+    );
 
     const prompt =
       batch.items.length === 1
@@ -1204,6 +1242,7 @@ export class CoordinatorFailoverManager {
     const isPluginDispatched = childMeta[TEAM_DISPATCHED_METADATA_KEY] === true;
     const liveMap = await fetchLiveAgentMap(paseo);
 
+    if (isSeparateTree(liveMap, agent.id)) return;
     const activeCoordId = isPluginDispatched
       ? await this.resolveCurrentCoordinatorId(paseo, parentId, liveMap)
       : await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap);
@@ -1331,11 +1370,9 @@ export class CoordinatorFailoverManager {
       });
     }
 
-    const groupCoordIds = this.collectGroupCoordinatorIds(
-      liveMap,
+    const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
       parentId,
-      activeCoordId,
-    );
+    });
 
     const currentItem: BufferedBatchResult = {
       deliveryItemKey: itemDeliveryKey,
@@ -1413,19 +1450,11 @@ export class CoordinatorFailoverManager {
       }
     }
 
-    const remainingInFlightIds: string[] = [];
-    for (const rec of liveMap.values()) {
-      if (rec.id === agent.id || rec.background || rec.archivedAt) continue;
-      if (rec.parentAgentId && groupCoordIds.has(rec.parentAgentId)) {
-        if (
-          rec.status === "running" ||
-          rec.status === "initializing" ||
-          rec.status === "awaiting_permission"
-        ) {
-          remainingInFlightIds.push(rec.id);
-        }
-      }
-    }
+    const remainingInFlightIds = this.remainingInFlightIds(
+      liveMap,
+      groupCoordIds,
+      new Set([agent.id]),
+    );
 
     const prompt = buildBridgedSubagentResultPrompt({
       childAgentId: agent.id,
@@ -1729,6 +1758,8 @@ export class CoordinatorFailoverManager {
       return true;
     }
 
+    const liveMap = await fetchLiveAgentMap(paseo);
+    if (isSeparateTree(liveMap, agent.id)) return true;
     const usageResponse = await this.safeListUsage(paseo);
     const currentUsage = assessProviderUsage({
       usageResponse,
@@ -1742,7 +1773,6 @@ export class CoordinatorFailoverManager {
       this.recordProviderCooldown(snapshot.provider, effectiveResetAt);
     }
 
-    const liveMap = await fetchLiveAgentMap(paseo);
     const activeCoordId =
       (await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap)) ??
       parentId;
@@ -2562,26 +2592,11 @@ export class CoordinatorFailoverManager {
 
       // Preserve existing/running subagents across the handoff lineage.
       const liveMap = await fetchLiveAgentMap(paseo);
-      const lineageCoordIds = new Set<string>([agent.id]);
-      for (const rec of liveMap.values()) {
-        if (rec.handoffGroup === handoffGroupId) {
-          lineageCoordIds.add(rec.id);
-        }
-      }
-      const subagentRecords = [...liveMap.values()]
-        .filter(
-          (rec) =>
-            !rec.background &&
-            !rec.archivedAt &&
-            rec.parentAgentId !== null &&
-            lineageCoordIds.has(rec.parentAgentId) &&
-            !(
-              (rec.handoffTo && liveMap.has(rec.handoffTo)) ||
-              (this.handedOffTo.has(rec.id) &&
-                liveMap.has(this.handedOffTo.get(rec.id)!))
-            ),
-        )
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const subagentRecords = this.collectPreservedSubagents(
+        liveMap,
+        agent.id,
+        handoffGroupId,
+      );
 
       const preservedSubagents: HandoffSubagentBrief[] = [];
       const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
@@ -2603,6 +2618,9 @@ export class CoordinatorFailoverManager {
           undefined;
         preservedSubagents.push({
           agentId: sub.id,
+          ...(sub.workspaceId && sub.workspaceId !== oldAgent.workspaceId
+            ? { workspaceId: sub.workspaceId }
+            : {}),
           role,
           modelBadge: badge,
           status: sub.status,
@@ -2847,6 +2865,13 @@ export class CoordinatorFailoverManager {
           const failoverCfg = this.readFailoverConfig();
           const usageResponse = await this.safeListUsage(paseo);
           const liveMap = await fetchLiveAgentMap(paseo);
+          if (isSeparateTree(liveMap, snap.id)) {
+            throw new Error(
+              zh
+                ? "该会话不是此团队的子代理。"
+                : "This session is not a subagent of this team.",
+            );
+          }
           const activeCoordId =
             (await this.resolveActiveCoordinatorTarget(
               paseo,
@@ -3100,28 +3125,11 @@ export class CoordinatorFailoverManager {
           ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
           : agentId;
 
-      const lineageCoordIds = new Set<string>([agentId]);
-      for (const rec of liveMap.values()) {
-        if (rec.handoffGroup === handoffGroupId) {
-          lineageCoordIds.add(rec.id);
-        }
-      }
-
-      const subagentRecords = [...liveMap.values()]
-        .filter(
-          (rec) =>
-            !rec.background &&
-            !rec.archivedAt &&
-            rec.parentAgentId !== null &&
-            lineageCoordIds.has(rec.parentAgentId) &&
-            // Skip superseded subagents that already handed off to a live backup
-            !(
-              (rec.handoffTo && liveMap.has(rec.handoffTo)) ||
-              (this.handedOffTo.has(rec.id) &&
-                liveMap.has(this.handedOffTo.get(rec.id)!))
-            ),
-        )
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const subagentRecords = this.collectPreservedSubagents(
+        liveMap,
+        agentId,
+        handoffGroupId,
+      );
 
       const preservedSubagents: HandoffSubagentBrief[] = [];
       const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
@@ -3161,6 +3169,9 @@ export class CoordinatorFailoverManager {
           undefined;
         preservedSubagents.push({
           agentId: sub.id,
+          ...(sub.workspaceId && sub.workspaceId !== oldAgent.workspaceId
+            ? { workspaceId: sub.workspaceId }
+            : {}),
           role,
           modelBadge: badge,
           status: sub.status,

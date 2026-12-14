@@ -5,6 +5,12 @@ import {
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  canLinkTeamWorkspaces,
+  hasTeamSubagentIdentity,
+  listWorkspaceAgents,
+  readTeamRoleLabel,
+} from "../shared/agents.ts";
+import {
   type AgentRoleDto,
   type AgentTreeSnapshotDto,
   type ConfigBundleDto,
@@ -42,6 +48,7 @@ import {
   loadConfig,
   normalizeCoordinatorFailover,
   resolveEffectiveTeam,
+  resolveProjectKey,
   type RoleModelSpec,
   saveConfig,
   type TeamPreset,
@@ -345,9 +352,7 @@ function isTeamSubagentAgent(agent: {
     agent.parentAgentId || labels["paseo.parent-agent-id"],
   );
   return Boolean(
-    meta[TEAM_SUBAGENT_METADATA_KEY] === true ||
-    meta[TEAM_DISPATCHED_METADATA_KEY] === true ||
-    inferTeamRole({ labels }) !== null ||
+    hasTeamSubagentIdentity(meta, labels) ||
     (hasParent && inferTeamRole({ title: agent.title }) !== null),
   );
 }
@@ -1355,7 +1360,7 @@ export function createTeamDispatchTool(
     name: "paseo_team_dispatch",
     title: "Dispatch Paseo Team Member",
     description:
-      "Create a Paseo Team role subagent (Developer, DevOps, Expert, Plan Reviewer, or Code Reviewer) in the current workspace or send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
+      "Create a Paseo Team role subagent (Developer, DevOps, Expert, Plan Reviewer, or Code Reviewer) in the current workspace by default or in the target `workspaceId`. Send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
     input: z.object({
       role: z
         .enum([
@@ -1378,6 +1383,13 @@ export function createTeamDispatchTool(
         .optional()
         .describe(
           "Existing subagent ID (full ID or unique 6+ char prefix) to reuse for rework or follow-up. Omit to create a new subagent.",
+        ),
+      workspaceId: z
+        .string()
+        .min(1)
+        .optional()
+        .describe(
+          "Optional target Paseo workspace ID for a new subagent in another active workspace of the same project. When reusing an agent, it must match the existing workspace.",
         ),
       slot: z
         .number()
@@ -1491,6 +1503,15 @@ export function createTeamDispatchTool(
               .catch(() => {});
           }
 
+          const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
+          const requestedWs = args.workspaceId?.trim();
+          if (requestedWs === "") {
+            return {
+              text: "Target workspace ID cannot be blank.",
+              isError: true,
+            };
+          }
+
           // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
             const rawTargetId = args.agentId.trim();
@@ -1504,25 +1525,17 @@ export function createTeamDispatchTool(
               };
             }
 
-            type TargetSnap = {
-              id?: string;
-              workspaceId?: string | null;
-              status?: string;
-              archivedAt?: string | null;
-              capabilities?: { supportsSessionPersistence?: boolean } | null;
-              persistence?: {
-                sessionId?: string | null;
-                nativeHandle?: string | null;
-              } | null;
-              metadata?: Record<string, unknown>;
-            };
-
-            const loadTargetSnap = async (
-              ref: ReturnType<PaseoApi["agents"]["ref"]>,
-            ): Promise<{ snap?: TargetSnap; error?: string }> => {
+            const loadTarget = async (ref: PaseoAgentHandle) => {
               try {
-                const res = await ref.refresh();
-                return { snap: res?.agent as TargetSnap | undefined };
+                const snap = (await ref.refresh())?.agent;
+                return {
+                  snap,
+                  record: toLiveAgentRecord(snap),
+                  usable:
+                    snap &&
+                    !snap.archivedAt &&
+                    (snap.status !== "closed" || isResumableClosedAgent(snap)),
+                };
               } catch (err) {
                 return {
                   error: err instanceof Error ? err.message : String(err),
@@ -1531,67 +1544,57 @@ export function createTeamDispatchTool(
             };
 
             let targetRef = paseo.agents.ref(targetId);
-            let { snap: targetSnap, error: refreshError } =
-              await loadTargetSnap(targetRef);
+            let target = await loadTarget(targetRef);
 
-            const isUsableSnap = (snap: TargetSnap | undefined): boolean =>
-              Boolean(
-                snap &&
-                !snap.archivedAt &&
-                (snap.status !== "closed" || isResumableClosedAgent(snap)),
+            // Direct children need no list request. Resolve the lineage only for
+            // prefix lookup or a child of an earlier coordinator.
+            const liveMap =
+              !target.usable || target.record?.parentAgentId !== caller.id
+                ? await fetchLiveAgentMap(paseo)
+                : null;
+            const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+            const groupCoordIds = liveMap
+              ? collectGroupCoordinatorIds(liveMap, caller.id, {
+                  groupId:
+                    typeof rawGroup === "string" ? rawGroup.trim() : undefined,
+                })
+              : new Set([caller.id]);
+            const belongsToTeam = (rec: LiveAgentRecord) =>
+              rec.id !== caller.id &&
+              !rec.background &&
+              rec.isTeamSubagent &&
+              rec.parentAgentId !== null &&
+              groupCoordIds.has(rec.parentAgentId) &&
+              canLinkTeamWorkspaces(rec, callerWs);
+
+            let reusableCandidates: LiveAgentRecord[] = [];
+            if (!target.usable && liveMap) {
+              reusableCandidates = [...liveMap.values()].filter(
+                (rec) =>
+                  belongsToTeam(rec) &&
+                  !rec.archivedAt &&
+                  (rec.status !== "closed" || rec.resumableClosed === true) &&
+                  !rec.handoffTo,
               );
 
-            // Prefix resolution & self-healing candidate list when exact ID misses
-            let reusableCandidates: LiveAgentRecord[] = [];
-            if (!isUsableSnap(targetSnap)) {
-              const liveMap = await fetchLiveAgentMapOrNull(paseo);
-              if (liveMap && liveMap.size > 0) {
-                const callerGroupRaw =
-                  liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
-                const callerGroup =
-                  typeof callerGroupRaw === "string" && callerGroupRaw.trim()
-                    ? callerGroupRaw.trim()
-                    : (liveMap.get(caller.id)?.handoffGroup ?? null);
-                const groupCoordIds = new Set<string>([caller.id]);
-                if (callerGroup) {
-                  for (const rec of liveMap.values()) {
-                    if (rec.handoffGroup === callerGroup) {
-                      groupCoordIds.add(rec.id);
-                    }
-                  }
-                }
-                reusableCandidates = [...liveMap.values()].filter(
-                  (rec) =>
-                    rec.id !== caller.id &&
-                    !rec.background &&
-                    !rec.archivedAt &&
-                    (rec.status !== "closed" || rec.resumableClosed === true) &&
-                    !rec.handoffTo &&
-                    Boolean(
-                      rec.parentAgentId && groupCoordIds.has(rec.parentAgentId),
-                    ),
+              // Resolve a unique 6+ char prefix inside the same team tree safely.
+              if (rawTargetId.length >= 6) {
+                const prefixMatches = reusableCandidates.filter((rec) =>
+                  rec.id.startsWith(rawTargetId),
                 );
-
-                // Resolve a unique 6+ char prefix inside the same team tree safely.
-                if (rawTargetId.length >= 6) {
-                  const prefixMatches = reusableCandidates.filter((rec) =>
-                    rec.id.startsWith(rawTargetId),
-                  );
-                  if (prefixMatches.length === 1) {
-                    const matchedId = prefixMatches[0].id;
-                    targetId = options?.resolveCurrentSubagentId
-                      ? await options.resolveCurrentSubagentId(paseo, matchedId)
-                      : matchedId;
-                    targetRef = paseo.agents.ref(targetId);
-                    const loaded = await loadTargetSnap(targetRef);
-                    targetSnap = loaded.snap;
-                    refreshError = loaded.error;
-                  }
+                if (prefixMatches.length === 1) {
+                  const matchedId = prefixMatches[0].id;
+                  targetId = options?.resolveCurrentSubagentId
+                    ? await options.resolveCurrentSubagentId(paseo, matchedId)
+                    : matchedId;
+                  targetRef = paseo.agents.ref(targetId);
+                  target = await loadTarget(targetRef);
                 }
               }
             }
 
-            if (!isUsableSnap(targetSnap)) {
+            const { snap: usableSnap, record, error: refreshError } = target;
+            if (!target.usable || !usableSnap) {
               const sorted = [...reusableCandidates].sort((a, b) => {
                 const aRole = inferTeamRole({
                   labels: a.labels,
@@ -1620,9 +1623,9 @@ export function createTeamDispatchTool(
                 candidateLines.length > 0
                   ? `\nReusable subagents in this team:\n${candidateLines.join("\n")}\nRetry with one of the IDs above (or omit \`agentId\` to create a new one).`
                   : "";
-              const reasonText = targetSnap?.archivedAt
+              const reasonText = usableSnap?.archivedAt
                 ? `Subagent ${targetId} is archived and cannot be reused.`
-                : targetSnap?.status === "closed"
+                : usableSnap?.status === "closed"
                   ? `Subagent ${targetId} is closed and cannot be resumed (session persistence unavailable).`
                   : refreshError
                     ? `Failed to read subagent ${targetId}: ${refreshError}.`
@@ -1633,15 +1636,15 @@ export function createTeamDispatchTool(
               };
             }
 
-            const usableSnap = targetSnap!;
-            const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
-            if (
-              callerWs &&
-              usableSnap.workspaceId &&
-              usableSnap.workspaceId !== callerWs
-            ) {
+            if (!record || !belongsToTeam(record)) {
               return {
-                text: `Subagent ${targetId} belongs to a different workspace.`,
+                text: `Subagent ${targetId} does not belong to this team.`,
+                isError: true,
+              };
+            }
+            if (requestedWs && requestedWs !== usableSnap.workspaceId) {
+              return {
+                text: `Subagent ${targetId} cannot move to a different workspace. Omit \`workspaceId\` to reuse its session or omit \`agentId\` to create a new session in the target workspace.`,
                 isError: true,
               };
             }
@@ -1694,7 +1697,39 @@ export function createTeamDispatchTool(
             };
           }
 
-          // 2. Create new role subagent in the current workspace
+          // 2. Validate explicit placement before querying the provider roster.
+          const targetWorkspaceId = requestedWs ?? callerWs;
+          const workspace =
+            targetWorkspaceId && typeof paseo.workspaces?.ref === "function"
+              ? paseo.workspaces.ref(targetWorkspaceId)
+              : null;
+          if (requestedWs) {
+            const target = await workspace?.refresh().catch(() => null);
+            if (!target?.workspaceDirectory?.trim() || target.archivingAt) {
+              return {
+                text: `Target workspace \`${requestedWs}\` was not found or is archived.`,
+                isError: true,
+              };
+            }
+            if (callerWs && requestedWs !== callerWs && target.projectId) {
+              const origin = await paseo.workspaces
+                .ref(callerWs)
+                .refresh()
+                .catch(() => null);
+              if (
+                origin?.projectId &&
+                origin.projectId !== target.projectId &&
+                resolveProjectKey(cwd) !==
+                  resolveProjectKey(target.workspaceDirectory)
+              ) {
+                return {
+                  text: `Target workspace \`${requestedWs}\` belongs to a different project.`,
+                  isError: true,
+                };
+              }
+            }
+          }
+
           const { providers } = await readProviderCatalog(paseo, cwd);
           const eff = resolveEffectiveTeam(loadAndUpgradeConfig().config, cwd, {
             teamOverride:
@@ -1769,7 +1804,6 @@ export function createTeamDispatchTool(
                     : `Code Reviewer #${(slotIndex ?? 0) + 1}`;
           const resolvedTitle = args.title?.trim() || defaultTitle;
 
-          const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
           const createPayload = {
             parent: callerRef,
             config: {
@@ -1795,20 +1829,18 @@ export function createTeamDispatchTool(
             prompt: withMemberFocus(args.prompt, spec.focus),
           };
 
-          const createdHandle =
-            callerWs && typeof paseo.workspaces?.ref === "function"
-              ? await paseo.workspaces
-                  .ref(callerWs)
-                  .agents.create(createPayload)
-              : await paseo.agents.create({
-                  ...createPayload,
-                  cwd,
-                });
+          const createdHandle = workspace
+            ? await workspace.agents.create(createPayload)
+            : await paseo.agents.create({
+                ...createPayload,
+                cwd,
+              });
 
           return {
             text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
             structuredContent: {
               agentId: createdHandle.id,
+              workspaceId: targetWorkspaceId,
               role: args.role,
               provider: launch.providerArg,
               mode: "created",
@@ -1836,22 +1868,8 @@ export function inferTeamRole(options: {
   labels?: Record<string, string>;
   title?: string | null;
 }): Exclude<AgentRoleDto, "coordinator" | "subagent"> | null {
-  const explicit = (
-    options.labels?.[TEAM_ROLE_LABEL_KEY] ||
-    options.labels?.["role"] ||
-    ""
-  )
-    .trim()
-    .toLowerCase();
-  if (
-    explicit === "developer" ||
-    explicit === "devops" ||
-    explicit === "expert" ||
-    explicit === "plan-reviewer" ||
-    explicit === "code-reviewer"
-  ) {
-    return explicit;
-  }
+  const explicit = readTeamRoleLabel(options.labels);
+  if (explicit) return explicit;
 
   const title = (options.title ?? "").trim();
   if (!title) return null;
@@ -1910,6 +1928,7 @@ export interface LiveAgentRecord {
   thinkingOptionId: string | null;
   labels: Record<string, string>;
   isTeamEnabled: boolean;
+  isTeamSubagent: boolean;
   handoffGroup?: string | null;
   handoffFrom?: string | null;
   handoffTo?: string | null;
@@ -1992,6 +2011,7 @@ export function toLiveAgentRecord(
     thinkingOptionId:
       typeof a.thinkingOptionId === "string" ? a.thinkingOptionId : null,
     labels,
+    isTeamSubagent: hasTeamSubagentIdentity(metadata, labels),
     isTeamEnabled:
       metadata[TEAM_ENABLED_METADATA_KEY] === true || hasTeamSlashPrefix(title),
     handoffGroup,
@@ -2028,7 +2048,7 @@ export async function fetchLiveAgentMapOrNull(
   paseo: PaseoApi,
 ): Promise<Map<string, LiveAgentRecord> | null> {
   try {
-    const listed = await paseo.agents.list({
+    const listed = await listWorkspaceAgents(paseo, {
       page: { limit: 200 },
     });
     return parseAgentEntriesToMap(listed.entries);
@@ -2047,22 +2067,34 @@ export async function fetchLiveAgentMap(
   return (await fetchLiveAgentMapOrNull(paseo)) ?? new Map();
 }
 
-function hasSameTreeParent(
+export function collectGroupCoordinatorIds(
+  liveMap: ReadonlyMap<string, LiveAgentRecord>,
+  coordinatorId: string,
+  options: { groupId?: string; parentId?: string },
+): Set<string> {
+  const ids = new Set([coordinatorId]);
+  const { parentId } = options;
+  if (parentId) ids.add(parentId);
+  const group =
+    options.groupId ||
+    liveMap.get(coordinatorId)?.handoffGroup ||
+    (parentId && (liveMap.get(parentId)?.handoffGroup || parentId));
+  if (group) {
+    for (const rec of liveMap.values()) {
+      if (rec.handoffGroup === group) ids.add(rec.id);
+    }
+  }
+  return ids;
+}
+
+export function hasSameTreeParent(
   info: LiveAgentRecord,
   liveMap: Map<string, LiveAgentRecord>,
 ): boolean {
   if (!info.parentAgentId) return false;
   const parent = liveMap.get(info.parentAgentId);
   if (!parent) return false;
-  // Cross-workspace root spawns (e.g. launching a new worktree coordinator from
-  // another workspace chat) form their own independent Team tree, matching index.server.ts.
-  if (
-    info.workspaceId &&
-    parent.workspaceId &&
-    info.workspaceId !== parent.workspaceId
-  ) {
-    return false;
-  }
+  if (!canLinkTeamWorkspaces(info, parent.workspaceId)) return false;
   if (
     info.isTeamEnabled &&
     !inferTeamRole({ labels: info.labels }) &&
@@ -2364,7 +2396,12 @@ export function buildAgentTree(
 
   const childrenByParent = new Map<string, LiveAgentRecord[]>();
   for (const agent of liveMap.values()) {
-    if (agent.background || !agent.parentAgentId) continue;
+    if (
+      agent.background ||
+      !agent.parentAgentId ||
+      !hasSameTreeParent(agent, liveMap)
+    )
+      continue;
     const list = childrenByParent.get(agent.parentAgentId) ?? [];
     list.push(agent);
     childrenByParent.set(agent.parentAgentId, list);
@@ -2509,7 +2546,7 @@ export function buildAgentTree(
       nodes,
     });
 
-    // If any member spawned nested children (e.g. cross-worktree coordinator), render them below.
+    // Render nested children only within the same team tree.
     const nested: LiveAgentRecord[] = [];
     for (const member of group.members) {
       nested.push(...(childrenByParent.get(member.id) ?? []));

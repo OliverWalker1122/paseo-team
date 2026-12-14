@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { listWorkspaceAgents } from "../shared/agents.ts";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +15,7 @@ import {
   buildConversationGraphFromMap,
   createRosterTool,
   createTeamDispatchTool,
+  fetchLiveAgentMap,
   inferTeamRole,
   isAsyncQuestionPermission,
   isResumableClosedAgent,
@@ -36,6 +39,7 @@ import {
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_GROUP_LABEL_KEY,
+  TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SCOPE_LABEL_KEY,
@@ -584,6 +588,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: null,
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T00:00:00Z",
@@ -604,6 +609,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: null,
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T00:01:00Z",
@@ -624,6 +630,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: null,
         labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T00:02:00Z",
@@ -633,8 +640,22 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
   ]);
   const nestedTree = buildAgentTree("r", nestedMap, "en");
   assert.ok(nestedTree);
-  assert.equal(nestedTree.layers.length, 3);
-  assert.equal(nestedTree.layers[2].nodes[0].agentId, "c2");
+  assert.equal(nestedTree.totalAgents, 1);
+  const independent = buildConversationGraphFromMap(nestedMap, {
+    agentId: "c2",
+  });
+  assert.equal(independent.rootAgentId, "c1");
+  assert.equal(independent.tree?.layers[1].nodes[0].agentId, "c2");
+  // The same hierarchy is valid when the middle node really is a team member.
+  nestedMap.set("c1", {
+    ...nestedMap.get("c1")!,
+    isTeamEnabled: false,
+    isTeamSubagent: true,
+  });
+  assert.equal(
+    buildAgentTree("r", nestedMap, "en")?.layers[2].nodes[0].agentId,
+    "c2",
+  );
 
   // Cross-workspace Team coordinator spawned from a non-team parent chat resolves
   // as its own independent Team tree in both workspace graph and global active trees!
@@ -653,6 +674,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "high",
         labels: {},
         isTeamEnabled: false,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-29T11:50:00Z",
@@ -673,6 +695,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "high",
         labels: { "paseo.parent-agent-id": "normal-parent" },
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-29T11:54:00Z",
@@ -696,6 +719,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
           [TEAM_ROLE_LABEL_KEY]: "expert",
         },
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-29T11:54:30Z",
@@ -734,6 +758,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "high",
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         handoffGroup: "coord-old",
         handoffFrom: null,
         handoffTo: "coord-new",
@@ -757,6 +782,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "high",
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         handoffGroup: "coord-old",
         handoffFrom: "coord-old",
         handoffTo: null,
@@ -780,6 +806,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "xhigh",
         labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T01:01:00Z",
@@ -800,6 +827,7 @@ test("buildAgentTree, buildConversationGraph, and listActiveTrees build live Pas
         thinkingOptionId: "high",
         labels: { [TEAM_ROLE_LABEL_KEY]: "code-reviewer" },
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T01:06:30Z",
@@ -1068,6 +1096,7 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         thinkingOptionId: "high",
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T02:00:00Z",
@@ -1096,6 +1125,7 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         handoffGroup: "dev-auth-old",
         handoffTo: "dev-auth-bak",
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T02:01:00Z",
@@ -1122,6 +1152,7 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         scopeLabel: "settings-ui",
         groupId: "batch-1",
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T02:01:05Z",
@@ -1150,6 +1181,7 @@ test("buildAgentTree renders parallel Developers with scopeLabel, keeps subagent
         handoffGroup: "dev-auth-old",
         handoffFrom: "dev-auth-old",
         isTeamEnabled: false,
+        isTeamSubagent: true,
         background: false,
         archivedAt: null,
         createdAt: "2026-11-28T02:02:30Z",
@@ -1321,6 +1353,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
               agents.set(id, {
                 id,
                 workspaceId: wsId,
+                parentAgentId: (payload.parent as { id: string }).id,
                 status: "running",
                 labels: payload.labels,
                 metadata: { ...(payload.metadata as Record<string, unknown>) },
@@ -1390,6 +1423,10 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     } as never,
   );
   assert.notEqual(devRes.isError, true);
+  assert.equal(
+    (devRes.structuredContent as { workspaceId: string }).workspaceId,
+    "wks_1",
+  );
   assert.equal(createdPayloads.length, 1);
   assert.match(
     String(createdPayloads[0].prompt),
@@ -1605,6 +1642,7 @@ test("buildAgentTree preserves chronological groups across reused groupIds, rese
       scopeLabel: extra?.scope ?? null,
       groupId: extra?.group ?? extra?.legacyGroup ?? null,
       isTeamEnabled: false,
+      isTeamSubagent: true,
       background: false,
       archivedAt: null,
       createdAt,
@@ -1627,6 +1665,7 @@ test("buildAgentTree preserves chronological groups across reused groupIds, rese
         thinkingOptionId: "xhigh",
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-12-01T19:20:00Z",
@@ -2225,7 +2264,8 @@ test("createTeamDispatchTool forwards code-reviewer prompt verbatim without auto
             workspaceId: "ws-1",
             provider: "claude",
             status: "idle",
-            metadata: {},
+            parentAgentId: id === "rev-new-1" ? "coord-1" : null,
+            metadata: { [TEAM_SUBAGENT_METADATA_KEY]: id === "rev-new-1" },
             labels: {},
             capabilities: { supportsSessionPersistence: true },
           },
@@ -2707,6 +2747,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
         thinkingOptionId: null,
         labels: {},
         isTeamEnabled: true,
+        isTeamSubagent: false,
         background: false,
         archivedAt: null,
         createdAt: "2026-12-13T10:00:00.000Z",
@@ -2731,6 +2772,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
           [TEAM_SCOPE_LABEL_KEY]: "staging",
         },
         isTeamEnabled: false,
+        isTeamSubagent: true,
         scopeLabel: "staging",
         background: false,
         archivedAt: null,
@@ -3352,5 +3394,287 @@ test("startTeamTask preserves conversation teamOverride, resets task-scoped flag
   assert.match(
     unsetErr.text ?? "",
     /unset role models.*mcp__paseo__paseo_team_roster.*section="roster"/,
+  );
+});
+
+test("explicit placement validates the workspace and compares Git roots only for distinct projects", async (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "team-placement-"));
+  const prev = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tmp;
+  t.after(() => {
+    if (prev === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prev;
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  saveConfig({
+    schemaVersion: 5,
+    default: "test",
+    teams: { test: readyPreset },
+    projects: {},
+  });
+  const repo = path.join(tmp, "repo");
+  const other = path.join(tmp, "other");
+  for (const dir of [repo, other]) execFileSync("git", ["init", "-q", dir]);
+  const cwd = path.join(repo, "app");
+  const lib = path.join(repo, "lib");
+  mkdirSync(cwd);
+  mkdirSync(lib);
+  const workspaces: Record<
+    string,
+    { projectId: string; workspaceDirectory: string; archivingAt?: string }
+  > = {
+    source: { projectId: "app", workspaceDirectory: cwd },
+    sibling: { projectId: "lib", workspaceDirectory: lib },
+    foreign: { projectId: "other", workspaceDirectory: other },
+    archived: {
+      projectId: "app",
+      workspaceDirectory: cwd,
+      archivingAt: "2026-12-01",
+    },
+    invalid: { projectId: "app", workspaceDirectory: "  " },
+  };
+  const created: string[] = [];
+  const caller = {
+    id: "coord",
+    cwd,
+    workspaceId: "source",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  const ref = { id: caller.id, refresh: async () => ({ agent: caller }) };
+  const paseo = {
+    agents: { ref: () => ref },
+    providers: { snapshot: async () => ({ entries: [] }) },
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => workspaces[id] ?? null,
+        agents: {
+          create: async (payload: { parent: unknown }) => {
+            assert.equal(payload.parent, ref);
+            created.push(id);
+            return { id: "dev" };
+          },
+        },
+      }),
+    },
+  };
+  const tool = createTeamDispatchTool();
+  const dispatch = (workspaceId: string) =>
+    tool.execute(
+      tool.input.parse({ role: "developer", prompt: "task", workspaceId }),
+      { agent: caller, paseo } as never,
+    );
+  for (const id of ["missing", "archived", "invalid", "  ", "foreign"]) {
+    const res = await dispatch(id);
+    assert.equal(res.isError, true);
+    assert.match(
+      res.text ?? "",
+      id === "foreign"
+        ? /different project/
+        : /not found or is archived|cannot be blank/,
+    );
+  }
+  assert.deepEqual(created, []);
+  const res = await dispatch(" sibling ");
+  assert.notEqual(res.isError, true, res.text);
+  assert.equal(
+    (res.structuredContent as { workspaceId: string }).workspaceId,
+    "sibling",
+  );
+  assert.deepEqual(created, ["sibling"]);
+});
+
+test("reuse checks owner and identity for exact IDs, handed-off parents, and prefix candidates", async () => {
+  const caller = {
+    id: "new",
+    cwd: "/offline",
+    workspaceId: "main",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_HANDOFF_GROUP_METADATA_KEY]: "old",
+    },
+  };
+  const member = {
+    workspaceId: "remote",
+    status: "idle",
+    labels: { "paseo.parent-agent-id": "old", role: "developer" },
+  };
+  const agents = new Map<string, Record<string, unknown>>();
+  for (const a of [
+    caller,
+    {
+      id: "old",
+      workspaceId: "main",
+      metadata: { [TEAM_HANDOFF_GROUP_METADATA_KEY]: "old" },
+    },
+    { ...member, id: "remote-member" },
+    {
+      ...member,
+      id: "remote-chat",
+      labels: {},
+      parentAgentId: "old",
+      title: "Developer",
+    },
+    {
+      ...member,
+      id: "remote-coord",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    { ...member, id: "remote-other", parentAgentId: "outsider" },
+    { ...member, id: "remote-daemon", background: true },
+    {
+      ...member,
+      id: "local-other",
+      workspaceId: "main",
+      parentAgentId: "outsider",
+    },
+    { id: "local-chat", workspaceId: "main", parentAgentId: "new" },
+  ])
+    agents.set(a.id, a);
+  const sent: SentMessage[] = [];
+  const sdk = offlineClient(sent, { agents });
+  const paseo = {
+    agents: {
+      ref: sdk.agents.ref,
+      list: async ({ includeBackground }: { includeBackground?: boolean }) => ({
+        entries: includeBackground
+          ? [...agents.values()].map((agent) => ({ agent }))
+          : [],
+      }),
+    },
+  };
+  const tool = createTeamDispatchTool();
+  const reuse = (agentId: string, workspaceId?: string) =>
+    tool.execute(
+      { agentId, workspaceId, role: "developer", prompt: "follow up" },
+      { agent: caller, paseo } as never,
+    );
+  for (const id of [
+    "remote-chat",
+    "remote-coord",
+    "remote-other",
+    "remote-daemon",
+    "local-other",
+    "local-chat",
+  ]) {
+    const res = await reuse(id);
+    assert.equal(res.isError, true);
+    assert.match(res.text ?? "", /does not belong to this team/);
+  }
+  const mismatch = await reuse("remote-member", "main");
+  assert.equal(mismatch.isError, true);
+  assert.match(mismatch.text ?? "", /Omit .*workspaceId.*omit .*agentId/);
+  assert.equal(sent.length, 0);
+  assert.notEqual((await reuse("remote-member")).isError, true);
+  assert.notEqual((await reuse("remote-", " remote ")).isError, true);
+  assert.deepEqual(
+    sent.map((m) => [m.agentId, m.options.sourceAgentId]),
+    [
+      ["remote-member", "new"],
+      ["remote-member", "new"],
+    ],
+  );
+});
+
+test("workspace lists retry only the legacy host error and preserve subscription options", async () => {
+  const calls: unknown[] = [];
+  const opts = {
+    page: { limit: 200 },
+    subscribe: {},
+    signal: new AbortController().signal,
+  };
+  const paseo = {
+    agents: {
+      list: async (input: unknown) => {
+        calls.push(input);
+        if (calls.length === 1)
+          throw new Error("Update the host to use background workspaces");
+        return { entries: [] };
+      },
+    },
+  };
+  await listWorkspaceAgents(paseo as never, opts);
+  assert.deepEqual(calls, [{ ...opts, includeBackground: true }, opts]);
+  let attempts = 0;
+  await assert.rejects(
+    listWorkspaceAgents(
+      {
+        agents: {
+          list: async () => {
+            attempts++;
+            throw new Error("offline");
+          },
+        },
+      } as never,
+      opts,
+    ),
+    /offline/,
+  );
+  assert.equal(attempts, 1);
+});
+
+test("DAG resolves cross-workspace team edges in both directions without absorbing independent chats", async () => {
+  const base = {
+    workspaceId: "remote",
+    parentAgentId: "root",
+    status: "running",
+  };
+  const entries = [
+    {
+      id: "root",
+      workspaceId: "main",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    { ...base, id: "marked", metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true } },
+    {
+      ...base,
+      id: "dispatched",
+      metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+    },
+    { ...base, id: "role", labels: { [TEAM_ROLE_LABEL_KEY]: "developer" } },
+    { ...base, id: "standalone", title: "Developer" },
+    {
+      ...base,
+      id: "new-coord",
+      title: "/paseo-team independent",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    {
+      ...base,
+      id: "daemon",
+      background: true,
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+  ].map((agent) => ({ agent }));
+  const map = await fetchLiveAgentMap({
+    agents: {
+      list: async (opts: { includeBackground?: boolean }) => ({
+        entries: opts.includeBackground ? entries : [],
+      }),
+    },
+  } as never);
+  const tree = buildAgentTree("root", map, "en")!;
+  assert.equal(tree.runningCount, 3);
+  assert.deepEqual(
+    tree.layers.flatMap((l) => l.nodes.map((n) => n.agentId)).sort(),
+    ["dispatched", "marked", "role", "root"],
+  );
+  for (const agentId of [
+    "marked",
+    "dispatched",
+    "role",
+    "standalone",
+    "new-coord",
+  ]) {
+    assert.equal(
+      buildConversationGraphFromMap(map, { agentId, workspaceId: "remote" })
+        .rootAgentId,
+      ["standalone", "new-coord"].includes(agentId) ? agentId : "root",
+    );
+  }
+  assert.deepEqual(
+    listActiveTreesFromMap(map)
+      .map((t) => t.rootAgentId)
+      .sort(),
+    ["new-coord", "root"],
   );
 });

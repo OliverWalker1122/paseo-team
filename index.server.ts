@@ -1,4 +1,8 @@
 import type { PaseoApi } from "@getpaseo/client";
+import {
+  listWorkspaceAgents,
+  hasTeamSubagentIdentity,
+} from "./shared/agents.ts";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   controlCoordinatorRecoveryRpc,
@@ -336,11 +340,10 @@ function createLiveAgentHubManager() {
 
     const openSubscription = () => {
       if (hub.disposed) return;
-      void paseo.agents
-        .list({
-          page: { limit: 200 },
-          subscribe: {},
-        })
+      void listWorkspaceAgents(paseo, {
+        page: { limit: 200 },
+        subscribe: {},
+      })
         .then((res) => {
           const maybeSub = (
             res as unknown as {
@@ -861,7 +864,10 @@ export default function contribute(
             ) ||
             hasTeamSlashPrefix(parentSnap?.title ?? ""),
           );
-          if (sameWorkspace && parentIsTeamOrSuperseded) {
+          if (
+            parentIsTeamOrSuperseded &&
+            (sameWorkspace || inferTeamRole({ labels, title: request.title }))
+          ) {
             const parentDispatchTool = formatPaseoToolName(
               "paseo_team_dispatch",
               parentSnap?.provider,
@@ -1301,10 +1307,7 @@ export default function contribute(
                 targetSnap &&
                 !targetSnap.archivedAt &&
                 targetOwnerId === agent.id &&
-                (targetSnap.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
-                  targetSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] ===
-                    true ||
-                  Boolean(inferTeamRole({ labels: targetSnap.labels }))),
+                hasTeamSubagentIdentity(targetSnap.metadata, targetSnap.labels),
               );
               const isPendingQuestion = Boolean(
                 isOwnSubagent &&

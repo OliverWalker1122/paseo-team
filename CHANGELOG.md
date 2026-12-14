@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- `paseo_team_dispatch` now accepts Paseo’s optional `workspaceId` to dispatch a subagent to another active workspace in the same Paseo project or Git repository, including background workspaces. The team graph, report routing, session reuse checks and Coordinator handoffs preserve the subagent’s team and workspace.
 - Added zero-turn conversation preset switching via `/paseo-team use <preset>` (alias `preset`, plus `default`/`reset` to follow the project or global default) and the **Switch preset** popover inside the composer **Team** menu, while persisting explicit `paseo_team_roster(preset=...)` overrides in conversation metadata across compactions and Fresh coordinator relays.
 - Unified all LLM-facing prompts, role guides, kickoff headers, tool outputs and bridged summaries into pure English with an explicit rule to reply in the user's language, while keeping full English and Simplified Chinese UI, bilingual inline directive parsing and read-only support for legacy Chinese kickoff bubbles.
 - Added an optional **DevOps** (`devops`) role across Schema 5 presets, dispatch, quota failover, the live team graph and Setup (with independent model/effort/mode/focus/backups, one-click reset, read-only-first operational guardrails and automatic fallback to the Developer model when unset).
@@ -19,6 +20,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### 中文摘要
 
+- `paseo_team_dispatch` 支持通过可选的 Paseo 原生 `workspaceId` 将子代理派到同一项目或同一 Git 主仓的其他活跃工作区（含后台工作区）。团队图、结果回传、会话复用校验和主控接棒均保留子代理的团队与工作区归属。
 - 新增当前对话内零消息快捷切换预设：支持 `/paseo-team use <预设名>`（兼容 `preset` 别名及 `default`/`reset`/`默认` 恢复默认）与输入框上方「团队」胶囊菜单里的「切换预设」一键弹窗，并同步持久化主控口头调用 `paseo_team_roster(preset=...)` 时的预设覆盖，确保压缩重开与换新主控均稳定继承。
 - 所有给模型看的提示词、角色指引、启动消息、工具返回与回传摘要统一为纯英文，并在协议开头明确要求始终按用户语言回复；界面、自然语言内联指令保持完整中英文双语，并兼容旧版中文启动气泡只读渲染。
 - 全链路新增可选**运维部署**（`devops`）角色：Schema 5 兼容保存，未配置时不阻塞启动且自动沿用开发者模型与备用链并在独立会话注入只读优先、禁改源码的运维指引；配置页支持独立模型、推理档位、权限、关注点、备用模型与一键恢复跟随开发者，团队图支持运维部署节点展示。

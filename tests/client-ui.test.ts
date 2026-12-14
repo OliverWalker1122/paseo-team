@@ -502,6 +502,7 @@ function sampleTree(
 
 function createClientMock(options?: {
   initialAgents?: Array<Record<string, unknown>>;
+  onList?: (opts: { includeBackground?: boolean }) => void;
 }) {
   const agentPanels: Array<Record<string, unknown>> = [];
   const workspacePanels: Array<Record<string, unknown>> = [];
@@ -631,7 +632,8 @@ function createClientMock(options?: {
     },
     paseo: {
       agents: {
-        async list() {
+        async list(opts: { includeBackground?: boolean }) {
+          options?.onList?.(opts);
           return {
             entries: (options?.initialAgents ?? []).map((agent) => ({ agent })),
             subscription: {
@@ -1116,7 +1118,7 @@ test("Fresh locks only the submitting RPC and retries without a handoff event", 
   };
   const mock = createClientMock({ initialAgents: [agent] });
   const cleanup = registerTeamComposerPills(mock.client as never);
-  await Promise.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
 
   const freshMenu = () => {
     const behavior = mock.pills.get(agent.id)!.behavior;
@@ -3625,4 +3627,64 @@ test("slash command /paseo-team use & preset switch or reset presets cleanly wit
   assert.equal(rpcCalls.at(-1)?.name, "paseo_team.start");
 
   cleanup();
+});
+
+test("composer pills include background workspace members and isolate unrelated cross-workspace children", async (t) => {
+  uiSandbox.reset();
+  const { registerTeamComposerPills } =
+    await import("../client/composer-pill.tsx");
+  const calls: Array<boolean | undefined> = [];
+  const remote = {
+    parentAgentId: "coord",
+    workspaceId: "remote",
+    status: "running",
+  };
+  const mock = createClientMock({
+    onList: (opts) => calls.push(opts.includeBackground),
+    initialAgents: [
+      {
+        id: "coord",
+        workspaceId: "main",
+        metadata: { "paseo-team.enabled": true },
+      },
+      {
+        ...remote,
+        id: "dev",
+        metadata: { "paseo-team.dispatchedByPlugin": true },
+      },
+      { ...remote, id: "expert", labels: { role: "expert" } },
+      { ...remote, id: "standalone", title: "Developer" },
+      { ...remote, id: "invalid", labels: { "paseo-team.role": "unknown" } },
+      {
+        ...remote,
+        id: "other",
+        metadata: { "paseo-team.enabled": true, "paseo-team.subagent": true },
+      },
+      {
+        ...remote,
+        id: "daemon",
+        background: true,
+        metadata: { "paseo-team.subagent": true },
+      },
+    ],
+  });
+  t.after(registerTeamComposerPills(mock.client as never));
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(calls, [true]);
+  assert.deepEqual([...mock.pills.keys()].sort(), [
+    "coord",
+    "dev",
+    "expert",
+    "other",
+  ]);
+  assert.equal(mock.pills.get("coord")?.label, "团队 · 2 运行中");
+  assert.equal(mock.pills.get("other")?.label, "团队");
+  mock.pills.get("dev")!.onPress();
+  assert.deepEqual(mock.openedScreens.at(-1)?.params, {
+    workspaceId: "remote",
+    agentId: "dev",
+  });
+  mock.pushAgentUpsert({ ...remote, id: "dev" });
+  assert.equal(mock.pills.has("dev"), false);
+  assert.equal(mock.pills.get("coord")?.label, "团队 · 1 运行中");
 });

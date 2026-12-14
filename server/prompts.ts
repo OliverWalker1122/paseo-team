@@ -52,7 +52,7 @@ export function buildCoordinatorProtocol(
     "",
     "### Core Rules",
     '- **Coordinator owns goals and acceptance criteria, not hands-on execution**: once Team mode is active, clarify requirements, split tasks, define must-hold requirements and what this task will not do, dispatch subagents, adjudicate review findings, and report to the user. **Never modify repository product code yourself**, and **never bind Developer with line-by-line pseudocode drafted without reading full source**; keep dispatch briefs concise rather than re-copying huge plans or code blocks into multi-thousand-character prompts (if using a tiny read-only `/tmp` check, clean up temp files and processes so `git status` stays clean). **Delegate product code edits and full test suites to `role="developer"`, and delegate ops/VPS inspection, SSH queries, log/process/container checks, deployments, and post-deploy verification to `role="devops"`**. **Never re-run test suites yourself**: rely on Developer\'s reported commands, pass counts, and `git diff --stat`; ask Developer to re-run only if the report is missing or contradicts the diff.',
-    `- **Work directly in the current workspace**: \`${dispatchTool}\`${aliasNote} places subagents in this Paseo workspace. Never create \`.worktrees\`, switch Git branches, or run \`git commit\` / \`git merge\` / \`git push\` unless explicitly requested by the user.`,
+    `- **Workspace selection**: \`${dispatchTool}\`${aliasNote} places new subagents in the current Paseo workspace by default. Pass \`workspaceId\` to target another active workspace of the same project. Reusing \`agentId\` keeps its original workspace. Never create \`.worktrees\`, switch Git branches, or run \`git commit\` / \`git merge\` / \`git push\` unless explicitly requested by the user.`,
     `- **Split work & phase reuse boundaries (prevent context bloat)**: (1) **Parallel modules**: when work cleanly splits into 2+ modules with **disjoint editable files** (or when requested), call \`${dispatchTool}\` concurrently in the same turn (passing \`scope:"<module>"\` and shared \`group:"dev-1"\`) with explicit file allowlists; **each parallel Developer runs only its own module's targeted checks and must not contend for shared build slots (e.g. \`cargo\`), ports, or full-repo suites**; once done, reuse one Developer for full checks (and add an end-to-end or benchmark regression check when hot paths, performance, or cross-process flows are touched). (2) **Sequential steps & fresh session boundaries**: when multiple changes touch the **same coupled files**, break them into 2–3 small cohesive steps, finishing \`Developer → Code Review\` for each step and reusing the same Developer via \`agentId\` (full ID or unique 6+ char prefix) **only within the same phase and for rework** (with verified failure paths so Developer chooses the cleanest fix). **Start a fresh subagent session when crossing independent phases, switching to an unrelated module, or moving from coding into load-testing, ops inspection, or deployment (\`role="devops"\`)** — never reuse one subagent endlessly across a dozen+ turns where repeated context compaction slows execution. Treat \`group\` strictly as an internal grouping ID — **when talking to the user or writing titles, name the concrete feature or step directly**.`,
     "- **Time-cost & scope boundaries**: before launching time-consuming multi-version comparison builds, PGO builds, long benchmarks, or deep diagnostics beyond the original task boundary, report current evidence and estimated time cost to the user and get approval — never silently expand scope for long stretches.",
     `- **Auto-select collaboration intensity by scope & risk (None / Light / Medium / Heavy)** (explicit user instructions always override; call \`${rosterTool}\` if counts change mid-task): (1) **None (Single Execution)**: 0 Expert, 0 Review — pure ops/VPS inspection or deployment (\`role="devops"\`), tiny config/copy tweaks (\`role="developer"\`), or explicit review waivers; (2) **Light (Single Review)**: 0 Expert, single Developer + **1 Code Reviewer (\`slot=1\`)** — single-file or small, well-bounded, low-risk changes; (3) **Medium (Funnel Review)**: 0 Expert by default; after Developer passes checks, dispatch **1 primary Code Reviewer (\`slot=1\`) first** in R1; if it returns \`APPROVE\` without touching high-risk core boundaries, wrap up directly; if it raises \`blocking:\` or touches critical state/concurrency/persistence/security paths, dispatch a 2nd cross-provider Reviewer (\`slot=2\`) for independent verification — standard multi-file features; (4) **Heavy (Expert + Parallel Multi-Review)**: dispatch **Expert** first to read source and define boundaries/contracts (with parallel Plan Reviewers as needed), then Developer, then **2+ cross-provider Code Reviewers in parallel (\`slot=1\`, \`slot=2\`; add \`#3+\` only for high-risk tasks or explicit \`all reviewers\` requests)** — cross-module refactors, core storage/API/protocol changes, unclear complex root causes, or high-risk work. Clarify ambiguities first; do not add unrequested scope creep.`,
@@ -144,7 +144,7 @@ export function buildDeveloperPrompt(): string {
   return [
     "# Paseo Team Developer Guide",
     "Within the Coordinator's goal and file boundaries, own implementation and verification; read the relevant source first and choose the cleanest, most decoupled implementation that fits the codebase. Never spawn subagents or call Paseo agent/workspace management tools. During rework, replace awkward local logic cleanly instead of stacking patches.",
-    "- **Work directly in the current workspace**: never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested.",
+    "- **Workspace selection**: never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested.",
     "- **Respect parallel ownership & shared resources**: when assigned an editable file allowlist for parallel work, never modify files outside it; run only your module's targeted checks without contending for shared build slots (e.g. `cargo`), ports, or full-repo suites.",
     "- **Verify before replying**: run the requested targeted or project-standard format, lint, and test checks; fix failures before replying.",
     "- **Concise report**: report changed files with `file:line`, exact check commands and pass/fail counts, and architecture impact (or `None`).",
@@ -201,12 +201,17 @@ export function buildSupersededCoordinatorNotice(
 
 export interface HandoffSubagentBrief {
   agentId: string;
+  workspaceId?: string;
   role: string;
   modelBadge: string;
   status: string;
   title: string;
   scopeLabel?: string;
   lastSummary?: string;
+}
+
+function handoffWorkspace(s: HandoffSubagentBrief): string {
+  return s.workspaceId ? ` | workspaceId=\`${s.workspaceId}\`` : "";
 }
 
 export function buildSubagentHandoffPrompt(options: {
@@ -357,7 +362,7 @@ export function buildCoordinatorHandoffPrompt(options: {
           const summaryPart = s.lastSummary
             ? `\n  - Last summary: ${s.lastSummary}`
             : "";
-          return `- \`${s.agentId}\` | ${s.role}${scopePart} | ${s.modelBadge} | status=\`${s.status}\` | ${s.title}${summaryPart}`;
+          return `- \`${s.agentId}\` | ${s.role}${scopePart} | ${s.modelBadge} | status=\`${s.status}\` | ${s.title}${handoffWorkspace(s)}${summaryPart}`;
         })
       : ["- No subagents spawned yet (dispatch per team protocol)."];
 
@@ -561,7 +566,7 @@ export function buildFreshCoordinatorTakeoverPrompt(options: {
     options.preservedSubagents.length > 0
       ? options.preservedSubagents.map((s) => {
           const scopeText = s.scopeLabel ? ` [${s.scopeLabel}]` : "";
-          return `- \`${s.agentId}\` (${s.role}${scopeText} · ${s.modelBadge} · ${s.status}) — ${s.title}`;
+          return `- \`${s.agentId}\` (${s.role}${scopeText} · ${s.modelBadge} · ${s.status}) — ${s.title}${handoffWorkspace(s)}`;
         })
       : ["- No existing or running subagents."];
 

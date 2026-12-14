@@ -770,6 +770,7 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(env.createdAgents[0].options.prompt, undefined);
   const handoffPrompt = String(env.coordinatorStarts.get("backup-coord-1"));
   assert.match(handoffPrompt, /dev-1/);
+  assert.doesNotMatch(handoffPrompt, /workspaceId=/);
   assert.match(
     handoffPrompt,
     /已完成 src\/theme.ts 修改并通过全部 12 项测试。/,
@@ -1301,7 +1302,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   });
   env.agents.set("r1", {
     id: "r1",
-    workspaceId: "wks_b1",
+    workspaceId: "remote-review",
     parentAgentId: "c1",
     cwd: env.cwd,
     provider: "claude",
@@ -1357,7 +1358,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     {
       agent: {
         id: "r1",
-        workspaceId: "wks_b1",
+        workspaceId: "remote-review",
         parentAgentId: "c1",
         provider: "claude",
         cwd: env.cwd,
@@ -1376,6 +1377,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
 
   // R1_backup created under c1; old r1 NOT archived; c1 NOT woken because claude is in cooldown!
   assert.equal(env.createdAgents.length, 1);
+  assert.equal(env.createdAgents[0].workspaceId, "remote-review");
   assert.equal(env.createdAgents[0].options.parent, "c1");
   assert.equal(
     (env.createdAgents[0].options.config as { provider: string }).provider,
@@ -1395,6 +1397,12 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     true,
   );
 
+  env.agents.set("independent", {
+    id: "independent",
+    workspaceId: "remote-review",
+    parentAgentId: "c1",
+    status: "running",
+  });
   // Step 2: Now C1 hits 5h limit -> hands off to C2 (antigravity), preserving R1_backup (NOT dead r1!)
   env.agents.get("c1")!.status = "error";
   env.agents.get("c1")!.currentModeId = "bypassPermissions";
@@ -1428,7 +1436,9 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     "full-access",
   );
   const c2Prompt = String(env.coordinatorStarts.get("backup-coord-2"));
-  assert.match(c2Prompt, /backup-coord-1/);
+  assert.match(c2Prompt, /backup-coord-1.*workspaceId=`remote-review`/);
+  assert.doesNotMatch(c2Prompt, /`independent`/);
+  assert.equal(c2Create.workspaceId, "wks_b1");
   assert.doesNotMatch(c2Prompt, /agent_id=`r1`/);
 
   // Step 3: R1_backup finishes -> bridged ONCE to C2!
@@ -1444,7 +1454,7 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
     {
       agent: {
         id: r1BackupId,
-        workspaceId: "wks_b1",
+        workspaceId: "remote-review",
         parentAgentId: "c1",
         provider: "codex",
         cwd: env.cwd,
@@ -2386,6 +2396,13 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
     createdAt: "2026-12-09T09:51:05.000Z",
     updatedAt: "2026-12-09T09:59:10.000Z",
   });
+  env.agents.set("separate-chat", {
+    id: "separate-chat",
+    parentAgentId: "coord-fan",
+    workspaceId: "elsewhere",
+    status: "running",
+    labels: { [TEAM_GROUP_LABEL_KEY]: "rev-r1" },
+  });
   env.timelines.set("rev-a", [
     {
       turnId: "ta1",
@@ -2444,6 +2461,7 @@ test("parallel subagent fan-in holds until all group peers finish, flushes immed
   assert.match(env.sentMessages[0].text, /ALL APPROVED/);
   assert.match(env.sentMessages[0].text, /评审1通过/);
   assert.match(env.sentMessages[0].text, /评审2通过/);
+  assert.doesNotMatch(env.sentMessages[0].text, /separate-chat/);
 
   // 3. Reloaded manager with persisted outbox deduplicates already-delivered turns & recovers failed sends!
   let failSend = true;
@@ -2560,7 +2578,7 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   });
   env.agents.set("dev-alive", {
     id: "dev-alive",
-    workspaceId: "wks_fresh",
+    workspaceId: "remote-dev",
     cwd: env.cwd,
     parentAgentId: "coord-long",
     provider: "codex",
@@ -2577,6 +2595,16 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   const manager = new CoordinatorFailoverManager();
   t.after(() => manager.dispose());
 
+  env.agents.set("other-coord", {
+    id: "other-coord",
+    workspaceId: "remote-dev",
+    parentAgentId: "coord-long",
+    status: "running",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+    },
+  });
   // Subagents cannot start fresh coordinator relay
   await assert.rejects(
     manager.startFreshCoordinatorRelay(env.paseo as never, {
@@ -2712,7 +2740,8 @@ test("startFreshCoordinatorRelay asks original coordinator for lossless checklis
   const sentToFresh = env.coordinatorStarts.get(newCoordId);
   assert.ok(sentToFresh);
   assert.ok(sentToFresh.includes(verbatimChecklist));
-  assert.match(sentToFresh, /dev-alive/);
+  assert.match(sentToFresh, /dev-alive.*workspaceId=`remote-dev`/);
+  assert.doesNotMatch(sentToFresh, /other-coord/);
   assert.match(sentToFresh, /wait for the user's next instruction/i);
 
   // Original coordinator received a "fresh" handoff timeline card
@@ -2905,6 +2934,7 @@ test("SDK stream restores adjacent verdict chunks, then defers one merged report
   const coord = reviewTurn("coord", "work");
   const a = reviewTurn("a", "review-a");
   const b = reviewTurn("b", "review-b");
+  b.agent.workspaceId = "remote-review";
   for (const { agent } of [coord, a, b]) {
     env.agents.set(agent.id, {
       ...agent,
@@ -3198,4 +3228,30 @@ test("devops subagent quota failover uses dedicated devops fallbacks or inherits
     String(env.createdAgents[1].options.prompt),
     /Focus: "zero-downtime deploy"/,
   );
+});
+
+test("a cross-workspace coordinator with stale subagent markers cannot report to or be replaced by its origin", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  const coord = reviewTurn("coord", "original");
+  const independent = reviewTurn("independent", "separate");
+  independent.agent.workspaceId = "remote";
+  independent.agent.metadata[TEAM_ENABLED_METADATA_KEY] = true;
+  for (const { agent } of [coord, independent])
+    env.agents.set(agent.id, { ...agent, status: "idle" });
+  env.timelines.set("independent", [
+    { item: { type: "assistant_message", text: "independent reply" } },
+  ]);
+  await manager.onTurnEnded(independent, env.paseo);
+  await assert.rejects(
+    manager.controlRecovery(env.paseo, {
+      agentId: "independent",
+      action: "handoff_now",
+      language: "en",
+    }),
+    /not a subagent/,
+  );
+  assert.equal(env.sentMessages.length, 0);
+  assert.equal(env.createdAgents.length, 0);
 });
