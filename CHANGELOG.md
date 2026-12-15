@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.1] - 2026-12-15
+
+For the first release in the official Paseo plugin store, we’re moving from internal preview version `7.1.0` to `0.7.1` in the pre-1.0 series.
+
 ### Changed
 
 - `paseo_team_dispatch` now accepts Paseo’s optional `workspaceId` to dispatch a subagent to another active workspace in the same Paseo project or Git repository, including background workspaces. The team graph, report routing, session reuse checks and Coordinator handoffs preserve the subagent’s team and workspace.
@@ -90,6 +94,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
-[7.1.0]: https://github.com/OliverWalker1122/paseo-team/compare/2b31323...v7.1.0
-[7.0.0]: https://github.com/OliverWalker1122/paseo-team/commits/2b31323
+[0.7.1]: https://github.com/OliverWalker1122/paseo-team/compare/v7.1.0...v0.7.1
+[7.1.0]: https://github.com/OliverWalker1122/paseo-team/compare/eb031eb...v7.1.0
+[7.0.0]: https://github.com/OliverWalker1122/paseo-team/commits/eb031eb
 [6.0.0]: https://github.com/OliverWalker1122/paseo-team/releases/tag/v6.0.0
