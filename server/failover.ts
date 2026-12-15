@@ -2114,7 +2114,11 @@ export class CoordinatorFailoverManager {
         reasonDetail: reasonDetail
           ? truncateClean(reasonDetail, 180)
           : undefined,
-        originalPrompt: withMemberFocus(originalPrompt, primary?.focus),
+        originalPrompt: withMemberFocus(
+          originalPrompt,
+          primary?.focus,
+          subRole,
+        ),
         ...(partialProgress ? { partialProgress } : {}),
         ...(scopeLabel ? { scopeLabel } : {}),
       });

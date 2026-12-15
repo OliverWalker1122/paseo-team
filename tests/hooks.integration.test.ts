@@ -1550,18 +1550,21 @@ test("config RPC revisions reject a stale editor and each open gets the current 
     return result.appendSystemPrompt;
   };
   const [guide] = await open([]);
-  assert.match(guide, /Focus: "alpha"/);
+  assert.match(guide, /### User Role Instructions[\s\S]*alpha/);
   const external = guide + "\nexternal";
   const updated = await save(first.revision, "second");
   await assert.rejects(save(first.revision, "stale"), /changed/);
   assert.equal((await load()).revision, updated.revision);
   const reopened = await open([external]);
-  assert.deepEqual(reopened, [external, guide.replace('"alpha"', '"second"')]);
+  assert.deepEqual(reopened, [external, guide.replace("alpha", "second")]);
   assert.deepEqual(await open(reopened), reopened);
   const switched = await open([external], "B");
   assert.equal(switched.length, 2);
   assert.equal(switched[0], external);
-  assert.match(switched[1], /Active Preset: `B`[\s\S]*Focus: "alternative"/);
+  assert.match(
+    switched[1],
+    /Active Preset: `B`[\s\S]*### User Role Instructions[\s\S]*alternative/,
+  );
   assert.doesNotMatch(switched[1], /second|alpha/);
 });
 

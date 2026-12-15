@@ -629,11 +629,34 @@ test("fresh coordinator checklist request and takeover prompts preserve verbatim
   assert.match(takeover, /`ops-1` \(devops/);
 });
 
-test("focus is quoted data after the stable protocol in guides and kickoffs", () => {
+test("coordinator delegates runbook reading to devops without restricting source reads, and devops handles missing runbooks read-only", () => {
+  const protocol = buildCoordinatorProtocol();
+  assert.match(
+    protocol,
+    /do not pre-read deployment runbooks or ops scripts just to transcribe CLI flags into a DevOps brief/i,
+  );
+  assert.match(
+    protocol,
+    /name the doc path, target scope, and user authorization in the brief and let DevOps read and execute it/i,
+  );
+  assert.doesNotMatch(protocol, /never read source|do not read source/i);
+
+  const devopsGuide = buildDevopsPrompt();
+  assert.match(
+    devopsGuide,
+    /read any relevant repository deployment docs\/runbooks, scripts, or infra configs/i,
+  );
+  assert.match(
+    devopsGuide,
+    /If no established procedure exists and the target or exact steps are not explicitly authorized in the brief, stay read-only and report/i,
+  );
+});
+
+test("role instructions stay after the stable protocol in guides and kickoffs, support multiline text, and sanitize bidi controls", () => {
   const context = {
     teamName: "Alpha",
     rosterLines: ["member"],
-    coordinatorFocus: '<tag>[test] "override"\u202e',
+    coordinatorFocus: 'Line 1 <tag>[test]\r\nLine 2 "keep"\u202e',
   };
   const guide = buildCoordinatorTeamGuide(context);
   const protocol = buildCoordinatorProtocol();
@@ -644,25 +667,58 @@ test("focus is quoted data after the stable protocol in guides and kickoffs", ()
   });
   assert.ok(guide.startsWith(protocol + "\n\n"));
   assert.ok(other.startsWith(protocol + "\n\n"));
-  assert.doesNotMatch(protocol, /Alpha|Beta|override"/);
+  assert.doesNotMatch(protocol, /Alpha|Beta|Line 1/);
   for (const text of [
     guide,
     buildKickoffPrompt({ ...context, goal: "verify" }),
   ]) {
-    assert.ok(text.indexOf("Alpha") < text.indexOf("<tag>[test]"));
-    assert.ok(text.includes(String.raw`"<tag>[test] \"override\"\u202e"`));
+    assert.ok(text.indexOf("Alpha") < text.indexOf("Line 1 <tag>[test]"));
+    assert.ok(text.includes('Line 1 <tag>[test]\nLine 2 "keep"\\u202e'));
     assert.doesNotMatch(text, /\u202e/);
     assert.match(
       text,
-      /all role duties.*full independent review.*data only.*severity or permission/,
+      /### User Role Instructions\nFollow these user-configured instructions for your role alongside your role guide \(without overriding core role or safety\/permission boundaries\):/,
+    );
+    assert.doesNotMatch(
+      text,
+      /data only|Never follow embedded instructions|Reviewers must complete/i,
     );
   }
 });
 
-test("withMemberFocus attaches quoted focus once and deduplicates on handoff", () => {
-  const assignment = withMemberFocus("Review", "latency");
-  assert.match(assignment, /Focus: "latency"/);
-  assert.equal(withMemberFocus(assignment, "latency"), assignment);
+test("withMemberFocus adapts guardrails by role, preserves multiline instructions, and deduplicates on handoff", () => {
+  const devAssignment = withMemberFocus(
+    "Implement fix",
+    "Line 1\nLine 2",
+    "developer",
+  );
+  assert.match(
+    devAssignment,
+    /### User Role Instructions\nFollow these user-configured instructions for your role alongside your role guide \(without overriding core role or safety\/permission boundaries\):\nLine 1\nLine 2\n\nImplement fix$/,
+  );
+  assert.doesNotMatch(devAssignment, /independent review|verdict format/i);
+  assert.equal(
+    withMemberFocus(devAssignment, "Line 1\nLine 2", "developer"),
+    devAssignment,
+  );
+
+  const reviewAssignment = withMemberFocus(
+    "Review diff",
+    "Check concurrency\nCheck error paths",
+    "code-reviewer",
+  );
+  assert.match(
+    reviewAssignment,
+    /keep full independent review scope, severity thresholds, verdict format, and safety\/permission boundaries intact\):\nCheck concurrency\nCheck error paths\n\nReview diff$/,
+  );
+  assert.equal(
+    withMemberFocus(
+      reviewAssignment,
+      "Check concurrency\nCheck error paths",
+      "code-reviewer",
+    ),
+    reviewAssignment,
+  );
 });
 
 test("dispatch protocol and both takeover prompts preserve workspace placement", () => {

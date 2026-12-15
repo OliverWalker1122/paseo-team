@@ -1830,7 +1830,7 @@ export function createTeamDispatchTool(
                   }
                 : {}),
             } as unknown as Record<string, never>,
-            prompt: withMemberFocus(args.prompt, spec.focus),
+            prompt: withMemberFocus(args.prompt, spec.focus, args.role),
           };
 
           const createdHandle = workspace

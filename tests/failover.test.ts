@@ -1388,7 +1388,10 @@ test("Boundary 1 (R1 first, then C1 on same provider): R1 swaps cleanly without 
   assert.ok(manager.getProviderCooldowns().has("claude"));
   // Backup gets the latest assignment, and the quota notice is not passed off as progress.
   const r1Prompt = String(env.createdAgents[0].options.prompt);
-  assert.match(r1Prompt, /full independent review.*Focus: "支付边界"/);
+  assert.match(
+    r1Prompt,
+    /### User Role Instructions\n[^\n]*full independent review scope[^\n]*\n支付边界/,
+  );
   assert.match(r1Prompt, /Round 2: review src\/refund\.ts\./);
   assert.doesNotMatch(r1Prompt, /Review src\/pay\.ts/);
   assert.doesNotMatch(r1Prompt, /5-hour limit · resets/);
@@ -3226,7 +3229,7 @@ test("devops subagent quota failover uses dedicated devops fallbacks or inherits
   );
   assert.match(
     String(env.createdAgents[1].options.prompt),
-    /Focus: "zero-downtime deploy"/,
+    /### User Role Instructions\n[^\n]*without overriding core role[^\n]*\nzero-downtime deploy/,
   );
 });
 

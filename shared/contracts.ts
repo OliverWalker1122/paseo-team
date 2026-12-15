@@ -45,11 +45,13 @@ export function stripTeamSlashPrefix(prompt: string): string {
 
 export const UiLanguageSchema = z.enum(["en", "zh"]);
 
-export const FOCUS_MAX_LENGTH = 120;
+export const FOCUS_MAX_LENGTH = 2000;
 export const FocusSchema = z
   .string()
-  .regex(/^[^\u0000-\u001F\u007F-\u009F\u2028\u2029]*$/)
-  .trim()
+  .regex(
+    /^[^\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u2028\u2029]*$/,
+  )
+  .transform((text) => text.replace(/\r\n?/g, "\n").trim())
   // Count UTF-16 units, including both halves of a surrogate pair.
   .refine((text) => text.length <= FOCUS_MAX_LENGTH)
   .transform((text) => text || undefined)

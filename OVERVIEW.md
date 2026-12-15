@@ -16,7 +16,7 @@ Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one pr
 
 ## Choose how much review to request
 
-The Coordinator follows four risk levels, from single Developer or DevOps execution to a single review, a review with a second opinion when needed, or expert planning with parallel reviews. You can request a specific number of reviewers. Each first-round reviewer covers the whole assignment. A single-line **Focus** adds a topic to consider. Follow-up reviews target accepted blockers and regressions.
+The Coordinator follows four risk levels, from single Developer or DevOps execution to a single review, a review with a second opinion when needed, or expert planning with parallel reviews. You can request a specific number of reviewers. Each first-round reviewer covers the whole assignment. Optional per-role **Instructions** add multiline guidance while preserving core role duties and review scope. Follow-up reviews target accepted blockers and regressions.
 
 Suggestions favor reviewers from different providers than the authors and try to keep primary models separate from their backups. Check permissions for every model. If a quota runs out, you can configure switching or waiting for reset. **Start fresh coordinator** requests a checklist before opening a new chat. The checklist may omit details. Check the old chat and team graph before retrying.
 

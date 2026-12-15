@@ -1008,6 +1008,7 @@ function FocusControl({
   } | null>(null);
   const open = edit?.owner === owner;
   const text = open ? edit.text : "";
+  const normalizedLength = text.replace(/\r\n?/g, "\n").trim().length;
   const parsed = open ? FocusSchema.safeParse(text) : null;
   const save = () => {
     if (!open || !parsed?.success) return;
@@ -1071,15 +1072,17 @@ function FocusControl({
               accessibilityLabel={label}
               value={text}
               onChangeText={(next) => setEdit({ owner, text: next })}
-              onSubmitEditing={save}
-              returnKeyType="done"
-              multiline={false}
+              multiline
+              numberOfLines={5}
               maxLength={FOCUS_MAX_LENGTH}
               placeholder={t.focusPlaceholder}
               placeholderTextColor={theme.colors.foregroundMuted}
+              textAlignVertical="top"
               style={{
                 color: theme.colors.foreground,
                 fontSize: 13,
+                lineHeight: 19,
+                minHeight: 112,
                 paddingHorizontal: 10,
                 paddingVertical: 8,
                 borderRadius: 7,
@@ -1097,7 +1100,7 @@ function FocusControl({
               }}
             >
               {parsed?.success
-                ? `${text.length} / ${FOCUS_MAX_LENGTH}`
+                ? `${normalizedLength} / ${FOCUS_MAX_LENGTH}`
                 : t.focusInvalid(FOCUS_MAX_LENGTH)}
             </Text>
             <View

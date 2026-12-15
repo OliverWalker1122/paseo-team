@@ -2403,22 +2403,24 @@ test("TeamConfigView validates, saves and clears optional focus per primary seat
     findNodes(
       uiSandbox.renderer.root,
       (n) =>
-        String(n.props.accessibilityLabel).endsWith(" · 关注点") &&
+        String(n.props.accessibilityLabel).endsWith(" · 附加提示词") &&
         n.type === "Pressable",
     ).length,
     8,
   );
-  press("开发者 · 关注点");
-  assert.match(text(), /仅提供专业方向.*固定职责和独立全量审查范围不变/);
-  assert.equal(find("TextInput").maxLength, 120);
-  assert.equal(find("TextInput").multiline, false);
+  press("开发者 · 附加提示词");
+  assert.match(text(), /额外要求或工作习惯.*独立全量审查不变/);
+  assert.equal(find("TextInput").maxLength, 2000);
+  assert.equal(find("TextInput").multiline, true);
   type("第一行\n第二行");
-  assert.match(text(), /单行文本/);
-  type("🎯".repeat(61));
-  (find("TextInput").onSubmitEditing as () => void)();
+  assert.match(text(), /7 \/ 2000/);
+  type("含非法控制符\u0007");
+  assert.match(text(), /不含不支持的控制字符/);
+  type("🎯".repeat(1001));
+  assert.match(text(), /最多 2000 个 UTF-16 单元/);
   assert.equal(saves.length, 0);
-  type("🎯".repeat(60));
-  assert.match(text(), /120 \/ 120/);
+  type("🎯".repeat(1000));
+  assert.match(text(), /2000 \/ 2000/);
   press("取消");
   assert.equal(saves.length, 0);
   for (const role of [
@@ -2429,18 +2431,18 @@ test("TeamConfigView validates, saves and clears optional focus per primary seat
     "代码审查 #2",
     "方案审查 #1",
   ]) {
-    press(`${role} · 关注点`);
+    press(`${role} · 附加提示词`);
     type("草稿");
-    type(`  ${role}方向  `);
+    type(`  ${role}方向\n第二行要求  `);
     const count: number = saves.length;
-    (find("TextInput").onSubmitEditing as () => void)();
+    press("保存");
     await flush();
     assert.equal(saves.length, count + 1);
   }
-  assert.equal(team().coordinatorFocus, "主控方向");
-  assert.equal(team().expert.focus, "专家方向");
-  assert.equal(team().planReviewers[0].focus, "方案审查 #1方向");
-  assert.equal(team().codeReviewers[1].focus, "代码审查 #2方向");
+  assert.equal(team().coordinatorFocus, "主控方向\n第二行要求");
+  assert.equal(team().expert.focus, "专家方向\n第二行要求");
+  assert.equal(team().planReviewers[0].focus, "方案审查 #1方向\n第二行要求");
+  assert.equal(team().codeReviewers[1].focus, "代码审查 #2方向\n第二行要求");
   assert.equal(saves.length, 6);
 
   press("main / first");
@@ -2452,14 +2454,14 @@ test("TeamConfigView validates, saves and clears optional focus per primary seat
   press("High");
   press("模型默认");
   await flush();
-  assert.equal(team().developer.focus, "开发者方向");
+  assert.equal(team().developer.focus, "开发者方向\n第二行要求");
   assert.equal(team().developer.mode, "read-only");
   assert.equal(team().developer.thinking, undefined);
   assert.deepEqual(team().developer.fallbacks, [{ model: "old/backup" }]);
   change("单独设置方案审查", false);
   await flush();
   assert.deepEqual(team().planReviewers, team().codeReviewers);
-  press("代码审查 #1 · 关注点");
+  press("代码审查 #1 · 附加提示词");
   press("清空");
   assert.equal(find("TextInput").value, "");
   press("保存");
@@ -2468,18 +2470,18 @@ test("TeamConfigView validates, saves and clears optional focus per primary seat
   assert.equal(team().planReviewers[0].focus, undefined);
   change("单独设置方案审查", true);
   await flush();
-  assert.equal(team().planReviewers[0].focus, "方案审查 #1方向");
+  assert.equal(team().planReviewers[0].focus, "方案审查 #1方向\n第二行要求");
   press("新建预设");
   type("Copy");
   press("创建");
   await flush();
   assert.deepEqual(saves.at(-1)!.teams.Copy, team());
-  press("主控 · 关注点");
+  press("主控 · 附加提示词");
   type("   ");
   press("保存");
   await flush();
   assert.equal(saves.at(-1)!.teams.Copy.coordinatorFocus, undefined);
-  assert.equal(team().coordinatorFocus, "主控方向");
+  assert.equal(team().coordinatorFocus, "主控方向\n第二行要求");
 });
 
 test("TeamConfigView rejects stale preview and focus saves across presets, renumbered seats and pending RPCs", async () => {
@@ -2493,7 +2495,7 @@ test("TeamConfigView rejects stale preview and focus saves across presets, renum
   change("正在编辑", "B");
   apply();
   assert.equal(saves.length, 0);
-  press("代码审查 #1 · 关注点");
+  press("代码审查 #1 · 附加提示词");
   type("旧席位");
   const save = find("Pressable", "保存").onPress as () => void;
   press("移除 · 代码审查 #1");
@@ -2511,9 +2513,9 @@ test("TeamConfigView rejects stale preview and focus saves across presets, renum
     calls++;
     return pending;
   });
-  press("专家 · 关注点");
+  press("专家 · 附加提示词");
   type("未保存");
-  const submit = find("TextInput").onSubmitEditing as () => void;
+  const submit = find("Pressable", "保存").onPress as () => void;
   submit();
   submit();
   uiSandbox.renderer.rerender();
@@ -2523,7 +2525,7 @@ test("TeamConfigView rejects stale preview and focus saves across presets, renum
   await flush();
   assert.match(uiSandbox.toasts.at(-1)!.message, /已加载最新配置.*重新预览/);
   assert.match(text(), /已刷新/);
-  press("专家 · 关注点");
+  press("专家 · 附加提示词");
   assert.equal(find("TextInput").value, "");
 });
 
@@ -2689,16 +2691,16 @@ test("TeamConfigView reloads a committed write after a lost reply and never over
     if (versions.length === 1) throw new Error("reply lost");
     return latest;
   });
-  press("主控 · 关注点");
+  press("主控 · 附加提示词");
   type("已写入");
   press("保存");
   await flush();
   assert.deepEqual(versions, ["before"]);
-  press("主控 · 关注点");
+  press("主控 · 附加提示词");
   assert.equal(find("TextInput").value, "已写入");
   press("取消");
   for (const role of ["专家", "开发者"]) {
-    press(role + " · 关注点");
+    press(role + " · 附加提示词");
     type("新编辑");
     press("保存");
     await flush();
@@ -3681,13 +3683,16 @@ test("native settings hints show single-line focus snippets without moving sugge
   bundle.config.teams.A.coordinatorFocus = "范围";
   bundle.config.teams.A.developer.focus = "界".repeat(35) + "🔎继续";
   const { find } = await openTeamSetup(bundle, "/focus-hints");
-  assert.match(String(find("SettingsRow", "主控").hint), / · 关注点: 范围$/);
+  assert.match(
+    String(find("SettingsRow", "主控").hint),
+    / · 附加提示词: 范围$/,
+  );
   assert.ok(
     String(find("SettingsRow", "开发者").hint).endsWith(
-      " · 关注点: " + "界".repeat(35) + "🔎…",
+      " · 附加提示词: " + "界".repeat(35) + "🔎…",
     ),
   );
-  const trigger = find("Pressable", "开发者 · 关注点");
+  const trigger = find("Pressable", "开发者 · 附加提示词");
   assert.equal(
     (trigger.style as Record<string, unknown>).borderColor,
     "rgba(59, 130, 246, 0.4)",

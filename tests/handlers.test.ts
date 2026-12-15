@@ -1431,7 +1431,11 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   assert.equal(createdPayloads.length, 1);
   assert.match(
     String(createdPayloads[0].prompt),
-    /full independent review.*Focus: "模块隔离"\n\n实现修复/,
+    /### User Role Instructions\n[^\n]*without overriding core role[^\n]*\n模块隔离\n\n实现修复/,
+  );
+  assert.doesNotMatch(
+    String(createdPayloads[0].prompt),
+    /full independent review/,
   );
   assert.deepEqual(createdPayloads[0].config, {
     provider: "antigravity/gemini-4-neon",
@@ -2400,7 +2404,7 @@ test("SDK kickoff restores rejected directives, preserves a running task on lost
   const kickoff = sent.at(-1)!.text;
   assert.match(kickoff, /^\[Team Kickoff\]\nGoal: .*\nActive Preset: `New`/);
   assert.match(kickoff, /Explicit User Constraints/);
-  assert.match(kickoff, /Focus: "release risks"/);
+  assert.match(kickoff, /### User Role Instructions[\s\S]*release risks/);
   assert.match(kickoff, /mcp__paseo__paseo_team_roster/);
   assert.doesNotMatch(kickoff, /Mode Protocol|git diff/);
   const tool = createRosterTool();
@@ -2729,7 +2733,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
   });
   assert.match(
     String(createdPayloads[1].prompt),
-    /Focus: "systemd & docker health"\n\nCheck container health/,
+    /### User Role Instructions\n[^\n]*without overriding core role[^\n]*\nsystemd & docker health\n\nCheck container health/,
   );
 
   // Live DAG renders localized DevOps node and layer titles in EN and ZH

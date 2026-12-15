@@ -39,13 +39,14 @@ export const UI_TEXT = {
     manualModel: "Choose manually",
     manualModelHint:
       "Some roles need a manual choice. Check their permission modes and reasoning effort.",
-    sharedReview: "Plan review uses the code reviewers and their focus areas.",
-    focusLabel: "Focus",
+    sharedReview: "Plan review uses the code reviewers and their instructions.",
+    focusLabel: "Instructions",
     focusHint:
-      "Optional area of expertise. Fixed duties and full independent reviews stay unchanged.",
-    focusPlaceholder: "e.g. Accessibility and keyboard navigation",
+      "Optional extra instructions for this role. Core role duties, safety boundaries, and full independent review stay unchanged.",
+    focusPlaceholder:
+      "e.g. Read deploy/README.md before deploying; prefer plain Node.js for new scripts",
     focusInvalid: (limit: number) =>
-      `Use one line of up to ${limit} UTF-16 units without control characters.`,
+      `Use up to ${limit} UTF-16 units without unsupported control characters.`,
     focusClear: "Clear",
     focusSave: "Save",
     refreshed: "Reloaded",
@@ -119,7 +120,7 @@ export const UI_TEXT = {
       "Reads source to draft architecture contracts and resolve non-converging reviews",
     separatePlanRevTitle: "Separate plan reviewers",
     separatePlanRevHint:
-      "When off, plan review shares code reviewers and their focus areas. Separate seats can only be restored during this edit.",
+      "When off, plan review shares code reviewers and their instructions. Separate seats can only be restored during this edit.",
     planRevRoleTitle: (idx: number) => `Plan Reviewer #${idx + 1}`,
     planRevRoleHint: "Independent full-scope plan review",
     roleFallbacksBtn: (n: number) => (n > 0 ? `Backup (${n})` : "Backup"),
@@ -311,12 +312,14 @@ export const UI_TEXT = {
       "暂无可用模型。请在 Paseo 中连接服务商，看到模型列表后重新打开配置。",
     manualModel: "手动选择",
     manualModelHint: "部分角色需要手动选择，请核对权限模式和推理强度。",
-    sharedReview: "方案审查共用代码审查席位和关注点。",
-    focusLabel: "关注点",
-    focusHint: "可选，仅提供专业方向。固定职责和独立全量审查范围不变。",
-    focusPlaceholder: "例如，无障碍与键盘操作",
+    sharedReview: "方案审查共用代码审查席位和附加提示词。",
+    focusLabel: "附加提示词",
+    focusHint:
+      "可选，为该角色补充额外要求或工作习惯。核心职责、安全边界与审查员独立全量审查不变。",
+    focusPlaceholder:
+      "例如：部署前先读 deploy/README.md；新增脚本优先用纯 Node.js",
     focusInvalid: (limit: number) =>
-      `请使用单行文本，最多 ${limit} 个 UTF-16 单元，不含控制字符。`,
+      `最多 ${limit} 个 UTF-16 单元，不含不支持的控制字符。`,
     focusClear: "清空",
     focusSave: "保存",
     refreshed: "已刷新",
@@ -387,7 +390,7 @@ export const UI_TEXT = {
     expertRoleHint: "深读源码定方案和接口边界，并在审查未收敛时找根治方案",
     separatePlanRevTitle: "单独设置方案审查",
     separatePlanRevHint:
-      "关闭后共用代码审查席位和关注点。独立席位仅在本次编辑中可恢复。",
+      "关闭后共用代码审查席位和附加提示词。独立席位仅在本次编辑中可恢复。",
     planRevRoleTitle: (idx: number) => `方案审查 #${idx + 1}`,
     planRevRoleHint: "实现前的独立全量方案审查",
     roleFallbacksBtn: (n: number) => (n > 0 ? `备用 (${n})` : "备用"),

@@ -277,18 +277,16 @@ test("normalizeRoleSpec and migrateConfig preserve per-role 1-level fallbacks an
   ]);
 });
 
-test("schema 5 retains independent focus and mirrors shared seats on migration", () => {
-  const limit = "🎯".repeat(60);
+test("schema 5 retains independent multiline role instructions and mirrors shared seats on migration", () => {
+  const limit = "🎯".repeat(1000);
   assert.equal(FocusSchema.parse("  " + limit + "  "), limit);
   assert.equal(FocusSchema.parse("   "), undefined);
+  assert.equal(FocusSchema.parse("  line 1\r\n\tline 2  "), "line 1\n\tline 2");
   for (const invalid of [
     limit + "a",
     "\u001f",
     "\u007f",
     "\u009f",
-    "\tbad",
-    "bad\n",
-    "a\r\nb",
     "a\u0085",
     "a\u2028b",
     "\u2029",
@@ -297,13 +295,13 @@ test("schema 5 retains independent focus and mirrors shared seats on migration",
     assert.equal(FocusSchema.safeParse(invalid).success, false);
   }
   const preset = {
-    coordinatorFocus: " scope ",
+    coordinatorFocus: " scope \r\n line 2 ",
     developer: {
       model: "d/one",
       focus: " a ",
       fallbacks: [{ model: "b/two", focus: "ignored" }],
     },
-    expert: { model: "e/one", focus: "line\nbreak" },
+    expert: { model: "e/one", focus: "bad\u0007control" },
     codeReviewers: [{ model: "r/one", focus: "code" }],
     planReviewers: [{ model: "r/one", focus: "plan" }],
   };
@@ -313,7 +311,7 @@ test("schema 5 retains independent focus and mirrors shared seats on migration",
     teams: { A: preset, B: { ...preset, separatePlanReviewers: false } },
   });
   assert.equal(schemaVersion, 5);
-  assert.equal(teams.A.coordinatorFocus, "scope");
+  assert.equal(teams.A.coordinatorFocus, "scope \n line 2");
   assert.equal(teams.A.separatePlanReviewers, true);
   assert.equal(teams.A.expert.focus, undefined);
   assert.deepEqual(teams.A.developer, {

@@ -80,13 +80,13 @@ const scenes = [
   [
     "01-setup-normal-dark-zh",
     1280,
-    ["预设", "关注点: 数据一致性", "代码审查 #2", "单独设置方案审查"],
+    ["预设", "附加提示词: 数据一致性", "代码审查 #2", "单独设置方案审查"],
   ],
   [
     "02-setup-normal-dark-en",
     1280,
     [
-      "Focus: Data consistency",
+      "Instructions: Data consistency",
       "Follow Developer",
       "full-access",
       "Code Reviewer #2",
