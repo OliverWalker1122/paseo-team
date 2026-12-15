@@ -29,6 +29,7 @@ import {
   buildConversationGraphFromMap,
   createHistoryTreePager,
   createRosterTool,
+  createTeamAnswerTool,
   createTeamDispatchTool,
   fetchLiveAgentMapOrNull,
   inferTeamRole,
@@ -145,7 +146,7 @@ export function isRespondToPermissionTool(toolName: string | null): boolean {
  */
 export function isSubagentBlockedPaseoTool(toolName: string | null): boolean {
   if (!toolName) return false;
-  return /(?:^|__|_|\/|:|\.)(?:paseo_team_roster|paseo_team_dispatch|create_agent|send_agent_prompt|get_agent_status|list_agents|cancel_agent|archive_agent|kill_agent|update_agent|set_agent_mode|get_agent_activity|list_pending_permissions|respond_to_permission|create_workspace|archive_workspace|rename_workspace|update_workspace|create_schedule|delete_schedule|update_schedule|create_heartbeat|delete_heartbeat)$/.test(
+  return /(?:^|__|_|\/|:|\.)(?:paseo_team_roster|paseo_team_dispatch|paseo_team_answer|create_agent|send_agent_prompt|get_agent_status|list_agents|cancel_agent|archive_agent|kill_agent|update_agent|set_agent_mode|get_agent_activity|list_pending_permissions|respond_to_permission|create_workspace|archive_workspace|rename_workspace|update_workspace|create_schedule|delete_schedule|update_schedule|create_heartbeat|delete_heartbeat)$/.test(
     toolName,
   );
 }
@@ -153,6 +154,7 @@ export function isSubagentBlockedPaseoTool(toolName: string | null): boolean {
 const CLAUDE_SUBAGENT_DISALLOWED_TOOLS = [
   "mcp__paseo__paseo_team_roster",
   "mcp__paseo__paseo_team_dispatch",
+  "mcp__paseo__paseo_team_answer",
   "mcp__paseo__create_agent",
   "mcp__paseo__send_agent_prompt",
   "mcp__paseo__get_agent_status",
@@ -172,6 +174,7 @@ const MAX_NOTIFIED_PERMISSIONS = 200;
 
 export interface ContributeOptions {
   permissionNotifyDelayMs?: number;
+  questionConfirmDelaysMs?: readonly number[];
 }
 
 export function isAutoAllowedTeamPermission(options: {
@@ -188,7 +191,7 @@ export function isAutoAllowedTeamPermission(options: {
     return true;
   }
   if (!options.isTeamCoordinator) return false;
-  return /(?:^|__|_|\/|:|\.)(?:list_providers|list_models|list_profiles|inspect_provider|get_agent_status|get_agent_activity|list_agents|list_hosts|list_workspaces|list_pending_permissions)$/.test(
+  return /(?:^|__|_|\/|:|\.)(?:paseo_team_answer|list_providers|list_models|list_profiles|inspect_provider|get_agent_status|get_agent_activity|list_agents|list_hosts|list_workspaces|list_pending_permissions)$/.test(
     options.toolName,
   );
 }
@@ -750,6 +753,15 @@ export default function contribute(
     resolveCurrentSubagentId: (paseo, subagentId) =>
       failover.resolveCurrentCoordinatorId(paseo, subagentId),
   });
+  const answerTool = createTeamAnswerTool({
+    runInCoordinatorLock: (paseo, agent, task) =>
+      failover.runInCoordinatorLock(paseo, agent, task),
+    resolveSupersededTarget: (paseo, agentId, metaHint) =>
+      failover.resolveSupersededTarget(paseo, agentId, metaHint),
+    resolveCurrentSubagentId: (paseo, subagentId) =>
+      failover.resolveCurrentCoordinatorId(paseo, subagentId),
+    confirmDelaysMs: options?.questionConfirmDelaysMs,
+  });
 
   cleanups.push(
     server.addHook("agent.create.before", async ({ request }) => {
@@ -962,6 +974,9 @@ export default function contribute(
         const hasDispatchTool = existingTools.some(
           (t) => t.name === "paseo_team_dispatch",
         );
+        const hasAnswerTool = existingTools.some(
+          (t) => t.name === "paseo_team_answer",
+        );
         const existingPrompts = request.appendSystemPrompt ?? [];
         let guide = buildCoordinatorRosterHint(request.provider);
 
@@ -993,11 +1008,13 @@ export default function contribute(
         // The SDK scopes appended instructions to this open.
         const prompts = [...existingPrompts];
         if (!prompts.includes(guide)) prompts.push(guide);
-        else if (hasRosterTool && hasDispatchTool) return undefined;
+        else if (hasRosterTool && hasDispatchTool && hasAnswerTool)
+          return undefined;
         const nextTools = [
           ...existingTools,
           ...(hasRosterTool ? [] : [rosterTool]),
           ...(hasDispatchTool ? [] : [dispatchTool]),
+          ...(hasAnswerTool ? [] : [answerTool]),
         ];
         return {
           ...request,

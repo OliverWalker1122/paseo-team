@@ -487,6 +487,10 @@ test("provider-adapted tool names render exact callable MCP names across Antigra
     "mcp__paseo__paseo_team_dispatch",
   );
   assert.equal(
+    formatPaseoToolName("paseo_team_answer", "antigravity"),
+    "mcp_paseo_paseo_team_answer",
+  );
+  assert.equal(
     formatPaseoToolName("respond_to_permission", "codex"),
     "mcp__paseo__respond_to_permission",
   );
@@ -517,12 +521,26 @@ test("provider-adapted tool names render exact callable MCP names across Antigra
     inputJson: '{"questions":[{"title":"Pick one"}]}',
     coordinatorProvider: "antigravity",
   });
-  assert.match(agyQuestion, /mcp_paseo_respond_to_permission/);
+  assert.match(agyQuestion, /mcp_paseo_paseo_team_answer/);
+  assert.match(agyQuestion, /ToolName="paseo_team_answer"/);
+  assert.match(agyQuestion, /answers: \["<answer for question 1>", \.\.\.\]/);
+  assert.doesNotMatch(agyQuestion, /<question header>/);
   assert.match(agyQuestion, /req-q1/);
   assert.match(
     agyQuestion,
     /Do NOT send an ordinary `mcp_paseo_paseo_team_dispatch`/,
   );
+
+  const codexQuestion = buildCoordinatorSubagentQuestionNotice({
+    role: "developer",
+    agentId: "dev-1",
+    title: "Developer",
+    requestId: "req-q2",
+    inputJson: '{"questions":[{"header":"Question 1"}]}',
+    coordinatorProvider: "codex",
+  });
+  assert.match(codexQuestion, /mcp__paseo__paseo_team_answer/);
+  assert.doesNotMatch(codexQuestion, /call_mcp_tool/);
 });
 
 test("buildMergedBatchResultPrompt preserves every member entry and highlights ALL APPROVED when unanimous", () => {

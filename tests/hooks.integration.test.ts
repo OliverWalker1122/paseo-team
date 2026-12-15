@@ -102,6 +102,7 @@ function createServerHarness(
     agentId: string;
     requestId: string;
     behavior?: string;
+    updatedInput?: unknown;
   }> = [];
   const subCallbacks: Array<() => void> = [];
   let streamReleased = 0;
@@ -236,7 +237,7 @@ function createServerHarness(
           },
           async respondToPermission(opts: {
             requestId: string;
-            response?: { behavior?: string };
+            response?: { behavior?: string; updatedInput?: unknown };
           }) {
             permissionResponses.push({
               agentId,
@@ -244,7 +245,16 @@ function createServerHarness(
               ...(opts.response?.behavior
                 ? { behavior: opts.response.behavior }
                 : {}),
+              ...(opts.response?.updatedInput !== undefined
+                ? { updatedInput: opts.response.updatedInput }
+                : {}),
             });
+            const existing = agentDirectory.get(agentId);
+            if (existing && Array.isArray(existing.pendingPermissions)) {
+              existing.pendingPermissions = existing.pendingPermissions.filter(
+                (p) => (p as { id?: string })?.id !== opts.requestId,
+              );
+            }
           },
         };
       },
@@ -450,7 +460,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   );
   assert.deepEqual(
     normalOut.tools.map((x) => x.name),
-    ["paseo_team_roster", "paseo_team_dispatch"],
+    ["paseo_team_roster", "paseo_team_dispatch", "paseo_team_answer"],
   );
 
   // 3. New Workspace chat with composer Team toggle ON gets FULL protocol + exact role models immediately on Turn 1!
@@ -561,7 +571,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   assert.ok(crossWsOut);
   assert.deepEqual(
     crossWsOut.tools.map((x) => x.name),
-    ["paseo_team_roster", "paseo_team_dispatch"],
+    ["paseo_team_roster", "paseo_team_dispatch", "paseo_team_answer"],
   );
 
   // 5a. Native `create_agent` bypass from a Team coordinator (missing `paseo-team.dispatchedByPlugin`)
@@ -1308,7 +1318,8 @@ test("subagent question events route to active coordinator and scoped respond_to
   assert.equal(h.sentMessages[0].options.sourceAgentId, "dev-q");
   assert.equal(h.sentMessages[0].options.activeTurnBehavior, "queue");
   assert.match(h.sentMessages[0].text, /perm-q-1/);
-  assert.match(h.sentMessages[0].text, /mcp_paseo_respond_to_permission/);
+  assert.match(h.sentMessages[0].text, /mcp_paseo_paseo_team_answer/);
+  assert.match(h.sentMessages[0].text, /answers: \["<answer for question 1>"/);
 
   // 2. Duplicate question hook firing is deduped
   await h.invokeHook("agent.permission.before", {
@@ -1409,16 +1420,99 @@ test("subagent question events route to active coordinator and scoped respond_to
   });
   assert.equal(h.sentMessages.length, 2);
   assert.equal(h.sentMessages[1].agentId, "coord-q-next");
-  assert.match(h.sentMessages[1].text, /mcp__paseo__respond_to_permission/);
+  assert.match(h.sentMessages[1].text, /mcp__paseo__paseo_team_answer/);
+
+  // 5b. Registered `paseo_team_answer` tool closes post-handoff Codex async question
+  //     cleanly using ordered `answers` without dynamic keys, while auto-allowing on coordinator
+  //     and denying on subagents.
+  const openedNext = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "coord-q-next",
+      workspaceId: "wks_q",
+      cwd: h.workspaceDir,
+      provider: "codex",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      tools: [],
+      appendSystemPrompt: [],
+    },
+  })) as {
+    tools: Array<{
+      name: string;
+      execute: (
+        args: Record<string, unknown>,
+        ctx: Record<string, unknown>,
+      ) => Promise<{ text?: string; isError?: boolean }>;
+    }>;
+  };
+  const answerTool = openedNext.tools.find(
+    (tool) => tool.name === "paseo_team_answer",
+  );
+  assert.ok(answerTool);
+  (
+    h.agentDirectory.get("dev-q")!.pendingPermissions as Array<
+      Record<string, unknown>
+    >
+  ).push({
+    id: "perm-q-3",
+    provider: "codex",
+    name: "request_user_input_async",
+    kind: "question",
+    input: {
+      questions: [
+        {
+          id: "0",
+          header: "Question 1",
+          question: "Keep baseline tests untouched?",
+        },
+      ],
+    },
+  });
+  const beforeToolAnswer = h.permissionResponses.length;
+  const answerOut = await answerTool.execute(
+    {
+      agentId: "dev-q",
+      requestId: "perm-q-3",
+      answers: ["Keep baseline untouched"],
+    },
+    {
+      paseo: h.paseo,
+      agent: h.agentDirectory.get("coord-q-next"),
+    },
+  );
+  assert.equal(answerOut.isError, undefined);
+  assert.equal(h.permissionResponses.length, beforeToolAnswer + 1);
+  assert.equal(h.permissionResponses[beforeToolAnswer].agentId, "dev-q");
+  assert.equal(h.permissionResponses[beforeToolAnswer].requestId, "perm-q-3");
+  assert.deepEqual(
+    (
+      h.permissionResponses[beforeToolAnswer] as {
+        updatedInput?: unknown;
+      }
+    ).updatedInput,
+    {
+      answers: {
+        "0": "Keep baseline untouched",
+        "Question 1": "Keep baseline untouched",
+      },
+    },
+  );
 
   // 6. Antigravity lazy `call_mcp_tool` wrapper unwraps cleanly for auto-allow,
-  //    native dispatch deny, and scoped question `respond_to_permission`.
+  //    native dispatch deny, `paseo_team_answer`, and legacy scoped `respond_to_permission`.
   assert.equal(
     extractToolName({
       name: "call_mcp_tool",
       input: { ServerName: "paseo", ToolName: "paseo_team_dispatch" },
     }),
     "mcp_paseo_paseo_team_dispatch",
+  );
+  assert.equal(
+    extractToolName({
+      name: "call_mcp_tool",
+      input: { ServerName: "paseo", ToolName: "paseo_team_answer" },
+    }),
+    "mcp_paseo_paseo_team_answer",
   );
   const prevPerms = h.permissionResponses.length;
   await h.invokeHook("agent.permission.before", {
@@ -1450,6 +1544,30 @@ test("subagent question events route to active coordinator and scoped respond_to
       metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     },
     request: {
+      id: "coord-lazy-team-answer",
+      kind: "tool",
+      name: "call_mcp_tool",
+      input: {
+        ServerName: "paseo",
+        ToolName: "paseo_team_answer",
+        Arguments: {
+          agentId: "dev-q",
+          requestId: "perm-q-2",
+          answers: ["Yes"],
+        },
+      },
+      actions: [{ id: "allow", behavior: "allow" }],
+    },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "coord-q-next",
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "延迟口径对齐",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    request: {
       id: "coord-lazy-answer-q",
       kind: "tool",
       name: "call_mcp_tool",
@@ -1461,9 +1579,38 @@ test("subagent question events route to active coordinator and scoped respond_to
       actions: [{ id: "allow", behavior: "allow" }],
     },
   });
-  assert.equal(h.permissionResponses.length, prevPerms + 2);
+  assert.equal(h.permissionResponses.length, prevPerms + 3);
   assert.equal(h.permissionResponses[prevPerms].behavior, "allow");
   assert.equal(h.permissionResponses[prevPerms + 1].behavior, "allow");
+  assert.equal(h.permissionResponses[prevPerms + 2].behavior, "allow");
+
+  // 6b. Team subagent calling `paseo_team_answer` via lazy MCP wrapper is auto-denied.
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "dev-q",
+      parentAgentId: "coord-q",
+      provider: "antigravity",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "sub-lazy-team-answer",
+      kind: "tool",
+      name: "call_mcp_tool",
+      input: {
+        ServerName: "paseo",
+        ToolName: "paseo_team_answer",
+        Arguments: {
+          agentId: "dev-q",
+          requestId: "perm-q-2",
+          answers: ["Yes"],
+        },
+      },
+      actions: [{ id: "deny", behavior: "deny" }],
+    },
+  });
+  assert.equal(h.permissionResponses.at(-1)?.requestId, "sub-lazy-team-answer");
+  assert.equal(h.permissionResponses.at(-1)?.behavior, "deny");
 
   // 7. Fresh coordinator relay RPC sends lossless checklist request and blocks
   //    subagent dispatches while the checklist turn is in progress.

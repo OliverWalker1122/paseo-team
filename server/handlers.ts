@@ -64,7 +64,7 @@ import {
   withMemberFocus,
 } from "./prompts.ts";
 import { isFallbackProviderEligible } from "./quota.ts";
-import { formatPaseoToolName } from "./tool-names.ts";
+import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
 /**
  * Identifies non-blocking asynchronous Codex/Paseo question cards so they do not
@@ -1861,6 +1861,582 @@ export function createTeamDispatchTool(
   });
 }
 
+export interface PendingQuestionItem {
+  id?: unknown;
+  header?: unknown;
+  question?: unknown;
+  title?: unknown;
+  allowEmpty?: unknown;
+}
+
+export interface PendingQuestionPermission {
+  id?: unknown;
+  kind?: unknown;
+  provider?: unknown;
+  name?: unknown;
+  input?: unknown;
+  metadata?: unknown;
+}
+
+function readNonEmptyStringField(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+/**
+ * Translates an ordered `answers` string array into the exact provider-compatible
+ * `updatedInput.answers` dictionary expected by Paseo's `respondToPermission`.
+ *
+ * Keeping dynamic question headers / full question texts out of LLM tool argument
+ * keys avoids tool-call serializers (such as Antigravity/Gemini `call_mcp_tool`)
+ * corrupting spaced or quoted keys with literal quote characters, and hides
+ * provider-specific lookup conventions (Codex async `id`/`Question N`, Codex sync
+ * `header`, Claude `question`/`header`, OpenCode/OMP/Pi `header`).
+ */
+export function buildQuestionAnswersPayload(
+  pending: PendingQuestionPermission,
+  rawAnswers: readonly string[],
+):
+  | { ok: true; answersMap: Record<string, string> }
+  | { ok: false; error: string } {
+  const inputObj =
+    pending.input &&
+    typeof pending.input === "object" &&
+    !Array.isArray(pending.input)
+      ? (pending.input as Record<string, unknown>)
+      : null;
+  const metaObj =
+    pending.metadata &&
+    typeof pending.metadata === "object" &&
+    !Array.isArray(pending.metadata)
+      ? (pending.metadata as Record<string, unknown>)
+      : null;
+  const questions = Array.isArray(inputObj?.questions)
+    ? (inputObj.questions as PendingQuestionItem[])
+    : [];
+
+  if (questions.length === 0) {
+    if (rawAnswers.length !== 1) {
+      return {
+        ok: false,
+        error: `Expected 1 answer for this question card, got ${rawAnswers.length}.`,
+      };
+    }
+    const value = (rawAnswers[0] ?? "").trim();
+    if (!value) {
+      return {
+        ok: false,
+        error: "Answer cannot be blank.",
+      };
+    }
+    const fallbackKey =
+      readNonEmptyStringField(metaObj?.answerHeader) ?? "Answer";
+    return {
+      ok: true,
+      answersMap: { [fallbackKey]: value },
+    };
+  }
+
+  if (rawAnswers.length !== questions.length) {
+    const labels = questions.map((q, index) => {
+      const label =
+        readNonEmptyStringField(q?.header) ??
+        readNonEmptyStringField(q?.question) ??
+        readNonEmptyStringField(q?.title) ??
+        `Question ${index + 1}`;
+      return `${index + 1}: ${label}`;
+    });
+    return {
+      ok: false,
+      error: `Expected ${questions.length} answer${questions.length === 1 ? "" : "s"} for this question card (${labels.join("; ")}), got ${rawAnswers.length}.`,
+    };
+  }
+
+  const headerCounts = new Map<string, number>();
+  for (const q of questions) {
+    const header = readNonEmptyStringField(q?.header);
+    if (header) {
+      headerCounts.set(header, (headerCounts.get(header) ?? 0) + 1);
+    }
+  }
+
+  const provider = normalizeProviderId(
+    readNonEmptyStringField(pending.provider),
+  );
+  const name = readNonEmptyStringField(pending.name);
+  const isCodexAsync =
+    provider === "codex" && name === "request_user_input_async";
+  const answersMap: Record<string, string> = {};
+
+  for (let index = 0; index < questions.length; index += 1) {
+    const q = questions[index];
+    const header = readNonEmptyStringField(q?.header);
+    const qText =
+      readNonEmptyStringField(q?.question) ?? readNonEmptyStringField(q?.title);
+    const qId = readNonEmptyStringField(q?.id);
+    const label = header ?? qText ?? `Question ${index + 1}`;
+    const value = (rawAnswers[index] ?? "").trim();
+    const allowEmpty = q?.allowEmpty === true;
+
+    if (!value && !allowEmpty) {
+      return {
+        ok: false,
+        error: `Answer #${index + 1} (${label}) cannot be blank.`,
+      };
+    }
+
+    if (isCodexAsync) {
+      answersMap[String(index)] = value;
+      if (header && !Object.hasOwn(answersMap, header)) {
+        answersMap[header] = value;
+      }
+      continue;
+    }
+
+    if (provider === "claude") {
+      if (qText) {
+        answersMap[qText] = value;
+      }
+      if (
+        header &&
+        headerCounts.get(header) === 1 &&
+        !Object.hasOwn(answersMap, header)
+      ) {
+        answersMap[header] = value;
+      }
+      if (!qText && !header) {
+        answersMap[qId ?? String(index)] = value;
+      }
+      continue;
+    }
+
+    // Codex sync (`request_user_input`), OpenCode v1/v2, OMP, Pi, and generic
+    // question cards all look up answers by `question.header` when present.
+    if (header && !Object.hasOwn(answersMap, header)) {
+      answersMap[header] = value;
+    } else if (qText && !Object.hasOwn(answersMap, qText)) {
+      answersMap[qText] = value;
+    } else if (qId && !Object.hasOwn(answersMap, qId)) {
+      answersMap[qId] = value;
+    } else {
+      answersMap[String(index)] = value;
+    }
+  }
+
+  return { ok: true, answersMap };
+}
+
+export interface TeamAnswerToolOptions {
+  runInCoordinatorLock?: <T>(
+    paseo: PaseoApi,
+    agent: {
+      id: string;
+      parentAgentId?: string | null;
+      metadata?: Record<string, unknown>;
+    },
+    task: () => Promise<T>,
+  ) => Promise<T>;
+  resolveSupersededTarget?: (
+    paseo: PaseoApi,
+    agentId: string,
+    metadataHint?: Record<string, unknown> | null,
+  ) => Promise<string | null>;
+  resolveCurrentSubagentId?: (
+    paseo: PaseoApi,
+    subagentId: string,
+  ) => Promise<string>;
+  confirmDelaysMs?: readonly number[];
+}
+
+const DEFAULT_QUESTION_CONFIRM_DELAYS_MS: readonly number[] = [
+  50, 100, 200, 400, 750,
+];
+
+async function confirmQuestionResolved(
+  targetRef: PaseoAgentHandle,
+  requestId: string,
+  delaysMs: readonly number[],
+): Promise<boolean> {
+  const checkGone = async (): Promise<boolean | null> => {
+    const refreshed = (await targetRef.refresh().catch(() => null))?.agent as
+      | {
+          archivedAt?: string | null;
+          pendingPermissions?: Array<{ id?: string }>;
+        }
+      | undefined;
+    if (!refreshed) return null;
+    if (refreshed.archivedAt) return true;
+    const pending = Array.isArray(refreshed.pendingPermissions)
+      ? refreshed.pendingPermissions
+      : [];
+    return !pending.some((p) => p?.id === requestId);
+  };
+
+  if ((await checkGone()) === true) return true;
+  for (const ms of delaysMs) {
+    if (ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    }
+    if ((await checkGone()) === true) return true;
+  }
+  return false;
+}
+
+/**
+ * Plugin-owned question-card responder (`paseo_team_answer`):
+ * - Uses fixed ASCII parameter keys + an ordered `answers` string array so models
+ *   never construct dynamic object keys (`"Question 1"`, full question text, etc.).
+ * - Validates coordinator fencing, team subagent lineage (including post-handoff
+ *   subagents), and `kind === "question"` (never approves tool permissions).
+ * - Maps answers to the exact provider payload shape and verifies card closure.
+ */
+export function createTeamAnswerTool(
+  options?: TeamAnswerToolOptions,
+): AgentToolDefinition {
+  const confirmDelaysMs =
+    options?.confirmDelaysMs ?? DEFAULT_QUESTION_CONFIRM_DELAYS_MS;
+
+  return defineAgentTool({
+    name: "paseo_team_answer",
+    title: "Answer Paseo Team Subagent Question",
+    description:
+      "Formally answer (or dismiss) a pending question card raised by one of your Paseo Team subagents. Pass ordered answer strings matching `questions` in the card; never approves tool permissions.",
+    input: z.object({
+      agentId: z
+        .string()
+        .min(1)
+        .describe(
+          "Subagent ID (full ID or unique 6+ char prefix) that raised the pending question.",
+        ),
+      requestId: z
+        .string()
+        .min(1)
+        .describe(
+          "Pending question requestId from the [Team Subagent Question] notice.",
+        ),
+      answers: z
+        .array(z.string())
+        .min(1)
+        .optional()
+        .describe(
+          "Ordered answer strings matching each entry in `questions` (for multi-select questions, join selected labels with ', '). Required when `behavior` is omitted or 'allow'.",
+        ),
+      behavior: z
+        .enum(["allow", "deny"])
+        .optional()
+        .describe(
+          "Defaults to 'allow' to submit `answers`; pass 'deny' only to dismiss/cancel the question card.",
+        ),
+      message: z
+        .string()
+        .optional()
+        .describe("Optional dismissal reason when `behavior` is 'deny'."),
+    }),
+    async execute(args, context) {
+      const caller = context?.agent;
+      const paseo = context?.paseo;
+      if (!caller?.id || !paseo) {
+        return {
+          text: "Missing active coordinator context.",
+          isError: true,
+        };
+      }
+
+      const initialMeta = (caller.metadata ?? {}) as Record<string, unknown>;
+      if (
+        caller.parentAgentId &&
+        initialMeta[TEAM_SUBAGENT_METADATA_KEY] === true
+      ) {
+        return {
+          text: "Team subagents cannot answer other subagents' question cards.",
+          isError: true,
+        };
+      }
+
+      const rawTargetId = args.agentId.trim();
+      const requestId = args.requestId.trim();
+      if (!rawTargetId || !requestId) {
+        return {
+          text: "Both `agentId` and `requestId` must be non-empty.",
+          isError: true,
+        };
+      }
+
+      const runLocked = <T>(task: () => Promise<T>): Promise<T> =>
+        options?.runInCoordinatorLock
+          ? options.runInCoordinatorLock(
+              paseo,
+              {
+                id: caller.id,
+                parentAgentId: caller.parentAgentId,
+                metadata: initialMeta,
+              },
+              task,
+            )
+          : task();
+
+      try {
+        return await runLocked(async () => {
+          const callerRef = paseo.agents.ref(caller.id);
+          const refreshedCaller = (await callerRef.refresh().catch(() => null))
+            ?.agent as
+            | {
+                workspaceId?: string | null;
+                metadata?: Record<string, unknown>;
+              }
+            | undefined;
+          const liveCallerMeta: Record<string, unknown> = {
+            ...initialMeta,
+            ...(refreshedCaller?.metadata ?? {}),
+          };
+
+          const supersededBy = options?.resolveSupersededTarget
+            ? await options.resolveSupersededTarget(
+                paseo,
+                caller.id,
+                liveCallerMeta,
+              )
+            : typeof liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY] ===
+                  "string" &&
+                String(liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+              ? String(liveCallerMeta[TEAM_HANDOFF_TO_METADATA_KEY]).trim()
+              : null;
+          if (supersededBy) {
+            return {
+              text: `Coordinator ${caller.id} already handed off duties to ${supersededBy}; question answer rejected.`,
+              isError: true,
+            };
+          }
+
+          const callerWs = refreshedCaller?.workspaceId ?? caller.workspaceId;
+
+          let targetId = options?.resolveCurrentSubagentId
+            ? await options.resolveCurrentSubagentId(paseo, rawTargetId)
+            : rawTargetId;
+          if (targetId === caller.id) {
+            return {
+              text: "Cannot answer a question card on the coordinator itself.",
+              isError: true,
+            };
+          }
+
+          type TargetSnap = {
+            id?: string;
+            provider?: string | null;
+            archivedAt?: string | null;
+            pendingPermissions?: PendingQuestionPermission[];
+          };
+
+          const loadTarget = async (ref: PaseoAgentHandle) => {
+            try {
+              const snap = (await ref.refresh())?.agent as
+                TargetSnap | undefined;
+              return {
+                snap,
+                record: toLiveAgentRecord(snap),
+                usable: Boolean(snap && !snap.archivedAt),
+              };
+            } catch (err) {
+              return {
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          };
+
+          let targetRef = paseo.agents.ref(targetId);
+          let target = await loadTarget(targetRef);
+
+          const liveMap =
+            !target.usable || target.record?.parentAgentId !== caller.id
+              ? await fetchLiveAgentMap(paseo)
+              : null;
+          const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+          const groupCoordIds = liveMap
+            ? collectGroupCoordinatorIds(liveMap, caller.id, {
+                groupId:
+                  typeof rawGroup === "string" ? rawGroup.trim() : undefined,
+              })
+            : new Set([caller.id]);
+          const belongsToTeam = (rec: LiveAgentRecord) =>
+            rec.id !== caller.id &&
+            !rec.background &&
+            rec.isTeamSubagent &&
+            rec.parentAgentId !== null &&
+            groupCoordIds.has(rec.parentAgentId) &&
+            canLinkTeamWorkspaces(rec, callerWs);
+
+          if (!target.usable && liveMap && rawTargetId.length >= 6) {
+            const prefixMatches = [...liveMap.values()].filter(
+              (rec) =>
+                belongsToTeam(rec) &&
+                !rec.archivedAt &&
+                !rec.handoffTo &&
+                rec.id.startsWith(rawTargetId),
+            );
+            if (prefixMatches.length === 1) {
+              const matchedId = prefixMatches[0].id;
+              targetId = options?.resolveCurrentSubagentId
+                ? await options.resolveCurrentSubagentId(paseo, matchedId)
+                : matchedId;
+              targetRef = paseo.agents.ref(targetId);
+              target = await loadTarget(targetRef);
+            }
+          }
+
+          const { snap: targetSnap, record, error: refreshError } = target;
+          if (!target.usable || !targetSnap) {
+            return {
+              text: `Subagent \`${rawTargetId}\` is not active or could not be loaded${refreshError ? ` (${refreshError})` : ""}.`,
+              isError: true,
+            };
+          }
+          let isOwnedSubagent = Boolean(record && belongsToTeam(record));
+          if (
+            !isOwnedSubagent &&
+            record &&
+            record.id !== caller.id &&
+            !record.background &&
+            record.isTeamSubagent &&
+            record.parentAgentId &&
+            canLinkTeamWorkspaces(record, callerWs) &&
+            options?.resolveCurrentSubagentId
+          ) {
+            const ownerId = await options.resolveCurrentSubagentId(
+              paseo,
+              record.parentAgentId,
+            );
+            isOwnedSubagent = ownerId === caller.id;
+          }
+          if (!isOwnedSubagent) {
+            return {
+              text: `Agent \`${targetId}\` is not an active team subagent owned by coordinator \`${caller.id}\`.`,
+              isError: true,
+            };
+          }
+
+          const pendingList = Array.isArray(targetSnap.pendingPermissions)
+            ? targetSnap.pendingPermissions
+            : [];
+          const pending = pendingList.find((p) => p?.id === requestId);
+          const behavior = args.behavior ?? "allow";
+          if (!pending) {
+            const otherQuestions = pendingList
+              .filter(
+                (p) => p?.kind === "question" && typeof p?.id === "string",
+              )
+              .map((p) => `\`${String(p.id)}\``);
+            if (otherQuestions.length > 0) {
+              return {
+                text: `Question \`${requestId}\` was not found on \`${targetId}\`. Pending question requestId(s): ${otherQuestions.join(", ")}.`,
+                isError: true,
+              };
+            }
+            return {
+              text: `Question \`${requestId}\` on \`${targetId}\` is no longer pending (it may already have been answered or dismissed). Stop without re-sending.`,
+              structuredContent: {
+                agentId: targetId,
+                requestId,
+                behavior,
+                status: "already_resolved",
+              },
+            };
+          }
+
+          if (pending.kind !== "question") {
+            return {
+              text: `Refused: request \`${requestId}\` on \`${targetId}\` has kind \`${String(pending.kind ?? "unknown")}\`, not \`question\`. Only formal question cards can be answered via \`paseo_team_answer\`; ask the user to approve or deny tool permissions in Paseo.`,
+              isError: true,
+            };
+          }
+
+          let response:
+            | {
+                behavior: "allow";
+                updatedInput: { answers: Record<string, string> };
+              }
+            | {
+                behavior: "deny";
+                message?: string;
+              };
+
+          if (behavior === "deny") {
+            const msg = args.message?.trim();
+            response = {
+              behavior: "deny",
+              ...(msg ? { message: msg } : {}),
+            };
+          } else {
+            if (!Array.isArray(args.answers) || args.answers.length === 0) {
+              return {
+                text: 'Provide a non-empty `answers` array matching the card\'s `questions` in order, or pass `behavior: "deny"` to dismiss.',
+                isError: true,
+              };
+            }
+            const built = buildQuestionAnswersPayload(
+              {
+                ...pending,
+                provider: pending.provider ?? targetSnap.provider,
+              },
+              args.answers,
+            );
+            if (!built.ok) {
+              return {
+                text: built.error,
+                isError: true,
+              };
+            }
+            response = {
+              behavior: "allow",
+              updatedInput: { answers: built.answersMap },
+            };
+          }
+
+          try {
+            await targetRef.respondToPermission({ requestId, response });
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            return {
+              text: `Failed to submit question response for \`${requestId}\` on \`${targetId}\`: ${detail}`,
+              isError: true,
+            };
+          }
+
+          const resolved = await confirmQuestionResolved(
+            targetRef,
+            requestId,
+            confirmDelaysMs,
+          );
+          if (!resolved) {
+            return {
+              text: `Submitted response for question \`${requestId}\` on \`${targetId}\`, but the card is still pending on Paseo. Check the question options/format or ask the user to answer it directly in Paseo.`,
+              isError: true,
+            };
+          }
+
+          return {
+            text:
+              behavior === "deny"
+                ? `Dismissed question \`${requestId}\` on \`${targetId}\`. End your turn or ask the user if a decision is still required.`
+                : `Answered question \`${requestId}\` on \`${targetId}\` and closed the question card. End your turn now and wait for the subagent's report without polling.`,
+            structuredContent: {
+              agentId: targetId,
+              requestId,
+              behavior,
+              status: behavior === "deny" ? "dismissed" : "answered",
+            },
+          };
+        });
+      } catch (err) {
+        return {
+          text: err instanceof Error ? err.message : String(err),
+          isError: true,
+        };
+      }
+    },
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Live Paseo Agent Tree Graph (Single Source of Truth)
 // ---------------------------------------------------------------------------
@@ -2086,6 +2662,30 @@ export function collectGroupCoordinatorIds(
   if (group) {
     for (const rec of liveMap.values()) {
       if (rec.handoffGroup === group) ids.add(rec.id);
+    }
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const rec of liveMap.values()) {
+      if (rec.handoffTo && ids.has(rec.handoffTo) && !ids.has(rec.id)) {
+        ids.add(rec.id);
+        changed = true;
+      }
+      if (rec.handoffFrom && ids.has(rec.handoffFrom) && !ids.has(rec.id)) {
+        ids.add(rec.id);
+        changed = true;
+      }
+      if (ids.has(rec.id)) {
+        if (rec.handoffTo && !ids.has(rec.handoffTo)) {
+          ids.add(rec.handoffTo);
+          changed = true;
+        }
+        if (rec.handoffFrom && !ids.has(rec.handoffFrom)) {
+          ids.add(rec.handoffFrom);
+          changed = true;
+        }
+      }
     }
   }
   return ids;

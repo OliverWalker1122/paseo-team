@@ -14,7 +14,9 @@ import {
   buildConfigBundle,
   buildConversationGraph,
   buildConversationGraphFromMap,
+  buildQuestionAnswersPayload,
   createRosterTool,
+  createTeamAnswerTool,
   createTeamDispatchTool,
   fetchLiveAgentMap,
   inferTeamRole,
@@ -3837,4 +3839,510 @@ test("history retries failed scans, stops repeated cursors and flags only the ra
   const repeated = await pager.listHistoryTrees(paseo, {});
   assert.equal(repeated.totalCount, 2);
   assert.equal(repeated.truncated, false);
+});
+
+test("buildQuestionAnswersPayload maps ordered answers cleanly across Codex, Claude, OpenCode, OMP, Pi, and fallback cards", () => {
+  // 1. Codex async (`request_user_input_async`) — spaced headers like "Question 1"
+  const codexAsync = buildQuestionAnswersPayload(
+    {
+      provider: "codex",
+      name: "request_user_input_async",
+      kind: "question",
+      input: {
+        questions: [
+          {
+            id: "0",
+            header: "Question 1",
+            question: "Keep baseline untouched?",
+          },
+          {
+            id: "1",
+            header: "Question 2",
+            question: "Run remaining suites?",
+          },
+        ],
+      },
+    },
+    ["  Keep untouched  ", "Yes"],
+  );
+  assert.deepEqual(codexAsync, {
+    ok: true,
+    answersMap: {
+      "0": "Keep untouched",
+      "Question 1": "Keep untouched",
+      "1": "Yes",
+      "Question 2": "Yes",
+    },
+  });
+
+  // 2. Codex sync (`request_user_input`) — looks up strictly by `question.header`
+  const codexSync = buildQuestionAnswersPayload(
+    {
+      provider: "codex",
+      name: "request_user_input",
+      kind: "question",
+      input: {
+        questions: [
+          { id: "auth", header: "Auth Method", question: "Pick auth method" },
+        ],
+      },
+    },
+    ["OAuth"],
+  );
+  assert.deepEqual(codexSync, {
+    ok: true,
+    answersMap: { "Auth Method": "OAuth" },
+  });
+
+  // 3. Claude (`AskUserQuestion`) — keys by full question text + unique header, safe on duplicate headers
+  const claudeDup = buildQuestionAnswersPayload(
+    {
+      provider: "claude/claude-opus-5-5",
+      name: "AskUserQuestion",
+      kind: "question",
+      input: {
+        questions: [
+          { header: "Scope", question: "Modify tests?" },
+          { header: "Scope", question: "Run integration?" },
+          { header: "Timeout", question: "Timeout seconds?" },
+        ],
+      },
+    },
+    ["No", "Yes", "30"],
+  );
+  assert.deepEqual(claudeDup, {
+    ok: true,
+    answersMap: {
+      "Modify tests?": "No",
+      "Run integration?": "Yes",
+      "Timeout seconds?": "30",
+      Timeout: "30",
+    },
+  });
+
+  // 4. OpenCode / OMP / Pi — header key + optional allowEmpty field
+  const ompForm = buildQuestionAnswersPayload(
+    {
+      provider: "omp",
+      name: "OMP ask",
+      kind: "question",
+      input: {
+        questions: [
+          { header: "Target Env", question: "Deploy target?" },
+          { header: "Optional Comment", question: "Comment", allowEmpty: true },
+        ],
+      },
+    },
+    ["staging", "   "],
+  );
+  assert.deepEqual(ompForm, {
+    ok: true,
+    answersMap: {
+      "Target Env": "staging",
+      "Optional Comment": "",
+    },
+  });
+
+  // 5. Fallback card without `input.questions`
+  const fallback = buildQuestionAnswersPayload(
+    {
+      provider: "omp",
+      kind: "question",
+      metadata: { answerHeader: "Response" },
+    },
+    ["Yes"],
+  );
+  assert.deepEqual(fallback, {
+    ok: true,
+    answersMap: { Response: "Yes" },
+  });
+
+  // 6. Validation errors: wrong count & blank required answer
+  const wrongCount = buildQuestionAnswersPayload(
+    {
+      provider: "codex",
+      name: "request_user_input_async",
+      input: {
+        questions: [
+          { id: "0", header: "Question 1", question: "Q1" },
+          { id: "1", header: "Question 2", question: "Q2" },
+        ],
+      },
+    },
+    ["Only one"],
+  );
+  assert.equal(wrongCount.ok, false);
+  assert.match(wrongCount.error, /Expected 2 answers.*got 1/);
+
+  const blankRequired = buildQuestionAnswersPayload(
+    {
+      provider: "codex",
+      name: "request_user_input_async",
+      input: {
+        questions: [{ id: "0", header: "Question 1", question: "Q1" }],
+      },
+    },
+    ["   "],
+  );
+  assert.equal(blankRequired.ok, false);
+  assert.match(blankRequired.error, /Answer #1 \(Question 1\) cannot be blank/);
+
+  const fallbackWrongCount = buildQuestionAnswersPayload({ kind: "question" }, [
+    "A",
+    "B",
+  ]);
+  assert.equal(fallbackWrongCount.ok, false);
+});
+
+test("createTeamAnswerTool answers & dismisses team questions across handoffs and blocks tool approvals or unauthorized callers", async () => {
+  const agents = new Map<string, Record<string, unknown>>();
+  const submitted: Array<{
+    agentId: string;
+    requestId: string;
+    response: unknown;
+  }> = [];
+  let keepPending = false;
+  let throwOnRespond = false;
+
+  agents.set("coord-old", {
+    id: "coord-old",
+    workspaceId: "wks-1",
+    parentAgentId: null,
+    provider: "antigravity",
+    status: "idle",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_HANDOFF_TO_METADATA_KEY]: "coord-new",
+      [TEAM_HANDOFF_GROUP_METADATA_KEY]: "grp-q",
+    },
+  });
+  agents.set("coord-new", {
+    id: "coord-new",
+    workspaceId: "wks-1",
+    parentAgentId: null,
+    provider: "antigravity",
+    status: "running",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_HANDOFF_GROUP_METADATA_KEY]: "grp-q",
+    },
+  });
+  agents.set("dev-abcdef12", {
+    id: "dev-abcdef12",
+    workspaceId: "wks-1",
+    parentAgentId: "coord-old",
+    provider: "codex",
+    status: "running",
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [
+      {
+        id: "permission-call_q1",
+        provider: "codex",
+        name: "request_user_input_async",
+        kind: "question",
+        input: {
+          questions: [
+            {
+              id: "0",
+              header: "Question 1",
+              question: "Fix unrelated baseline test?",
+              options: [
+                { label: "Fix baseline" },
+                { label: "Report only and continue" },
+              ],
+            },
+          ],
+        },
+      },
+      {
+        id: "permission-tool_1",
+        provider: "codex",
+        name: "shell",
+        kind: "tool",
+      },
+    ],
+  });
+  agents.set("stranger-1", {
+    id: "stranger-1",
+    workspaceId: "wks-1",
+    parentAgentId: null,
+    provider: "codex",
+    status: "awaiting_permission",
+    pendingPermissions: [
+      {
+        id: "stranger-q",
+        kind: "question",
+        input: { questions: [{ header: "Question 1", question: "Hi?" }] },
+      },
+    ],
+  });
+
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(id: string) {
+        return {
+          async refresh() {
+            const agent = agents.get(id);
+            return agent ? { agent } : null;
+          },
+          async respondToPermission(opts: {
+            requestId: string;
+            response: unknown;
+          }) {
+            if (throwOnRespond) throw new Error("socket closed");
+            submitted.push({
+              agentId: id,
+              requestId: opts.requestId,
+              response: opts.response,
+            });
+            if (!keepPending) {
+              const target = agents.get(id);
+              if (target && Array.isArray(target.pendingPermissions)) {
+                target.pendingPermissions = target.pendingPermissions.filter(
+                  (p) => (p as { id?: string })?.id !== opts.requestId,
+                );
+              }
+            }
+          },
+        };
+      },
+    },
+  } as never;
+
+  const tool = createTeamAnswerTool({ confirmDelaysMs: [0] });
+
+  // 1. Subagent caller is rejected
+  const subReject = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q1",
+      answers: ["Report only and continue"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "dev-abcdef12",
+        parentAgentId: "coord-old",
+        metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+      },
+    } as never,
+  );
+  assert.equal(subReject.isError, true);
+  assert.match(subReject.text ?? "", /Team subagents cannot answer/);
+
+  // 2. Superseded coordinator is rejected
+  const supersededReject = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q1",
+      answers: ["Report only and continue"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-old",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-old")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(supersededReject.isError, true);
+  assert.match(supersededReject.text ?? "", /already handed off duties/);
+
+  // 3. Tool permission (`kind: "tool"`) is strictly REFUSED
+  const toolPermReject = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-tool_1",
+      answers: ["allow"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(toolPermReject.isError, true);
+  assert.match(toolPermReject.text ?? "", /not `question`/);
+  assert.equal(submitted.length, 0);
+
+  // 4. Non-team / foreign agent is rejected
+  const strangerReject = await tool.execute(
+    {
+      agentId: "stranger-1",
+      requestId: "stranger-q",
+      answers: ["Yes"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(strangerReject.isError, true);
+  assert.match(strangerReject.text ?? "", /not an active team subagent/);
+
+  // 5. Typo requestId while another question is pending returns actionable error
+  const typoRes = await tool.execute(
+    {
+      agentId: "dev-ab",
+      requestId: "wrong-id",
+      answers: ["Report only and continue"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(typoRes.isError, true);
+  assert.match(typoRes.text ?? "", /permission-call_q1/);
+
+  // 6. Active post-handoff coordinator answers via unique 6-char prefix -> succeeds!
+  const okRes = await tool.execute(
+    {
+      agentId: "dev-ab",
+      requestId: "permission-call_q1",
+      answers: ["Report only and continue"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(okRes.isError, undefined);
+  assert.match(okRes.text ?? "", /closed the question card/);
+  assert.deepEqual(submitted[0], {
+    agentId: "dev-abcdef12",
+    requestId: "permission-call_q1",
+    response: {
+      behavior: "allow",
+      updatedInput: {
+        answers: {
+          "0": "Report only and continue",
+          "Question 1": "Report only and continue",
+        },
+      },
+    },
+  });
+
+  // 7. Re-answering an already-resolved question is non-destructive and idempotent
+  const alreadyRes = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q1",
+      answers: ["Report only and continue"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(alreadyRes.isError, undefined);
+  assert.match(alreadyRes.text ?? "", /no longer pending/);
+  assert.equal(submitted.length, 1);
+
+  // 8. Dismissing with `behavior: "deny"` works cleanly
+  (agents.get("dev-abcdef12")!.pendingPermissions as unknown[]).push({
+    id: "permission-call_q2",
+    provider: "claude",
+    name: "AskUserQuestion",
+    kind: "question",
+    input: { questions: [{ header: "Deploy", question: "Deploy now?" }] },
+  });
+  const denyRes = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q2",
+      behavior: "deny",
+      message: "Escalate to user",
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(denyRes.isError, undefined);
+  assert.match(denyRes.text ?? "", /Dismissed question/);
+  assert.deepEqual(submitted[1], {
+    agentId: "dev-abcdef12",
+    requestId: "permission-call_q2",
+    response: { behavior: "deny", message: "Escalate to user" },
+  });
+
+  // 9. Provider rejection (card stays pending) surfaces clear error instead of false success
+  (agents.get("dev-abcdef12")!.pendingPermissions as unknown[]).push({
+    id: "permission-call_q3",
+    provider: "codex",
+    name: "request_user_input_async",
+    kind: "question",
+    input: { questions: [{ id: "0", header: "Question 1", question: "Q3?" }] },
+  });
+  keepPending = true;
+  const stuckRes = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q3",
+      answers: ["Choice A"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(stuckRes.isError, true);
+  assert.match(stuckRes.text ?? "", /still pending on Paseo/);
+
+  // 10. Transport failure during respondToPermission surfaces clear error
+  keepPending = false;
+  throwOnRespond = true;
+  const errRes = await tool.execute(
+    {
+      agentId: "dev-abcdef12",
+      requestId: "permission-call_q3",
+      answers: ["Choice A"],
+    },
+    {
+      paseo,
+      agent: {
+        id: "coord-new",
+        workspaceId: "wks-1",
+        metadata: agents.get("coord-new")!.metadata,
+      },
+    } as never,
+  );
+  assert.equal(errRes.isError, true);
+  assert.match(errRes.text ?? "", /socket closed/);
 });

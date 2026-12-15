@@ -340,7 +340,7 @@ export function buildCoordinatorSubagentQuestionNotice(options: {
   coordinatorProvider?: string | null;
 }): string {
   const answerTool = formatPaseoToolName(
-    "respond_to_permission",
+    "paseo_team_answer",
     options.coordinatorProvider,
   );
   const dispatchTool = formatPaseoToolName(
@@ -348,14 +348,14 @@ export function buildCoordinatorSubagentQuestionNotice(options: {
     options.coordinatorProvider,
   );
   const aliasNote = formatProviderToolAliasNote(
-    "respond_to_permission",
+    "paseo_team_answer",
     options.coordinatorProvider,
   );
 
   return [
     `[Team Subagent Question] \`${options.agentId}\` (${options.role} · ${options.title}) raised a formal question (requestId: \`${options.requestId}\`):`,
     options.inputJson,
-    `- Adjudicate only within existing user authorization: call \`${answerTool}\`${aliasNote} with \`agentId: "${options.agentId}"\`, \`requestId: "${options.requestId}"\`, and \`response: { behavior: "allow", updatedInput: { answers: { "<question header>": "<answer>" } } }\` to deliver the answer and close the question card.`,
+    `- Adjudicate only within existing user authorization: call \`${answerTool}\`${aliasNote} with \`agentId: "${options.agentId}"\`, \`requestId: "${options.requestId}"\`, and \`answers: ["<answer for question 1>", ...]\` (ordered 1:1 with \`questions\`; pass \`behavior: "deny"\` only to dismiss) to deliver the answer and close the question card.`,
     `- Do NOT send an ordinary \`${dispatchTool}\` follow-up instead (it leaves the question pending); if the user already answered it, stop without re-sending; if it requires a user decision, ask the user directly.`,
   ].join("\n");
 }

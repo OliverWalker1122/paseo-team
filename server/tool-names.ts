@@ -1,6 +1,7 @@
 export type PaseoTeamToolLeaf =
   | "paseo_team_dispatch"
   | "paseo_team_roster"
+  | "paseo_team_answer"
   | "respond_to_permission"
   | "get_agent_activity"
   | "create_agent"
