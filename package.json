@@ -1,6 +1,6 @@
 {
   "name": "paseo-team",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "private": true,
   "license": "MIT",
   "description": "Assign coding tasks by role, choose models for independent reviews and follow each session in Paseo.",

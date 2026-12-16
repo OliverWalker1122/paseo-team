@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.2] - 2026-12-16
+
+### Changed
+
+- The Coordinator guide now asks the Coordinator to include the required runbook path, scope and user authorization in the DevOps brief. DevOps is instructed to read the relevant docs, scripts and configuration before making changes and stay read-only if there is no established procedure and authorization is unclear.
+- **Focus** is now **Instructions** and supports multiple lines up to 2,000 UTF-16 code units. Review your saved Focus entries when upgrading, as they now serve as role instructions. They cannot expand permissions or narrow the scope of independent review.
+
+### Fixed
+
+- The active Coordinator can use `paseo_team_answer` to answer pending questions from its team’s subagents in card order, avoiding failures caused by dynamic answer keys. The tool can also dismiss question cards but cannot approve tool permissions.
+
+### 中文摘要
+
+- 主控指引要求派单时注明必读的运维文档路径、操作范围和用户授权。运维部署角色在变更前自行查阅相关文档、脚本和配置。若无既定流程且授权不明确，则保持只读。
+- 「关注点」（Focus）更名为「附加提示词」（Instructions），支持多行输入，上限为 2,000 个 UTF-16 代码单元。原有内容将沿用为角色指令，建议升级时检查。这些指令不能扩大权限或缩小独立审查范围。
+- 当前主控可用 `paseo_team_answer` 按卡片中的问题顺序提交答案，避免动态键名导致的回答失败。该工具仅用于回答或关闭本团队子代理的待处理问题卡片，不能批准工具权限请求。
+
 ## [0.7.1] - 2026-12-15
 
 For the first release in the official Paseo plugin store, we’re moving from internal preview version `7.1.0` to `0.7.1` in the pre-1.0 series.
@@ -94,6 +111,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
+[0.7.2]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OliverWalker1122/paseo-team/compare/v7.1.0...v0.7.1
 [7.1.0]: https://github.com/OliverWalker1122/paseo-team/compare/eb031eb...v7.1.0
 [7.0.0]: https://github.com/OliverWalker1122/paseo-team/commits/eb031eb
