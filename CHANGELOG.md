@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.3] - 2026-12-18
+
+### Changed
+
+- Simplified the Coordinator protocol and role guides to reduce prompt overhead, remove over-fitted engineering heuristics, and allow Developer, Expert, and Reviewers to use installed domain and project skills while keeping role boundaries and review output contracts intact.
+- Narrowed subagent restrictions from blocking all subagents to blocking only Paseo agent/workspace management tools, and scoped the top-level roster hint so direct repository edits are only redirected once Team mode is active.
+- Updated Plan and Code Reviewers to report findings before ending with a final `Verdict: APPROVE`, `Verdict: REQUEST_CHANGES`, or `Verdict: BLOCKED` line, and updated `paseo_team_dispatch` return text so parallel dispatches in one turn are not cut short.
+
+### Fixed
+
+- Updated `detectReplyVerdict` and long-reply summary formatting to recognize trailing `Verdict:` lines and preserve the verdict block when reports exceed the inline limit.
+- Improved `extractBlockingLines` to capture sectioned and heading-prefixed blocking findings (such as `## blocking:` / `### blocking:` / numbered bold items) while ignoring code fences and empty placeholders on `APPROVE` replies.
+
+### 中文摘要
+
+- 精简主控协议与各角色指引，移除特定场景的过度工程化规则，明确允许开发者、专家和审查员按需使用已安装的领域与项目 skills，同时保留角色分工与交接输出格式。
+- 将子会话限制收窄为仅禁止调用 Paseo 编排/工作区管理工具，并将顶层提示词的“禁直接改文件”限定在 Team 模式激活后，避免影响普通对话。
+- 审查员改为先给发现、末行输出 `Verdict: APPROVE / REQUEST_CHANGES / BLOCKED`，并优化 `paseo_team_dispatch` 返回提示以避免同轮并发派发被提前打断。
+- 增强评审结论与阻断项提取：`detectReplyVerdict` 兼容末行 `Verdict:` 并在长回复截断时自动保留结论块；`extractBlockingLines` 支持分节式和标题前缀式阻断项并过滤代码块及空占位。
+
 ## [0.7.2] - 2026-12-16
 
 ### Changed
@@ -111,6 +131,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
+[0.7.3]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OliverWalker1122/paseo-team/compare/v7.1.0...v0.7.1
 [7.1.0]: https://github.com/OliverWalker1122/paseo-team/compare/eb031eb...v7.1.0
