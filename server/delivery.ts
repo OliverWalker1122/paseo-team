@@ -144,36 +144,195 @@ export function detectReplyVerdict(
   return null;
 }
 
+const EMPTY_BLOCKING_VALUE_RE =
+  /^(?:none|n\/a|na|nil|null|0|无|暂无|没有|无阻断项|无阻塞项)(?:[。.!！,，;；\s]*)$/i;
+const INLINE_BLOCKING_RE =
+  /^(?:[-*+]\s+|\d+\.\s+)?(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(.*)$/i;
+const HEADING_BLOCKING_ITEM_RE =
+  /^#{1,6}\s+(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(\S.*)$/i;
+const SECTION_HEADING_RE = /^(#{1,4})\s+(.+)$/;
+const BLOCKING_SECTION_EXCLUDE_RE =
+  /(?:non[-_\s]?blocking|非阻断|非阻塞|advice|建议|复核结果|销项|verdict|裁决|摘要|summary|check)/i;
+const BLOCKING_SECTION_MATCH_RE =
+  /(?:\bblocking\b|^(?:[一二三四五六七八九十\d]+[、.)]\s*)?(?:阻断项|阻塞项|必须修改|必须修复)(?:\s*[（(].*[）)])?\s*[:：]?$)/i;
+
+function isEmptyBlockingPlaceholder(text: string): boolean {
+  const cleaned = text
+    .trim()
+    .replace(/^[-*+•\s(（【\[]+/, "")
+    .replace(/[\s)）】\]*_`]+$/, "")
+    .trim();
+  return !cleaned || EMPTY_BLOCKING_VALUE_RE.test(cleaned);
+}
+
+function flushBlockingSection(
+  sectionLines: string[],
+  sectionLevel: number,
+  out: string[],
+  seen: Set<string>,
+): void {
+  const structured: string[] = [];
+  const listItems: string[] = [];
+  for (const raw of sectionLines) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^[-=]{3,}$/.test(trimmed) || /^\|/.test(trimmed)) {
+      continue;
+    }
+    const subheading = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    if (subheading && subheading[1].length > sectionLevel) {
+      if (!isEmptyBlockingPlaceholder(subheading[2])) {
+        structured.push(raw.trimEnd());
+      }
+      continue;
+    }
+    if (/^\*\*\d+[.)、]\s+\S/.test(trimmed)) {
+      structured.push(raw.trimEnd());
+      continue;
+    }
+    const listMatch = /^(?:[-*+]|\d+[.)])\s+(.+)$/.exec(trimmed);
+    if (listMatch && !/^\s{2,}/.test(raw)) {
+      const value = listMatch[1].replace(
+        /^(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*/i,
+        "",
+      );
+      if (!isEmptyBlockingPlaceholder(value)) {
+        listItems.push(raw.trimEnd());
+      }
+    }
+  }
+  const chosen = structured.length > 0 ? structured : listItems;
+  for (const line of chosen) {
+    if (!seen.has(line)) {
+      seen.add(line);
+      out.push(line);
+    }
+  }
+}
+
 export function extractBlockingLines(text: string): string[] {
   const lines = text.split("\n");
   const out: string[] = [];
-  let inBlocking = false;
+  const seen = new Set<string>();
+  let inFence = false;
+  let inInlineBlocking = false;
+  let activeSectionLevel: number | null = null;
+  let activeSectionLines: string[] = [];
+
+  const pushUnique = (line: string) => {
+    const trimmedEnd = line.trimEnd();
+    if (!seen.has(trimmedEnd)) {
+      seen.add(trimmedEnd);
+      out.push(trimmedEnd);
+    }
+  };
+
+  const closeSection = () => {
+    if (activeSectionLevel !== null) {
+      flushBlockingSection(activeSectionLines, activeSectionLevel, out, seen);
+      activeSectionLevel = null;
+      activeSectionLines = [];
+    }
+  };
+
   for (const line of lines) {
     const trimmed = line.trim();
-    if (/^(?:[-*+]\s+|\d+\.\s+)?`?blocking\s*:/i.test(trimmed)) {
-      inBlocking = true;
-      out.push(line.trimEnd());
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      inInlineBlocking = false;
       continue;
     }
-    if (inBlocking) {
+    if (inFence) continue;
+
+    // 1. Heading-prefixed explicit blocking item (`### blocking: 1. ...`)
+    const headingItem = HEADING_BLOCKING_ITEM_RE.exec(trimmed);
+    if (headingItem) {
+      inInlineBlocking = false;
+      const lvl = /^#+/.exec(trimmed)?.[0].length ?? 6;
+      if (activeSectionLevel !== null) {
+        if (lvl <= activeSectionLevel) {
+          closeSection();
+        } else {
+          activeSectionLines.push(line);
+          continue;
+        }
+      }
+      if (!isEmptyBlockingPlaceholder(headingItem[1])) {
+        pushUnique(line);
+      }
+      continue;
+    }
+
+    // 2. Markdown section heading (`## blocking:`, `## 必须修改（blocking）`, `## 一、阻断项`)
+    const secHeading = SECTION_HEADING_RE.exec(trimmed);
+    if (secHeading) {
+      inInlineBlocking = false;
+      const level = secHeading[1].length;
+      const headingBody = secHeading[2].replace(/[*_`]+/g, "").trim();
+      if (activeSectionLevel !== null && level <= activeSectionLevel) {
+        closeSection();
+      }
+      if (
+        activeSectionLevel === null &&
+        !BLOCKING_SECTION_EXCLUDE_RE.test(headingBody) &&
+        BLOCKING_SECTION_MATCH_RE.test(headingBody)
+      ) {
+        activeSectionLevel = level;
+        activeSectionLines = [];
+        continue;
+      }
+      if (activeSectionLevel !== null) {
+        activeSectionLines.push(line);
+        continue;
+      }
+      continue;
+    }
+
+    if (activeSectionLevel !== null) {
+      if (EXPLICIT_VERDICT_RE.test(normalizeVerdictLine(trimmed))) {
+        closeSection();
+        continue;
+      }
+      activeSectionLines.push(line);
+      continue;
+    }
+
+    // 3. Inline `blocking:` bullet or line (outside a blocking section)
+    const inlineMatch = INLINE_BLOCKING_RE.exec(trimmed);
+    if (inlineMatch) {
+      if (isEmptyBlockingPlaceholder(inlineMatch[1])) {
+        inInlineBlocking = false;
+      } else {
+        inInlineBlocking = true;
+        pushUnique(line);
+      }
+      continue;
+    }
+
+    if (inInlineBlocking) {
       if (!trimmed) {
-        inBlocking = false;
+        inInlineBlocking = false;
         continue;
       }
       if (
         /^(?:[-*+]\s+|\d+\.\s+|#+\s+)/.test(trimmed) &&
         !/^\s{2,}/.test(line)
       ) {
-        inBlocking = false;
+        inInlineBlocking = false;
         continue;
       }
-      if (/^(?:[-*+]\s+|\d+\.\s+)?`?advice\s*:/i.test(trimmed)) {
-        inBlocking = false;
+      if (
+        /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
+          trimmed,
+        )
+      ) {
+        inInlineBlocking = false;
         continue;
       }
-      out.push(line.trimEnd());
+      pushUnique(line);
     }
   }
+
+  closeSection();
   return out;
 }
 

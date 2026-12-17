@@ -13,6 +13,7 @@ import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { saveConfig } from "../server/config-store.ts";
 import {
   detectReplyVerdict,
+  extractBlockingLines,
   formatSubagentDeliverySummary,
 } from "../server/delivery.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
@@ -2389,6 +2390,85 @@ test("detectReplyVerdict supports reasoning-first final Verdict lines, standalon
   assert.equal(formatted.hasBlockingItems, true);
   assert.match(formatted.summary, /\[Verdict\]\nVerdict: REQUEST_CHANGES/);
   assert.match(formatted.summary, /server\/store\.ts:44 lost write on retry/);
+});
+
+test("extractBlockingLines captures sectioned and heading-prefixed blockers cleanly without false positives on APPROVE or code fences", () => {
+  const sectioned = [
+    "## blocking:",
+    "### B1. First real blocker",
+    "- detail bullet inside B1",
+    "### B2. Second real blocker",
+    "## important:",
+    "### I1. Non-blocking advice",
+    "Verdict: REQUEST_CHANGES",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(sectioned), [
+    "### B1. First real blocker",
+    "### B2. Second real blocker",
+  ]);
+
+  const zhSectionWithPrefix = [
+    "## 一、阻断项",
+    "### blocking: 1. 故障通知丢失",
+    "- 源码细节 1",
+    "### blocking: 2. 路由表损坏",
+    "- 源码细节 2",
+    "## 二、非阻断建议",
+    "### non-blocking: 命名建议",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(zhSectionWithPrefix), [
+    "### blocking: 1. 故障通知丢失",
+    "### blocking: 2. 路由表损坏",
+  ]);
+
+  const boldNumbered = [
+    "## 必须修改（blocking）",
+    "**1. 根因未实测**",
+    "- 细节说明",
+    "**2. 兼容回归**",
+    "## 建议改进（non-blocking）",
+    "- 次要建议",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(boldNumbered), [
+    "**1. 根因未实测**",
+    "**2. 兼容回归**",
+  ]);
+
+  const tablePlusHeadingItems = [
+    "## R1 阻断项复核结果",
+    "| 1 | 已闭合 |",
+    "### blocking: 1. 新引入盲区",
+    "- 失败路径",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(tablePlusHeadingItems), [
+    "### blocking: 1. 新引入盲区",
+  ]);
+
+  const plainList = [
+    "## Blocking",
+    "- src/a.ts:10 crash on empty input",
+    "- src/b.ts:22 resource leak",
+    "Verdict: REQUEST_CHANGES",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(plainList), [
+    "- src/a.ts:10 crash on empty input",
+    "- src/b.ts:22 resource leak",
+  ]);
+
+  const cleanApprove = [
+    "## blocking",
+    "None.",
+    "## 必须修改（blocking）",
+    "无",
+    "- blocking: none",
+    "```md",
+    "### blocking: 1. fake inside code block",
+    "```",
+    "## advice",
+    "- minor rename",
+    "Verdict: APPROVE",
+  ].join("\n");
+  assert.deepEqual(extractBlockingLines(cleanApprove), []);
 });
 
 test("parallel subagent fan-in holds until all group peers finish, flushes immediately on failure/timeout, and retries failed deliveries across reload", async (t) => {
