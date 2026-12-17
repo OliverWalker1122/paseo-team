@@ -11,7 +11,10 @@ import path from "node:path";
 import test from "node:test";
 import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { saveConfig } from "../server/config-store.ts";
-import { formatSubagentDeliverySummary } from "../server/delivery.ts";
+import {
+  detectReplyVerdict,
+  formatSubagentDeliverySummary,
+} from "../server/delivery.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
 import {
   assessProviderUsage,
@@ -2337,6 +2340,55 @@ test("formatSubagentDeliverySummary never truncates blocking items and persists 
   assert.match(res.summary, /npm test 通过 44\/44/);
   assert.ok(res.summary.includes(res.reportPath));
   assert.equal(readFileSync(res.reportPath, "utf8").trim(), fullReply);
+});
+
+test("detectReplyVerdict supports reasoning-first final Verdict lines, standalone tail verdicts, legacy first lines, and preserves tail verdicts in truncated summaries", (t) => {
+  assert.equal(
+    detectReplyVerdict(
+      "Findings look good.\n- advice: minor naming\n\nVerdict: APPROVE",
+    ),
+    "APPROVE",
+  );
+  assert.equal(
+    detectReplyVerdict(
+      "- blocking: src/a.ts:12 race condition\n\n**Verdict:** `REQUEST_CHANGES`",
+    ),
+    "REQUEST_CHANGES",
+  );
+  assert.equal(
+    detectReplyVerdict("Missing specification details.\n\nBLOCKED"),
+    "BLOCKED",
+  );
+  assert.equal(
+    detectReplyVerdict(
+      "REQUEST_CHANGES\n- blocking: a.ts:1\nAPPROVE once fixed.",
+    ),
+    "REQUEST_CHANGES",
+  );
+  assert.equal(
+    detectReplyVerdict("Do not APPROVE until the race condition is resolved."),
+    null,
+  );
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-tail-verdict-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const longBody = "Detailed review analysis paragraph. ".repeat(140); // > 4,000 chars
+  const tailReply = [
+    longBody,
+    "- blocking: server/store.ts:44 lost write on retry",
+    "",
+    "Verdict: REQUEST_CHANGES",
+  ].join("\n");
+  const formatted = formatSubagentDeliverySummary({
+    agentId: "rev-tail-1",
+    turnKey: "turn-1",
+    rawText: tailReply,
+    configDir: tmp,
+  });
+  assert.equal(formatted.verdict, "REQUEST_CHANGES");
+  assert.equal(formatted.hasBlockingItems, true);
+  assert.match(formatted.summary, /\[Verdict\]\nVerdict: REQUEST_CHANGES/);
+  assert.match(formatted.summary, /server\/store\.ts:44 lost write on retry/);
 });
 
 test("parallel subagent fan-in holds until all group peers finish, flushes immediately on failure/timeout, and retries failed deliveries across reload", async (t) => {

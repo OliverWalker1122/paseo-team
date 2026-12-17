@@ -49,6 +49,10 @@ test("all LLM-facing prompts are pure English, minimal, and omit out-of-domain r
     COORDINATOR_ROSTER_HINT,
     /\/paseo-team.*\[Team Kickoff\].*section="protocol"/,
   );
+  assert.match(
+    COORDINATOR_ROSTER_HINT,
+    /Once Team mode is active, dispatch team roles via `paseo_team_dispatch` instead of editing repository files directly/,
+  );
   const samples = [
     COORDINATOR_ROSTER_HINT,
     buildCoordinatorRosterHint("antigravity"),
@@ -199,54 +203,56 @@ test("coordinator guide and kickoff prompt include user-language rule, anti-bloa
   assert.match(guide, /git commit/);
   assert.match(guide, /get_agent_activity/);
   assert.match(guide, /git diff --stat/);
-  assert.match(guide, /\/tmp/);
-  assert.match(guide, /git status/);
 
-  // 1. Coordinator delegates product code to developer and ops/VPS to devops
+  // 1. Coordinator delegates product code to developer and ops to devops while enabling skills
   assert.match(
     guide,
-    /Coordinator owns goals and acceptance criteria[\s\S]*never bind Developer with line-by-line pseudocode/,
+    /Coordinator owns goals, scope, and adjudication[\s\S]*Never modify repository product code yourself[\s\S]*line-by-line pseudocode[\s\S]*relevant installed skills/,
   );
   assert.match(
     guide,
-    /Delegate product code edits and full test suites to `role="developer"`, and delegate ops\/VPS inspection[\s\S]*to `role="devops"`/,
+    /Delegate implementation and verification to `role="developer"`, and delegate remote\/production ops[\s\S]*to `role="devops"`/,
   );
-  // 2. Anti-slowness & anti-bloat phase reuse boundaries + time-cost boundaries
+  // 2. Right-sized collaboration, parallel modules, fresh sessions, and scope approval
   assert.match(
     guide,
-    /Parallel modules[\s\S]*group:"dev-1"[\s\S]*shared build slots[\s\S]*Sequential steps & fresh session boundaries[\s\S]*Start a fresh subagent session when crossing independent phases[\s\S]*role="devops"[\s\S]*context compaction slows execution[\s\S]*name the concrete feature or step directly/,
+    /Right-sized collaboration & context hygiene[\s\S]*role="expert"[\s\S]*disjoint editable files[\s\S]*parallel Developers[\s\S]*start a fresh session[\s\S]*name concrete features or steps to the user[\s\S]*Ask the user before expanding into time-consuming or out-of-scope work/,
   );
+  // 3. Review briefs, balanced adjudication, and R2 reviewer reuse
   assert.match(
     guide,
-    /Time-cost & scope boundaries[\s\S]*multi-version comparison builds, PGO builds[\s\S]*report current evidence and estimated time cost to the user and get approval/,
-  );
-  // 3. Auto-select 4 intensity tiers
-  assert.match(
-    guide,
-    /None \(Single Execution\)[\s\S]*Light \(Single Review\)[\s\S]*Medium \(Funnel Review\)[\s\S]*Heavy \(Expert \+ Parallel Multi-Review\)/,
-  );
-  // 4. Review briefs & R2 reviewer reuse
-  assert.match(
-    guide,
-    /How to brief reviewers[\s\S]*original request[\s\S]*not a complete list[\s\S]*challenge the direction itself[\s\S]*verify independently/,
+    /Independent review & pragmatic convergence[\s\S]*original request[\s\S]*not a complete list[\s\S]*challenge the direction[\s\S]*verify fixes independently/,
   );
   assert.match(
     guide,
-    /reuse the original R1 reviewer\(s\) who raised `blocking:` via `agentId` for R2/,
-  );
-  // 5. Never queue onto a running subagent or re-run test suites
-  assert.match(guide, /do not queue a new task onto its `agentId`/);
-  assert.match(guide, /Never re-run test suites yourself/);
-  // 6. Pragmatic adjudication and Expert rethink boundaries
-  assert.match(
-    guide,
-    /theoretically possible != must block[\s\S]*downgrade to `advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes/,
+    /factual validity, real impact, and trade-offs[\s\S]*even from a single reviewer[\s\S]*reuse R1 reviewers who raised `blocking:` via `agentId` for R2[\s\S]*skip re-dispatching reviewers who already `APPROVE`d/,
   );
   assert.match(
     guide,
-    /dispatch \*\*Expert\*\*[\s\S]*reconfirm requirements[\s\S]*trim non-core edge complexity[\s\S]*fix layering[\s\S]*refactor structure[\s\S]*Auto-proceed without asking[\s\S]*strictly simpler[\s\S]*never ship a heavy design silently[\s\S]*at most once/,
+    /bring in `role="expert"`[\s\S]*at most once per task[\s\S]*trade-offs to the user/,
   );
-  // 7. Conditional failover rule: off vs enabled
+  // 4. Async dispatch without polling or queuing onto a running subagent
+  assert.match(
+    guide,
+    /Do not queue a new task onto an already running `agentId`[\s\S]*After sending all intended dispatches for this step, end your turn and wait/,
+  );
+  // 5. Avoid over-fitted engineering scar tissue & capability-suppressing rules
+  for (const overfit of [
+    /PGO builds/i,
+    /multi-version comparison builds/i,
+    /\bcargo\b/i,
+    /<=10-line/i,
+    /theoretically possible != must block/i,
+    /Never re-run test suites yourself/i,
+    /do not load or apply external generic review skills/i,
+  ]) {
+    assert.doesNotMatch(
+      guide,
+      overfit,
+      `protocol must avoid over-fitted rule ${overfit}`,
+    );
+  }
+  // 6. Conditional failover rule: off vs enabled
   assert.match(
     guide,
     /Automatic failover is currently off[\s\S]*re-assign another available member/,
@@ -303,58 +309,75 @@ test("coordinator guide and kickoff prompt include user-language rule, anti-bloa
   assert.match(unsetNotice, /\/paseo-team setup/);
 });
 
-test("developer, devops, expert, and reviewer prompts enforce role boundaries and handoff continuity", () => {
+test("developer, devops, expert, and reviewer prompts enforce role boundaries, preserve skills, and support handoff continuity", () => {
   const dev = buildDeveloperPrompt();
   assert.doesNotMatch(dev, /paseo_team/);
+  assert.doesNotMatch(dev, /Never spawn subagents/i);
+  assert.doesNotMatch(dev, /\bcargo\b/i);
   assert.match(dev, /\.worktrees/);
   assert.match(dev, /allowlist/);
-  assert.match(dev, /read the relevant source[\s\S]*shared build slots/);
+  assert.match(
+    dev,
+    /Read the relevant source first, use relevant installed skills[\s\S]*shared build locks/,
+  );
 
   const devops = buildDevopsPrompt();
   assert.doesNotMatch(devops, /paseo_team/);
+  assert.doesNotMatch(devops, /Never spawn subagents/i);
   assert.doesNotMatch(devops, CJK_PATTERN);
   assert.match(devops, /# Paseo Team DevOps Guide/);
   assert.match(devops, /read-only SSH queries/i);
   assert.match(devops, /Never modify repository product source code/);
-  assert.match(devops, /Read-only first & explicit authorization/);
+  assert.match(
+    devops,
+    /Default to read-only inspection[\s\S]*explicit user authorization/,
+  );
   assert.match(devops, /\.env\*[\s\S]*credentials/);
-  assert.match(devops, /Fast, bounded execution/);
+  assert.match(devops, /Bounded reporting/);
 
   const exp = buildExpertPrompt();
   assert.doesNotMatch(exp, /paseo_team/);
+  assert.doesNotMatch(exp, /Never spawn subagents/i);
+  assert.match(exp, /relevant installed skills/i);
   assert.match(exp, /\/tmp/);
   assert.match(exp, /git status/);
   assert.match(
     exp,
-    /Deep source read[\s\S]*Fix root causes with simpler structure[\s\S]*fewer states and thinner branches/,
+    /Source-grounded design[\s\S]*Address root causes cleanly[\s\S]*simpler scoped option[\s\S]*full-coverage option/,
   );
 
   const planPrompt = buildReviewerPrompt({ stage: "plan" });
+  assert.doesNotMatch(
+    planPrompt,
+    /do not load or apply external generic review skills/i,
+  );
   assert.match(
     planPrompt,
-    /do not load or apply external generic review skills\/templates[\s\S]*unnecessary concepts or complexity can be cut/,
+    /relevant installed domain or project skills[\s\S]*Challenge the direction itself/,
   );
   assert.match(planPrompt, /R2/);
   assert.match(
     planPrompt,
-    /direction itself is wrong[\s\S]*Coordinator hints are leads, not limits/,
+    /Coordinator hints are leads, not limits[\s\S]*where existing code applies/,
   );
 
   const codePrompt = buildReviewerPrompt({ stage: "code" });
-  assert.match(
+  assert.doesNotMatch(
     codePrompt,
-    /do not load or apply external generic review skills\/templates[\s\S]*normal usage and common failure paths[\s\S]*fix complexity exceeds real risk[\s\S]*In Round 2 \(R2\), \*\*check only whether R1 `blocking:`/,
+    /do not load or apply external generic review skills/i,
   );
   assert.match(
     codePrompt,
-    /Coordinator hints are leads, not limits[\s\S]*claims to verify/,
+    /relevant installed domain or project skills[\s\S]*Coordinator hints are leads, not limits[\s\S]*claims to verify[\s\S]*In Round 2 \(R2\)/,
   );
 
   for (const prompt of [planPrompt, codePrompt]) {
     assert.doesNotMatch(prompt, /paseo_team/);
-    assert.match(prompt, /APPROVE/);
-    assert.match(prompt, /REQUEST_CHANGES/);
-    assert.match(prompt, /BLOCKED/);
+    assert.doesNotMatch(prompt, /Never spawn subagents/i);
+    assert.match(prompt, /Verdict: APPROVE/);
+    assert.match(prompt, /Verdict: REQUEST_CHANGES/);
+    assert.match(prompt, /Verdict: BLOCKED/);
+    assert.match(prompt, /findings first[\s\S]*final line/i);
     assert.match(prompt, /blocking:/);
     assert.match(prompt, /advice:/);
     assert.match(prompt, /\/tmp/);
@@ -443,9 +466,9 @@ test("bridged subagent result injects pragmatic adjudication anchor only when th
     });
     assert.match(
       finalReviewer,
-      /All reviewers for this round have reported[\s\S]*real risk vs\. fix complexity[\s\S]*downgrade[\s\S]*`advice:`[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
+      /All reviewers for this round have reported: adjudicate findings on factual validity and real impact[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
     );
-    assert.doesNotMatch(finalReviewer, /fix entropy/i);
+    assert.doesNotMatch(finalReviewer, /fix entropy|downgrade isolated/i);
   }
 
   const failedReviewer = buildBridgedSubagentResultPrompt({
@@ -651,18 +674,14 @@ test("coordinator delegates runbook reading to devops without restricting source
   const protocol = buildCoordinatorProtocol();
   assert.match(
     protocol,
-    /do not pre-read deployment runbooks or ops scripts just to transcribe CLI flags into a DevOps brief/i,
-  );
-  assert.match(
-    protocol,
-    /name the doc path, target scope, and user authorization in the brief and let DevOps read and execute it/i,
+    /pass relevant runbook\/config paths, scope, and user authorization rather than copying scripts into briefs/i,
   );
   assert.doesNotMatch(protocol, /never read source|do not read source/i);
 
   const devopsGuide = buildDevopsPrompt();
   assert.match(
     devopsGuide,
-    /read any relevant repository deployment docs\/runbooks, scripts, or infra configs/i,
+    /read relevant repository deployment docs, scripts, or infra configs before acting/i,
   );
   assert.match(
     devopsGuide,

@@ -1691,7 +1691,7 @@ export function createTeamDispatchTool(
               };
             }
             return {
-              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling.`,
               structuredContent: {
                 agentId: targetId,
                 role: args.role,
@@ -1841,7 +1841,7 @@ export function createTeamDispatchTool(
               });
 
           return {
-            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). End your turn now and wait for \`[Team Subagent Result]\` without polling.`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling.`,
             structuredContent: {
               agentId: createdHandle.id,
               workspaceId: targetWorkspaceId,

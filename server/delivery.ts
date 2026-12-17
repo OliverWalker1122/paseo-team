@@ -93,18 +93,54 @@ function sanitizeFilenamePart(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 64) || "item";
 }
 
+const VERDICT_TOKEN_RE = /^(APPROVE|REQUEST_CHANGES|BLOCKED)\b/i;
+const EXPLICIT_VERDICT_RE =
+  /^(?:verdict|decision)[*_`]*\s*[:：][\s*_`]*(APPROVE|REQUEST_CHANGES|BLOCKED)(?:[\s*_`.\]]*$|\s*[-—:(])/i;
+const STANDALONE_VERDICT_RE = /^(APPROVE|REQUEST_CHANGES|BLOCKED)$/i;
+
+function normalizeVerdictLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^[#>*_`+\-\s]+/, "")
+    .replace(/[*_`.\s]+$/, "")
+    .trim();
+}
+
+function parseVerdictToken(
+  token: string,
+): "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" {
+  const upper = token.toUpperCase();
+  if (upper === "APPROVE") return "APPROVE";
+  if (upper === "REQUEST_CHANGES") return "REQUEST_CHANGES";
+  return "BLOCKED";
+}
+
 export function detectReplyVerdict(
   text: string,
 ): "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null {
-  const firstNonEmpty = text
+  const nonEmpty = text
     .split("\n")
     .map((line) => line.trim())
-    .find((line) => line.length > 0);
-  if (!firstNonEmpty) return null;
-  const cleaned = firstNonEmpty.replace(/^[#>*`\s-]+/, "").trim();
-  if (/^APPROVE\b/i.test(cleaned)) return "APPROVE";
-  if (/^REQUEST_CHANGES\b/i.test(cleaned)) return "REQUEST_CHANGES";
-  if (/^BLOCKED\b/i.test(cleaned)) return "BLOCKED";
+    .filter((line) => line.length > 0);
+  if (nonEmpty.length === 0) return null;
+
+  // Prefer explicit `Verdict: <TOKEN>` lines (scan bottom-to-top so the final verdict wins).
+  for (let i = nonEmpty.length - 1; i >= 0; i -= 1) {
+    const cleaned = normalizeVerdictLine(nonEmpty[i]);
+    const explicit = EXPLICIT_VERDICT_RE.exec(cleaned);
+    if (explicit) return parseVerdictToken(explicit[1]);
+  }
+
+  // Support reasoning-first replies ending with a standalone verdict token.
+  const lastCleaned = normalizeVerdictLine(nonEmpty[nonEmpty.length - 1]);
+  const lastStandalone = STANDALONE_VERDICT_RE.exec(lastCleaned);
+  if (lastStandalone) return parseVerdictToken(lastStandalone[1]);
+
+  // Backward-compatible first-line verdict token.
+  const firstCleaned = normalizeVerdictLine(nonEmpty[0]);
+  const firstMatch = VERDICT_TOKEN_RE.exec(firstCleaned);
+  if (firstMatch) return parseVerdictToken(firstMatch[1]);
+
   return null;
 }
 
@@ -249,6 +285,10 @@ export function formatSubagentDeliverySummary(options: {
 
   const lead = normalized.slice(0, EXCERPT_LEAD_CHARS).trimEnd();
   const sections: string[] = [lead];
+
+  if (verdict && detectReplyVerdict(lead) !== verdict) {
+    sections.push(`[Verdict]\nVerdict: ${verdict}`);
+  }
 
   const missingBlocking = blockingLines.filter((line) => !lead.includes(line));
   if (missingBlocking.length > 0) {
