@@ -1562,6 +1562,32 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
     });
   };
 
+  const autoCompactTokens =
+    typeof draft.coordinatorAutoCompactTokens === "number" &&
+    Number.isFinite(draft.coordinatorAutoCompactTokens)
+      ? Math.max(0, Math.round(draft.coordinatorAutoCompactTokens))
+      : 300_000;
+
+  const autoCompactPresetValues = [
+    0, 200_000, 250_000, 300_000, 350_000, 400_000,
+  ];
+  const autoCompactValues = autoCompactPresetValues.includes(autoCompactTokens)
+    ? autoCompactPresetValues
+    : [...autoCompactPresetValues, autoCompactTokens].sort((a, b) => a - b);
+  const autoCompactOptions = autoCompactValues.map((tokens) => {
+    if (tokens === 0) {
+      return { value: "0", label: t.coordAutoCompactOff };
+    }
+    const k = Math.round(tokens / 1_000);
+    return {
+      value: String(tokens),
+      label:
+        tokens === 300_000
+          ? t.coordAutoCompactRecommended(k)
+          : t.coordAutoCompactTokens(k),
+    };
+  });
+
   const pickInitialFallbackModel = (): string =>
     pickCrossProviderModel(
       bundle.providers,
@@ -1929,6 +1955,21 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                 </BackupDrawer>
               ) : null}
             </View>
+            <SettingsSelect
+              label={t.coordAutoCompactLabel}
+              hint={t.coordAutoCompactHint}
+              value={String(autoCompactTokens)}
+              options={autoCompactOptions}
+              onValueChange={(value) => {
+                const parsed = Number.parseInt(value, 10);
+                void persistNextConfig({
+                  ...draft,
+                  coordinatorAutoCompactTokens: Number.isFinite(parsed)
+                    ? parsed
+                    : 300_000,
+                });
+              }}
+            />
           </SettingsCard>
         </SettingsSection>
 

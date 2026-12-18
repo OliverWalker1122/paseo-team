@@ -95,7 +95,9 @@ function sanitizeFilenamePart(raw: string): string {
 
 const VERDICT_TOKEN_RE = /^(APPROVE|REQUEST_CHANGES|BLOCKED)\b/i;
 const EXPLICIT_VERDICT_RE =
-  /^(?:verdict|decision)[*_`]*\s*[:：][\s*_`]*(APPROVE|REQUEST_CHANGES|BLOCKED)(?:[\s*_`.\]]*$|\s*[-—:(])/i;
+  /^(?:verdict|decision)[*_`]*\s*[:：][\s*_`]*(APPROVE|REQUEST_CHANGES|BLOCKED)(?:[\s*_`.\]]*$|\s*(?:[|｜]|[-—:(]))/i;
+const STRUCTURED_BLOCKING_TRAILER_RE =
+  /[|｜]\s*(?:[*_`]*blocking(?:[-_\s]?count)?[*_`]*)\s*[:：]\s*[*_`]*(\d+|none|n\/a|na|nil|null|无阻断项|无阻塞项|无阻断|无阻塞|暂无|没有|无)(?:[*_`.\s]*$|\s)/i;
 const STANDALONE_VERDICT_RE = /^(APPROVE|REQUEST_CHANGES|BLOCKED)$/i;
 
 function normalizeVerdictLine(line: string): string {
@@ -115,37 +117,73 @@ function parseVerdictToken(
   return "BLOCKED";
 }
 
-export function detectReplyVerdict(
-  text: string,
-): "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null {
+function parseStructuredBlockingCount(line: string): number | null {
+  const match = STRUCTURED_BLOCKING_TRAILER_RE.exec(line);
+  if (!match) return null;
+  const raw = match[1].trim().toLowerCase();
+  if (/^\d+$/.test(raw)) {
+    return Number.parseInt(raw, 10);
+  }
+  return 0;
+}
+
+export interface ReplyVerdictMetadata {
+  verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  explicitBlockingCount: number | null;
+}
+
+export function detectReplyVerdictMetadata(text: string): ReplyVerdictMetadata {
   const nonEmpty = text
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
-  if (nonEmpty.length === 0) return null;
+  if (nonEmpty.length === 0) {
+    return { verdict: null, explicitBlockingCount: null };
+  }
 
   // Prefer explicit `Verdict: <TOKEN>` lines (scan bottom-to-top so the final verdict wins).
   for (let i = nonEmpty.length - 1; i >= 0; i -= 1) {
     const cleaned = normalizeVerdictLine(nonEmpty[i]);
     const explicit = EXPLICIT_VERDICT_RE.exec(cleaned);
-    if (explicit) return parseVerdictToken(explicit[1]);
+    if (explicit) {
+      return {
+        verdict: parseVerdictToken(explicit[1]),
+        explicitBlockingCount: parseStructuredBlockingCount(cleaned),
+      };
+    }
   }
 
   // Support reasoning-first replies ending with a standalone verdict token.
   const lastCleaned = normalizeVerdictLine(nonEmpty[nonEmpty.length - 1]);
   const lastStandalone = STANDALONE_VERDICT_RE.exec(lastCleaned);
-  if (lastStandalone) return parseVerdictToken(lastStandalone[1]);
+  if (lastStandalone) {
+    return {
+      verdict: parseVerdictToken(lastStandalone[1]),
+      explicitBlockingCount: null,
+    };
+  }
 
   // Backward-compatible first-line verdict token.
   const firstCleaned = normalizeVerdictLine(nonEmpty[0]);
   const firstMatch = VERDICT_TOKEN_RE.exec(firstCleaned);
-  if (firstMatch) return parseVerdictToken(firstMatch[1]);
+  if (firstMatch) {
+    return {
+      verdict: parseVerdictToken(firstMatch[1]),
+      explicitBlockingCount: parseStructuredBlockingCount(firstCleaned),
+    };
+  }
 
-  return null;
+  return { verdict: null, explicitBlockingCount: null };
+}
+
+export function detectReplyVerdict(
+  text: string,
+): "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null {
+  return detectReplyVerdictMetadata(text).verdict;
 }
 
 const EMPTY_BLOCKING_VALUE_RE =
-  /^(?:none|n\/a|na|nil|null|0|无|暂无|没有|无阻断项|无阻塞项)(?:[。.!！,，;；\s]*)$/i;
+  /^(?:none|n\/a|na|nil|null|0|无阻断项|无阻塞项|无阻断|无阻塞|暂无|没有|无)(?:[*_`）)\]]*(?:$|[。.!！,，;；:：—–\-（(]|\s))/i;
 const INLINE_BLOCKING_RE =
   /^(?:[-*+]\s+|\d+\.\s+)?(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(.*)$/i;
 const HEADING_BLOCKING_ITEM_RE =
@@ -159,7 +197,7 @@ const BLOCKING_SECTION_MATCH_RE =
 function isEmptyBlockingPlaceholder(text: string): boolean {
   const cleaned = text
     .trim()
-    .replace(/^[-*+•\s(（【\[]+/, "")
+    .replace(/^[-*+•\s(（【\[*_`]+/, "")
     .replace(/[\s)）】\]*_`]+$/, "")
     .trim();
   return !cleaned || EMPTY_BLOCKING_VALUE_RE.test(cleaned);
@@ -420,9 +458,13 @@ export function formatSubagentDeliverySummary(options: {
   const normalized = redactSensitiveText(options.rawText)
     .replace(/\r\n/g, "\n")
     .trim();
-  const verdict = detectReplyVerdict(normalized);
+  const { verdict, explicitBlockingCount } =
+    detectReplyVerdictMetadata(normalized);
   const blockingLines = extractBlockingLines(normalized);
-  const hasBlockingItems = blockingLines.length > 0;
+  const hasBlockingItems =
+    explicitBlockingCount !== null
+      ? explicitBlockingCount > 0
+      : blockingLines.length > 0;
   const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;
 
   if (normalized.length <= maxInline) {
@@ -446,7 +488,11 @@ export function formatSubagentDeliverySummary(options: {
   const sections: string[] = [lead];
 
   if (verdict && detectReplyVerdict(lead) !== verdict) {
-    sections.push(`[Verdict]\nVerdict: ${verdict}`);
+    const blockingSuffix =
+      explicitBlockingCount !== null
+        ? ` | Blocking: ${explicitBlockingCount}`
+        : "";
+    sections.push(`[Verdict]\nVerdict: ${verdict}${blockingSuffix}`);
   }
 
   const missingBlocking = blockingLines.filter((line) => !lead.includes(line));

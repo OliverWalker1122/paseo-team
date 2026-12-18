@@ -100,6 +100,12 @@ export const PaseoTeamConfigSchema = z.object({
   default: z.string().nullable(),
   projects: z.record(z.string(), z.string()),
   coordinatorFailover: CoordinatorFailoverConfigSchema.optional(),
+  coordinatorAutoCompactTokens: z
+    .number()
+    .int()
+    .min(0)
+    .max(1_000_000)
+    .optional(),
 });
 
 export const ProviderThinkingChoiceSchema = z.object({

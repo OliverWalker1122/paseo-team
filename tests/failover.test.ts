@@ -13,6 +13,7 @@ import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { saveConfig } from "../server/config-store.ts";
 import {
   detectReplyVerdict,
+  detectReplyVerdictMetadata,
   extractBlockingLines,
   formatSubagentDeliverySummary,
 } from "../server/delivery.ts";
@@ -3389,4 +3390,292 @@ test("a cross-workspace coordinator with stale subagent markers cannot report to
   );
   assert.equal(env.sentMessages.length, 0);
   assert.equal(env.createdAgents.length, 0);
+});
+
+test("structured verdict trailer takes deterministic precedence and legacy empty-blocking prose never breaks APPROVE", () => {
+  // 1. Structured trailer `Verdict: APPROVE | Blocking: 0` wins deterministically
+  const structuredApprove = formatSubagentDeliverySummary({
+    agentId: "rev-struct-1",
+    turnKey: "t1",
+    rawText: [
+      "Verified all changes.",
+      "**blocking:** R1 item mentioned in prose context.",
+      "Verdict: APPROVE | Blocking: 0",
+    ].join("\n"),
+  });
+  assert.equal(structuredApprove.verdict, "APPROVE");
+  assert.equal(structuredApprove.hasBlockingItems, false);
+
+  // 2. Structured trailer with Chinese empty count (`Blocking: 无`)
+  const structuredZhApprove = detectReplyVerdictMetadata(
+    "复核通过。\n**Verdict: APPROVE | Blocking: 无**",
+  );
+  assert.deepEqual(structuredZhApprove, {
+    verdict: "APPROVE",
+    explicitBlockingCount: 0,
+  });
+
+  // 3. Structured trailer `Blocking: 2` forces hasBlockingItems=true even without prose prefix
+  const structuredBlock = formatSubagentDeliverySummary({
+    agentId: "rev-struct-2",
+    turnKey: "t2",
+    rawText: [
+      "1. Missing null check at src/a.ts:14",
+      "2. Race condition at src/b.ts:88",
+      "Verdict: REQUEST_CHANGES | Blocking: 2",
+    ].join("\n"),
+  });
+  assert.equal(structuredBlock.verdict, "REQUEST_CHANGES");
+  assert.equal(structuredBlock.hasBlockingItems, true);
+
+  // 4. Truncated reply preserves structured trailer verdict + blocking count
+  const longStructured = formatSubagentDeliverySummary({
+    agentId: "rev-struct-long",
+    turnKey: "t3",
+    inlineMaxChars: 200,
+    rawText: `${"Detailed analysis line.\n".repeat(40)}\nVerdict: APPROVE | Blocking: 0`,
+  });
+  assert.equal(longStructured.verdict, "APPROVE");
+  assert.equal(longStructured.hasBlockingItems, false);
+  assert.match(longStructured.summary, /Verdict: APPROVE \| Blocking: 0/);
+
+  // 5. Legacy replies (no `| Blocking:` trailer) with explanatory text after `无。` / `None.`
+  for (const legacyApprove of [
+    "**VERDICT: APPROVE**\n\n**blocking:** 无。R1 两项阻断均已按本轮验收边界闭合。",
+    "**blocking: 无。** R1 两项阻塞均已关闭。\n\nVerdict: APPROVE",
+    "- blocking: None. All prior blockers are verified fixed.\n\nVerdict: APPROVE",
+    "- blocking: 0（全部闭合）\n\nVerdict: APPROVE",
+  ]) {
+    const out = formatSubagentDeliverySummary({
+      agentId: "rev-legacy-ok",
+      turnKey: "t4",
+      rawText: legacyApprove,
+    });
+    assert.equal(out.verdict, "APPROVE");
+    assert.equal(
+      out.hasBlockingItems,
+      false,
+      `Expected no blocking items for: ${legacyApprove}`,
+    );
+  }
+
+  // 6. Real blockers starting with `无` or `0` (e.g. `无锁并发`, `0ms 超时`) MUST still be captured
+  for (const realBlocker of [
+    "- blocking: 无锁并发写入导致数据竞争 (src/ring.rs:42)\n\nVerdict: REQUEST_CHANGES",
+    "- blocking: 0ms timeout breaks TLS handshake (src/net.rs:19)\n\nVerdict: REQUEST_CHANGES",
+  ]) {
+    const out = formatSubagentDeliverySummary({
+      agentId: "rev-real-block",
+      turnKey: "t5",
+      rawText: realBlocker,
+    });
+    assert.equal(out.verdict, "REQUEST_CHANGES");
+    assert.equal(
+      out.hasBlockingItems,
+      true,
+      `Expected real blocker for: ${realBlocker}`,
+    );
+  }
+});
+
+test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators at threshold with closed-loop backoff", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-18T10:00:00.000Z");
+
+  // Keep quota failover OFF to prove auto-compact runs independently
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 300_000,
+  });
+
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-agy", {
+    id: "coord-agy",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Long session",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 500,
+      contextWindowUsedTokens: 299_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+
+  const makeTurn = (id: string, provider: string, turnId: string) => ({
+    agent: {
+      id,
+      workspaceId: "wks_ac",
+      parentAgentId: null,
+      provider,
+      cwd: env.cwd,
+      title: "Long session",
+      background: false,
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    turnId,
+    outcome: { kind: "completed" as const },
+  });
+
+  // 1. Below 300k -> no compact
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t1"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+
+  // 2. Crosses 300k -> sends bare `/compact`
+  env.agents.get("coord-agy")!.lastUsage = {
+    outputTokens: 420,
+    contextWindowUsedTokens: 312_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t2"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-agy");
+  assert.equal(env.sentMessages[0].text, "/compact");
+
+  // 3. The `/compact` turn itself completes with 0 output tokens and still-high summarizer usage -> MUST NOT double-compact or trigger failover
+  env.agents.get("coord-agy")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 312_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t-compact-1"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+
+  // 4. First normal turn after compaction shows reduced context (42k) -> healthy!
+  nowMs += 90_000;
+  env.agents.get("coord-agy")!.lastUsage = {
+    outputTokens: 300,
+    contextWindowUsedTokens: 42_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t3"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+
+  // 5. Later climbs back above 300k -> triggers `/compact` again
+  nowMs += 90_000;
+  env.agents.get("coord-agy")!.lastUsage = {
+    outputTokens: 600,
+    contextWindowUsedTokens: 305_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t4"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.equal(env.sentMessages[1].text, "/compact");
+
+  // 6. Complete `/compact` #2, then simulate ineffective compaction (next normal turn still 310k) -> backs off instead of looping!
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t-compact-2"),
+    env.paseo,
+  );
+  nowMs += 90_000;
+  env.agents.get("coord-agy")!.lastUsage = {
+    outputTokens: 200,
+    contextWindowUsedTokens: 310_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t5"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+
+  // Still inside 10-minute backoff -> no retry
+  nowMs += 120_000;
+  await manager.onTurnEnded(
+    makeTurn("coord-agy", "antigravity", "t6"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+
+  // 7. Unsupported provider (codex) never receives raw `/compact`
+  env.agents.set("coord-codex", {
+    id: "coord-codex",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    status: "idle",
+    title: "Codex coord",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 500,
+      contextWindowUsedTokens: 350_000,
+      contextWindowMaxTokens: 500_000,
+    },
+  });
+  await manager.onTurnEnded(makeTurn("coord-codex", "codex", "tc1"), env.paseo);
+  assert.equal(env.sentMessages.length, 2);
+
+  // 8. Setting coordinatorAutoCompactTokens=0 disables auto-compaction
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 0,
+  });
+  env.agents.set("coord-claude", {
+    id: "coord-claude",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "idle",
+    title: "Claude coord",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 500,
+      contextWindowUsedTokens: 350_000,
+      contextWindowMaxTokens: 1_000_000,
+    },
+  });
+  await manager.onTurnEnded(
+    makeTurn("coord-claude", "claude", "tcl1"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
 });

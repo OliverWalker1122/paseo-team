@@ -4346,3 +4346,212 @@ test("createTeamAnswerTool answers & dismisses team questions across handoffs an
   assert.equal(errRes.isError, true);
   assert.match(errRes.text ?? "", /socket closed/);
 });
+
+test("createTeamDispatchTool fences premature expert/reviewer dispatch while a same-workspace Developer is running", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-fence-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
+  const cwd = path.join(tmpDir, "repo");
+  const wtCwd = path.join(tmpDir, "wt-1");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(wtCwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Fence",
+    teams: {
+      Fence: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        devops: { model: "claude/claude-sonnet-5-5" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+  });
+
+  const sent: SentMessage[] = [];
+  const created: Array<{ title?: string; labels?: Record<string, string> }> =
+    [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-f",
+      {
+        id: "coord-f",
+        workspaceId: "wks-main",
+        cwd,
+        status: "running",
+        provider: "antigravity",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+    [
+      "dev-active",
+      {
+        id: "dev-active",
+        parentAgentId: "coord-f",
+        workspaceId: "wks-wt1",
+        cwd: wtCwd,
+        status: "running",
+        provider: "codex",
+        title: "Developer (hot-path)",
+        labels: {
+          "paseo.parent-agent-id": "coord-f",
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+        },
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+    ],
+  ]);
+
+  const sdk = offlineClient(sent, { agents });
+  const baseMock = makeMockPaseo();
+  const makeWsRef = (wsId: string, dir: string) => ({
+    async refresh() {
+      return {
+        id: wsId,
+        workspaceDirectory: dir,
+        projectId: "proj-1",
+      };
+    },
+    agents: {
+      async create(payload: {
+        title?: string;
+        labels?: Record<string, string>;
+      }) {
+        created.push(payload);
+        return { id: `sub-created-${created.length}` };
+      },
+    },
+  });
+  const paseo = Object.assign({}, baseMock.paseo, {
+    agents: {
+      ...sdk.agents,
+      async list() {
+        return {
+          entries: [...agents.values()].map((agent) => ({ agent })),
+        };
+      },
+      async create(payload: {
+        title?: string;
+        labels?: Record<string, string>;
+      }) {
+        created.push(payload);
+        return { id: `sub-created-${created.length}` };
+      },
+    },
+    workspaces: {
+      ref(wsId: string) {
+        return makeWsRef(wsId, wsId === "wks-wt1" ? wtCwd : cwd);
+      },
+    },
+  });
+
+  const tool = createTeamDispatchTool();
+  const ctx = {
+    agent: {
+      id: "coord-f",
+      workspaceId: "wks-main",
+      cwd,
+      provider: "antigravity",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    paseo,
+  } as never;
+
+  // 1. Dispatching expert into wks-wt1 while dev-active is running -> blocked!
+  const blockedExpert = await tool.execute(
+    {
+      role: "expert",
+      workspaceId: "wks-wt1",
+      prompt: "Investigate hallucinated latency regression",
+    },
+    ctx,
+  );
+  assert.equal(blockedExpert.isError, true);
+  assert.match(blockedExpert.text ?? "", /dev-active/);
+  assert.match(blockedExpert.text ?? "", /still actively running/);
+  assert.equal(created.length, 0);
+
+  // 2. Dispatching code-reviewer into wks-wt1 while dev-active is running -> blocked!
+  const blockedReview = await tool.execute(
+    {
+      role: "code-reviewer",
+      workspaceId: "wks-wt1",
+      prompt: "Review changes",
+    },
+    ctx,
+  );
+  assert.equal(blockedReview.isError, true);
+  assert.equal(created.length, 0);
+
+  // 3. Explicit allowConcurrent: true -> allowed!
+  const allowedConcurrent = await tool.execute(
+    {
+      role: "expert",
+      workspaceId: "wks-wt1",
+      allowConcurrent: true,
+      prompt: "Parallel read-only design review",
+    },
+    ctx,
+  );
+  assert.notEqual(allowedConcurrent.isError, true);
+  assert.equal(created.length, 1);
+
+  // 4. Parallel developer and devops are NOT blocked by running developer
+  const parallelDev = await tool.execute(
+    {
+      role: "developer",
+      workspaceId: "wks-wt1",
+      scope: "module-b",
+      group: "dev-wave",
+      prompt: "Implement module B",
+    },
+    ctx,
+  );
+  assert.notEqual(parallelDev.isError, true);
+  const parallelOps = await tool.execute(
+    {
+      role: "devops",
+      workspaceId: "wks-wt1",
+      prompt: "Check prod metrics read-only",
+    },
+    ctx,
+  );
+  assert.notEqual(parallelOps.isError, true);
+  assert.equal(created.length, 3);
+
+  // 5. Different workspace (wks-main) is NOT blocked by developer running in wks-wt1
+  const otherWsExpert = await tool.execute(
+    {
+      role: "expert",
+      prompt: "Analyze main workspace architecture",
+    },
+    ctx,
+  );
+  assert.notEqual(otherWsExpert.isError, true);
+  assert.equal(created.length, 4);
+
+  // 6. Once dev-active finishes (idle), dispatching code-reviewer in wks-wt1 succeeds
+  agents.get("dev-active")!.status = "idle";
+  const afterDoneReview = await tool.execute(
+    {
+      role: "code-reviewer",
+      workspaceId: "wks-wt1",
+      prompt: "Review completed changes",
+    },
+    ctx,
+  );
+  assert.notEqual(afterDoneReview.isError, true);
+  assert.equal(created.length, 5);
+});

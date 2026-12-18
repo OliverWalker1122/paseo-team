@@ -242,6 +242,12 @@ export const UI_TEXT = {
     coordRoleHint:
       "Follows the active chat's model; preserves existing Developer & Reviewer sessions on switch",
     coordCurrentChatBadge: "Current chat model",
+    coordAutoCompactLabel: "Auto-compact context",
+    coordAutoCompactHint:
+      "Runs /compact in place when coordinator context hits this watermark (Antigravity & Claude).",
+    coordAutoCompactOff: "Off",
+    coordAutoCompactTokens: (k: number) => `${k}k tokens`,
+    coordAutoCompactRecommended: (k: number) => `${k}k tokens (recommended)`,
     sectionFailover: "Quota protection",
     sectionFailoverInfo:
       "Shared 5h / usage limit policy for the Coordinator and any role with Backup models configured above. Superseded tabs stay in place (never archived). Avoid running another auto-resume watchdog plugin simultaneously when Wait for reset is enabled.",
@@ -506,6 +512,12 @@ export const UI_TEXT = {
     coordRoleTitle: "主控",
     coordRoleHint: "跟随当前对话模型；切换备用时保留原有开发与审查会话",
     coordCurrentChatBadge: "跟随当前对话",
+    coordAutoCompactLabel: "主控自动压缩水位",
+    coordAutoCompactHint:
+      "主控上下文达到此水位后自动原地触发 /compact 压缩（支持 Antigravity / Claude）。",
+    coordAutoCompactOff: "关闭",
+    coordAutoCompactTokens: (k: number) => `${k}k tokens`,
+    coordAutoCompactRecommended: (k: number) => `${k}k tokens（推荐）`,
     sectionFailover: "限额应对策略",
     sectionFailoverInfo:
       "全队共用的 5h / 配额限额处理策略：对上方「主控」及任意配置了「备用」模型的角色生效；旧会话一律保留在原位不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",

@@ -795,3 +795,34 @@ test("dispatch protocol and both takeover prompts preserve workspace placement",
     assert.doesNotMatch(prompt, /`near`.*workspaceId=/);
   }
 });
+
+test("coordinator protocol embeds static minimal tool signatures and reviewers use structured verdict trailers", () => {
+  const defaultProtocol = buildCoordinatorProtocol();
+  assert.match(
+    defaultProtocol,
+    /paseo_team_dispatch\(\{ role, prompt, agentId\?, workspaceId\?, slot\?, scope\?, group\?, title\?, preset\?, allowConcurrent\? \}\)/,
+  );
+  assert.match(
+    defaultProtocol,
+    /paseo_team_roster\(\{ section\?: "all"\|"protocol"\|"roster", rawArgs\?, preset\? \}\)/,
+  );
+  assert.match(
+    defaultProtocol,
+    /paseo_team_answer\(\{ agentId, requestId, answers\?, behavior\?, message\? \}\)/,
+  );
+
+  const agyProtocol = buildCoordinatorProtocol({ provider: "antigravity" });
+  assert.match(agyProtocol, /mcp_paseo_paseo_team_dispatch\(\{ role, prompt/);
+  assert.match(agyProtocol, /mcp_paseo_paseo_team_roster\(\{ section\?:/);
+  assert.match(
+    agyProtocol,
+    /mcp_paseo_paseo_team_answer\(\{ agentId, requestId/,
+  );
+
+  for (const stage of ["plan", "code"] as const) {
+    const reviewer = buildReviewerPrompt({ stage });
+    assert.match(reviewer, /Verdict: APPROVE \| Blocking: 0/);
+    assert.match(reviewer, /Verdict: REQUEST_CHANGES \| Blocking: <N>/);
+    assert.match(reviewer, /Verdict: BLOCKED \| Blocking: <N>/);
+  }
+});

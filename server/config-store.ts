@@ -39,9 +39,26 @@ export interface PaseoTeamConfig {
   default: string | null;
   projects: Record<string, string>;
   coordinatorFailover?: CoordinatorFailoverConfig;
+  coordinatorAutoCompactTokens?: number;
 }
 
 export const DEFAULT_MAX_HANDOFFS = 3;
+export const DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS = 300_000;
+export const MIN_COORDINATOR_AUTO_COMPACT_TOKENS = 80_000;
+export const MAX_COORDINATOR_AUTO_COMPACT_TOKENS = 1_000_000;
+
+export function normalizeCoordinatorAutoCompactTokens(raw: unknown): number {
+  if (raw === 0) return 0;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const rounded = Math.round(raw);
+    if (rounded <= 0) return 0;
+    return Math.min(
+      MAX_COORDINATOR_AUTO_COMPACT_TOKENS,
+      Math.max(MIN_COORDINATOR_AUTO_COMPACT_TOKENS, rounded),
+    );
+  }
+  return DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS;
+}
 
 export function defaultCoordinatorFailover(): CoordinatorFailoverConfig {
   return {
@@ -253,6 +270,7 @@ export function createEmptyConfig(): PaseoTeamConfig {
     default: "Standard",
     projects: {},
     coordinatorFailover: defaultCoordinatorFailover(),
+    coordinatorAutoCompactTokens: DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS,
   };
 }
 
@@ -357,6 +375,9 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
     default: defaultTeam,
     projects,
     coordinatorFailover: normalizeCoordinatorFailover(obj.coordinatorFailover),
+    coordinatorAutoCompactTokens: normalizeCoordinatorAutoCompactTokens(
+      obj.coordinatorAutoCompactTokens,
+    ),
   };
 }
 

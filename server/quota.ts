@@ -394,7 +394,11 @@ export interface AgentSnapshotLike {
   pendingPermissions?: unknown[];
   lastError?: string | null;
   lastUserMessageAt?: string | null;
-  lastUsage?: { outputTokens?: number } | null;
+  lastUsage?: {
+    outputTokens?: number;
+    contextWindowUsedTokens?: number;
+    contextWindowMaxTokens?: number;
+  } | null;
 }
 
 /**

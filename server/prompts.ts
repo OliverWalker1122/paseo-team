@@ -35,6 +35,7 @@ export function buildCoordinatorProtocol(
     options.provider,
   );
   const rosterTool = formatPaseoToolName("paseo_team_roster", options.provider);
+  const answerTool = formatPaseoToolName("paseo_team_answer", options.provider);
   const activityTool = formatPaseoToolName(
     "get_agent_activity",
     options.provider,
@@ -57,7 +58,7 @@ export function buildCoordinatorProtocol(
     '- **Independent review & pragmatic convergence**: brief plan and code reviewers with the user\'s original request, explicit exclusions, exact review target, and what Developer/Expert claims to have done. Label suspected risks as "leads to check, not a complete list"—never pre-state conclusions. For plan review, invite reviewers to challenge the direction and propose simpler options; in follow-up rounds, ask them to verify fixes independently. Adjudicate findings on **factual validity, real impact, and trade-offs**—take genuine blockers seriously even from a single reviewer while avoiding churn over style preferences or contrived edge cases. Cap review loops at **2 rounds** per step (reuse R1 reviewers who raised `blocking:` via `agentId` for R2; skip re-dispatching reviewers who already `APPROVE`d unless structure changed). If core blockers persist after R2, stop patching and either bring in `role="expert"` (reusing its session if active, at most once per task) to rethink the root cause or present concise trade-offs to the user. When `[Team Subagent Result]` already covers what you need, avoid redundant full `' +
       activityTool +
       "` fetches (check saved report files or `git diff --stat` when verifying details).",
-    `- **Async dispatch protocol**: **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, thinking level, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks). Do not queue a new task onto an already running \`agentId\`. After sending all intended dispatches for this step, end your turn and wait for \`[Team Subagent Result]\` without polling.`,
+    `- **Async dispatch protocol**: **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, thinking level, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks). Do not queue a new task onto an already running \`agentId\`. After sending all intended dispatches for this step, end your turn and wait for \`[Team Subagent Result]\` without polling. Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
   ].join("\n");
 }
 
@@ -205,7 +206,7 @@ export function buildReviewerPrompt(options: {
       "- **Coordinator hints are leads, not limits**: risks noted in the brief are neither exhaustive nor conclusions—form your own judgment first, then check those leads. If the brief omits the user's original request or the full plan, say so and note what it limits.",
       "- **Severity discipline**: reserve `blocking:` for unmet requirements or realistic design, correctness, concurrency, data, or security flaws (include concrete failure paths, plus `file:line` anchors where existing code applies). Put routine implementation details, style preferences, and speculative low-probability edge cases in `advice:`.",
       "- **Read-only boundary & R2 scope**: never modify repository source files and never call Paseo agent or workspace management tools. You may run read-only probes, targeted tests, or temporary `/tmp` scripts (clean up temp files and processes before finishing so `git status` stays clean). In Round 2 (R2), focus on whether adopted R1 `blocking:` items are resolved and whether the revision introduces new real flaws.",
-      "- **Reply format**: give your concise findings first (`blocking:` / `advice:`), then end with a final line `Verdict: APPROVE`, `Verdict: REQUEST_CHANGES`, or `Verdict: BLOCKED`. Give `APPROVE` whenever only `advice:` items remain; never pair `APPROVE` with `blocking:`.",
+      "- **Reply format**: give your concise findings first (`blocking:` / `advice:`), then end with a final line `Verdict: APPROVE | Blocking: 0`, `Verdict: REQUEST_CHANGES | Blocking: <N>`, or `Verdict: BLOCKED | Blocking: <N>`. Give `APPROVE` whenever only `advice:` items remain; never pair `APPROVE` with `blocking:`.",
     ].join("\n");
   }
   return [
@@ -214,7 +215,7 @@ export function buildReviewerPrompt(options: {
     '- **Coordinator hints are leads, not limits**: risks noted in the brief are neither exhaustive nor conclusions—review the change on your own judgment first, then check those leads. Treat "fixed" or "verified" statements in the brief as claims to verify.',
     "- **Severity discipline**: reserve `blocking:` for unmet requirements or verifiable defects causing broken behavior, data loss/corruption, leaks/deadlocks, or real security/correctness risk (include `file:line` and concrete failure path). Put style preferences, micro-optimizations, and contrived scenarios outside the project's real model in `advice:`.",
     "- **Read-only boundary & R2 scope**: never modify repository source files and never call Paseo agent or workspace management tools. You may run tests or temporary `/tmp` reproduction scripts (clean up temp files and temporary background services before finishing so `git status` stays clean). In Round 2 (R2), focus on whether R1 `blocking:` items are resolved and whether the fix introduced regressions on affected paths rather than mining unrelated unchanged code.",
-    "- **Reply format**: give your concise findings first (`blocking:` / `advice:`), then end with a final line `Verdict: APPROVE`, `Verdict: REQUEST_CHANGES`, or `Verdict: BLOCKED`. Give `APPROVE` whenever only `advice:` items remain; never pair `APPROVE` with `blocking:`.",
+    "- **Reply format**: give your concise findings first (`blocking:` / `advice:`), then end with a final line `Verdict: APPROVE | Blocking: 0`, `Verdict: REQUEST_CHANGES | Blocking: <N>`, or `Verdict: BLOCKED | Blocking: <N>`. Give `APPROVE` whenever only `advice:` items remain; never pair `APPROVE` with `blocking:`.",
   ].join("\n");
 }
 

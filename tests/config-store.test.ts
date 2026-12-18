@@ -12,11 +12,13 @@ import test from "node:test";
 import { FocusSchema, TeamPresetSchema } from "../shared/contracts.ts";
 import {
   AUTO_MODEL,
+  DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS,
   configRevision,
   createEmptyConfig,
   defaultConfigPath,
   loadConfig,
   migrateConfig,
+  normalizeCoordinatorAutoCompactTokens,
   normalizeRoleSpec,
   resolveEffectiveTeam,
   resolveProjectKey,
@@ -405,4 +407,36 @@ test("schema 5 optionally persists devops spec and drops empty auto devops clean
     migrated.teams.WithOps.devops,
   );
   assert.equal(reloaded.teams.LegacyNoOps.devops, undefined);
+});
+
+test("coordinatorAutoCompactTokens defaults to 300k, allows 0 to disable, clamps extremes, and round-trips", (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-compact-cfg-"));
+  const file = path.join(tmp, "config.json");
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  assert.equal(
+    createEmptyConfig().coordinatorAutoCompactTokens,
+    DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS,
+  );
+  assert.equal(normalizeCoordinatorAutoCompactTokens(undefined), 300_000);
+  assert.equal(normalizeCoordinatorAutoCompactTokens(0), 0);
+  assert.equal(normalizeCoordinatorAutoCompactTokens(-500), 0);
+  assert.equal(normalizeCoordinatorAutoCompactTokens(20_000), 80_000);
+  assert.equal(normalizeCoordinatorAutoCompactTokens(2_000_000), 1_000_000);
+  assert.equal(normalizeCoordinatorAutoCompactTokens(250_000), 250_000);
+
+  const disabled = migrateConfig({
+    ...createEmptyConfig(),
+    coordinatorAutoCompactTokens: 0,
+  });
+  assert.equal(disabled.coordinatorAutoCompactTokens, 0);
+  saveConfig(disabled, file);
+  assert.equal(loadConfig(file).config.coordinatorAutoCompactTokens, 0);
+
+  const custom = migrateConfig({
+    ...createEmptyConfig(),
+    coordinatorAutoCompactTokens: 250_000,
+  });
+  saveConfig(custom, file);
+  assert.equal(loadConfig(file).config.coordinatorAutoCompactTokens, 250_000);
 });

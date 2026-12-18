@@ -1428,6 +1428,12 @@ export function createTeamDispatchTool(
         .min(1)
         .optional()
         .describe("Optional preset name override."),
+      allowConcurrent: z
+        .boolean()
+        .optional()
+        .describe(
+          "Allow creating a read-only Expert or Reviewer while a Developer is actively running in the same workspace. Defaults to false to prevent premature dispatch before Developer completion.",
+        ),
     }),
     async execute(args, context) {
       const caller = context?.agent;
@@ -1707,6 +1713,7 @@ export function createTeamDispatchTool(
             targetWorkspaceId && typeof paseo.workspaces?.ref === "function"
               ? paseo.workspaces.ref(targetWorkspaceId)
               : null;
+          let targetWorkspaceDir = cwd;
           if (requestedWs) {
             const target = await workspace?.refresh().catch(() => null);
             if (!target?.workspaceDirectory?.trim() || target.archivingAt) {
@@ -1715,6 +1722,7 @@ export function createTeamDispatchTool(
                 isError: true,
               };
             }
+            targetWorkspaceDir = target.workspaceDirectory.trim();
             if (callerWs && requestedWs !== callerWs && target.projectId) {
               const origin = await paseo.workspaces
                 .ref(callerWs)
@@ -1731,6 +1739,66 @@ export function createTeamDispatchTool(
                   isError: true,
                 };
               }
+            }
+          }
+
+          // Guard against premature review or expert dispatch while a Developer
+          // in the same team and workspace is still running its active turn.
+          if (
+            (args.role === "code-reviewer" ||
+              args.role === "plan-reviewer" ||
+              args.role === "expert") &&
+            args.allowConcurrent !== true
+          ) {
+            const liveMap = await fetchLiveAgentMap(paseo);
+            const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+            const groupCoordIds = collectGroupCoordinatorIds(
+              liveMap,
+              caller.id,
+              {
+                groupId:
+                  typeof rawGroup === "string" ? rawGroup.trim() : undefined,
+              },
+            );
+            const requestedGroup = args.group?.trim();
+            const runningDevelopers = [...liveMap.values()].filter((rec) => {
+              if (
+                rec.id === caller.id ||
+                rec.background ||
+                rec.archivedAt ||
+                rec.handoffTo ||
+                !rec.isTeamSubagent ||
+                !rec.parentAgentId ||
+                !groupCoordIds.has(rec.parentAgentId)
+              ) {
+                return false;
+              }
+              if (
+                inferTeamRole({ labels: rec.labels, title: rec.title }) !==
+                "developer"
+              ) {
+                return false;
+              }
+              if (!hasActiveTurn(rec)) return false;
+              if (requestedGroup && rec.groupId?.trim() === requestedGroup) {
+                return false;
+              }
+              if (targetWorkspaceId && rec.workspaceId) {
+                return rec.workspaceId === targetWorkspaceId;
+              }
+              return Boolean(rec.cwd && rec.cwd === targetWorkspaceDir);
+            });
+            if (runningDevelopers.length > 0) {
+              const devList = runningDevelopers
+                .map(
+                  (d) =>
+                    `\`${d.id}\` (${d.title || "Developer"}, status: ${d.status})`,
+                )
+                .join(", ");
+              return {
+                text: `Developer subagent ${devList} is still actively running in this workspace. Wait for its \`[Team Subagent Result]\` before dispatching ${args.role}, and do not infer results before completion. Pass \`allowConcurrent: true\` only if you intentionally want read-only ${args.role} work in parallel with the active Developer.`,
+                isError: true,
+              };
             }
           }
 
