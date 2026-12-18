@@ -7,7 +7,9 @@ import type {
 import {
   type AgentRoleDto,
   type BaseRoleModelSpecDto,
+  COORDINATOR_COMPACT_TIMELINE_KIND,
   COORDINATOR_HANDOFF_TIMELINE_KIND,
+  type CoordinatorCompactTimelineDataDto,
   type CoordinatorFailoverConfigDto,
   type CoordinatorHandoffTimelineDataDto,
   type CoordinatorRecoveryStateDto,
@@ -93,6 +95,7 @@ import {
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
 const DEFAULT_CONTINUE_PROMPT = "Continue the unfinished task.";
+const AUTO_COMPACT_MESSAGE_ID_PREFIX = "paseo-team:auto-compact:";
 const AUTO_COMPACT_KNOWN_PROVIDERS = new Set([
   "antigravity",
   "claude",
@@ -106,6 +109,33 @@ const AUTO_COMPACT_NATIVE_YIELD_RATIO = 0.85;
 const COMPACTION_DROP_MIN_PREV_TOKENS = 80_000;
 const COMPACTION_DROP_MIN_DELTA_TOKENS = 50_000;
 const COMPACTION_DROP_MAX_RATIO = 0.65;
+const METER_REFRESH_STALE_RATIO = 0.7;
+
+function isCompactSlashCommand(text: string): boolean {
+  return /^\/compact(?:\s|$)/i.test(text.trim());
+}
+
+function isCompactionMeterRefreshPending(options: {
+  provider?: string;
+  usedTokens?: number;
+  preCompactTokens?: number;
+  sharpDrop: boolean;
+}): boolean {
+  if (options.sharpDrop) return false;
+  const used = options.usedTokens;
+  const pre = options.preCompactTokens;
+  if (
+    typeof used === "number" &&
+    Number.isFinite(used) &&
+    used > 0 &&
+    typeof pre === "number" &&
+    Number.isFinite(pre) &&
+    pre > 0
+  ) {
+    return used >= pre * METER_REFRESH_STALE_RATIO;
+  }
+  return normalizeProviderId(options.provider) === "antigravity";
+}
 
 interface PendingAutoCompactState {
   preCompactTokens: number;
@@ -1289,23 +1319,44 @@ export class CoordinatorFailoverManager {
   private extractCurrentTurnCompaction(
     page: TimelinePageLike | null | undefined,
     turnId: string | null,
-  ): { status: "loading" | "completed"; key: string } | null {
+  ): {
+    status: "loading" | "completed";
+    key: string;
+    kind: "native_compaction" | "compact_command";
+    trigger: "auto" | "manual" | "provider";
+    sawAssistantOrTool: boolean;
+  } | null {
     if (!page || !Array.isArray(page.entries)) return null;
+    let sawAssistantOrTool = false;
     for (let i = page.entries.length - 1; i >= 0; i -= 1) {
       const entry = page.entries[i] as TimelineEntryLike & {
         id?: unknown;
         seq?: unknown;
       };
-      if (
-        turnId &&
-        typeof entry?.turnId === "string" &&
-        entry.turnId.trim() &&
-        entry.turnId.trim() !== turnId
-      ) {
+      const entryTurnId =
+        typeof entry?.turnId === "string" && entry.turnId.trim()
+          ? entry.turnId.trim()
+          : "";
+      if (turnId && entryTurnId && entryTurnId !== turnId) {
         break;
       }
       const item = entry?.item as
-        { type?: unknown; status?: unknown } | undefined;
+        | {
+            type?: unknown;
+            status?: unknown;
+            trigger?: unknown;
+            text?: unknown;
+            clientMessageId?: unknown;
+            messageId?: unknown;
+          }
+        | undefined;
+      if (item?.type === "plugin") {
+        continue;
+      }
+      if (item?.type === "assistant_message" || item?.type === "tool_call") {
+        sawAssistantOrTool = true;
+        continue;
+      }
       if (
         item?.type === "compaction" &&
         (item?.status === "loading" || item?.status === "completed")
@@ -1318,17 +1369,61 @@ export class CoordinatorFailoverManager {
           Number.isFinite(entry.seq)
         ) {
           key = `seq:${entry.seq}`;
-        } else if (typeof entry.turnId === "string" && entry.turnId.trim()) {
-          key = `turn:${entry.turnId.trim()}`;
+        } else if (entryTurnId) {
+          key = `turn:${entryTurnId}`;
         } else {
           key = `turn:${turnId ?? i}`;
         }
-        return { status: item.status, key };
+        return {
+          status: item.status,
+          key,
+          kind: "native_compaction",
+          trigger: item.trigger === "manual" ? "manual" : "provider",
+          sawAssistantOrTool,
+        };
       }
       // `user_message` marks the start of the current turn (do NOT stop on
       // `assistant_message` because mid-turn provider auto-compaction appears
       // before the turn's final assistant reply).
       if (item?.type === "user_message") {
+        const clientMsgId =
+          typeof item.clientMessageId === "string"
+            ? item.clientMessageId.trim()
+            : "";
+        const msgId =
+          typeof item.messageId === "string" ? item.messageId.trim() : "";
+        const isPluginAutoCompact =
+          clientMsgId.startsWith(AUTO_COMPACT_MESSAGE_ID_PREFIX) ||
+          msgId.startsWith(AUTO_COMPACT_MESSAGE_ID_PREFIX);
+        // Antigravity (`agy acp`) executes `/compact` as a silent CHECKPOINT turn
+        // with no `compaction` timeline item, no assistant/tool output, and
+        // non-zero summarizer `outputTokens`. Match completed `/compact` command
+        // turns so manual `/compact` and mid-compact plugin reloads are handled
+        // cleanly without double-compacting or missing Team context refresh.
+        const isManualCompactCmd =
+          !sawAssistantOrTool &&
+          typeof item.text === "string" &&
+          isCompactSlashCommand(item.text);
+        if (isPluginAutoCompact || isManualCompactCmd) {
+          const stableMsgId = clientMsgId || msgId;
+          const key =
+            typeof entry.id === "string" && entry.id.trim()
+              ? `cmd:id:${entry.id.trim()}`
+              : typeof entry.seq === "number" && Number.isFinite(entry.seq)
+                ? `cmd:seq:${entry.seq}`
+                : stableMsgId
+                  ? `cmd:msg:${stableMsgId}`
+                  : entryTurnId
+                    ? `cmd:turn:${entryTurnId}`
+                    : `cmd:turn:${turnId ?? i}`;
+          return {
+            status: "completed",
+            key,
+            kind: "compact_command",
+            trigger: isPluginAutoCompact ? "auto" : "manual",
+            sawAssistantOrTool,
+          };
+        }
         break;
       }
     }
@@ -1344,7 +1439,10 @@ export class CoordinatorFailoverManager {
    * 2. Reopens the idle coordinator session via `handle.reload()` so
    *    `agent.open.before` refreshes `appendSystemPrompt` and re-registers Team
    *    MCP tools (zero extra LLM turns).
-   * 3. Keeps a one-shot copy for the next bridged `[Team Subagent Result]`
+   * 3. Appends a lightweight compaction notice card to the coordinator timeline
+   *    (explicitly noting meter refresh lag when provider usage still reflects
+   *    the compaction summarizer step).
+   * 4. Keeps a one-shot copy for the next bridged `[Team Subagent Result]`
    *    delivery so resumed threads also see active subagent IDs at the recency edge.
    */
   private async reinforceTeamContextAfterCompactionLocked(options: {
@@ -1352,12 +1450,18 @@ export class CoordinatorFailoverManager {
     handle: ReturnType<PaseoApi["agents"]["ref"]>;
     snapshot: AgentSnapshotLike & {
       cwd?: string;
+      model?: string | null;
       metadata?: Record<string, unknown>;
       archivedAt?: string | null;
       background?: boolean;
     };
     paseo: PaseoApi;
     treeKey: string;
+    trigger: "auto" | "manual" | "provider";
+    preCompactTokens?: number;
+    thresholdTokens?: number;
+    meterRefreshPending?: boolean;
+    compactionId?: string;
   }): Promise<void> {
     const { agentId, handle, snapshot, paseo, treeKey } = options;
     let teamName: string | undefined;
@@ -1418,6 +1522,49 @@ export class CoordinatorFailoverManager {
           err,
         );
       });
+    }
+
+    if (typeof handle.timeline?.append === "function") {
+      const compactKey =
+        options.compactionId?.trim() || `${agentId}:${this.now()}`;
+      const compactItemId = `paseo-team-compact-${agentId}-${createHash(
+        "sha256",
+      )
+        .update(compactKey)
+        .digest("hex")
+        .slice(0, 12)}`;
+      const preTokens =
+        typeof options.preCompactTokens === "number" &&
+        Number.isFinite(options.preCompactTokens) &&
+        options.preCompactTokens >= 0
+          ? Math.round(options.preCompactTokens)
+          : undefined;
+      const threshold =
+        typeof options.thresholdTokens === "number" &&
+        Number.isFinite(options.thresholdTokens) &&
+        options.thresholdTokens > 0
+          ? Math.round(options.thresholdTokens)
+          : undefined;
+      const cardData: CoordinatorCompactTimelineDataDto = {
+        trigger: options.trigger,
+        ...(snapshot.provider ? { provider: snapshot.provider } : {}),
+        ...(snapshot.model ? { model: snapshot.model } : {}),
+        ...(teamName ? { teamName } : {}),
+        preservedSubagentCount: preservedSubagents.length,
+        ...(preTokens !== undefined ? { preCompactTokens: preTokens } : {}),
+        ...(threshold !== undefined ? { thresholdTokens: threshold } : {}),
+        ...(options.meterRefreshPending ? { meterRefreshPending: true } : {}),
+        at: new Date(this.now()).toISOString(),
+      };
+      await handle.timeline
+        .append({
+          type: "plugin",
+          id: compactItemId,
+          kind: COORDINATOR_COMPACT_TIMELINE_KIND,
+          version: 1,
+          data: cardData,
+        })
+        .catch(() => {});
     }
   }
 
@@ -1559,12 +1706,22 @@ export class CoordinatorFailoverManager {
         lastCompactAt: nowMs,
       });
       if (!alreadyHandled) {
+        const meterRefreshPending = isCompactionMeterRefreshPending({
+          provider: snapshot.provider,
+          usedTokens,
+          preCompactTokens: usedTokens,
+          sharpDrop: false,
+        });
         await this.reinforceTeamContextAfterCompactionLocked({
           agentId,
           handle,
           snapshot,
           paseo,
           treeKey,
+          trigger: currentTurnCompaction.trigger,
+          preCompactTokens: usedTokens,
+          meterRefreshPending,
+          compactionId: currentTurnCompaction.key,
         });
       }
       return true;
@@ -1578,7 +1735,7 @@ export class CoordinatorFailoverManager {
     this.pendingAutoCompacts.set(agentId, pending);
     try {
       await handle.send("/compact", {
-        messageId: `paseo-team:auto-compact:${agentId}:${nowMs}`,
+        messageId: `${AUTO_COMPACT_MESSAGE_ID_PREFIX}${agentId}:${nowMs}`,
       });
       return true;
     } catch (err) {
@@ -2035,12 +2192,24 @@ export class CoordinatorFailoverManager {
             awaitingPostCompactTurn: true,
             lastCompactAt: nowMs,
           });
+          const meterRefreshPending = isCompactionMeterRefreshPending({
+            provider: snapshot.provider,
+            usedTokens: snapshot.lastUsage?.contextWindowUsedTokens,
+            preCompactTokens: pendingCompact.preCompactTokens,
+            sharpDrop: false,
+          });
           await this.reinforceTeamContextAfterCompactionLocked({
             agentId: agent.id,
             handle,
             snapshot,
             paseo,
             treeKey,
+            trigger: "auto",
+            preCompactTokens: pendingCompact.preCompactTokens,
+            thresholdTokens: pendingCompact.thresholdTokens,
+            meterRefreshPending,
+            compactionId:
+              turnId ?? `auto:${agent.id}:${pendingCompact.startedAt}`,
           });
           return;
         }
@@ -2061,6 +2230,7 @@ export class CoordinatorFailoverManager {
 
     let tailPage: TimelinePageLike | null = null;
     if (outcome.kind === "completed") {
+      const nowMs = this.now();
       const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens;
       const prevTokens = this.lastObservedContextTokens.get(agent.id);
       const sharpTokenDrop =
@@ -2072,25 +2242,57 @@ export class CoordinatorFailoverManager {
         usedTokens <= prevTokens * COMPACTION_DROP_MAX_RATIO &&
         prevTokens - usedTokens >= COMPACTION_DROP_MIN_DELTA_TOKENS;
 
-      let timelineCompactionKey: string | null = null;
-      if (!sharpTokenDrop && snapshot.lastUsage?.outputTokens === 0) {
+      let timelineCompaction: {
+        status: "completed";
+        key: string;
+        kind: "native_compaction" | "compact_command";
+        trigger: "auto" | "manual" | "provider";
+        sawAssistantOrTool: boolean;
+      } | null = null;
+      if (!sharpTokenDrop) {
         tailPage = (await handle.timeline
           ?.refetch?.({ direction: "tail", limit: 12 })
           .catch(() => null)) as TimelinePageLike | null;
         const found = this.extractCurrentTurnCompaction(tailPage, turnId);
         if (
           found?.status === "completed" &&
-          this.lastHandledCompactionKey.get(agent.id) !== found.key
+          this.lastHandledCompactionKey.get(agent.id) !== found.key &&
+          (found.kind !== "compact_command" ||
+            found.trigger === "auto" ||
+            (await this.supportsCompactCommand(handle, snapshot.provider)))
         ) {
-          timelineCompactionKey = found.key;
+          timelineCompaction = { ...found, status: "completed" };
         }
       }
 
-      if (sharpTokenDrop || timelineCompactionKey) {
-        if (timelineCompactionKey) {
-          this.lastHandledCompactionKey.set(agent.id, timelineCompactionKey);
+      if (sharpTokenDrop || timelineCompaction) {
+        const meterRefreshPending = isCompactionMeterRefreshPending({
+          provider: snapshot.provider,
+          usedTokens,
+          preCompactTokens: prevTokens,
+          sharpDrop: sharpTokenDrop,
+        });
+        const standaloneCompactTurn = Boolean(
+          timelineCompaction &&
+          (timelineCompaction.kind === "compact_command" ||
+            (!timelineCompaction.sawAssistantOrTool &&
+              snapshot.lastUsage?.outputTokens === 0)),
+        );
+        if (timelineCompaction) {
+          this.lastHandledCompactionKey.set(agent.id, timelineCompaction.key);
+          this.autoCompactTrackers.set(agent.id, {
+            awaitingPostCompactTurn: true,
+            lastCompactAt: nowMs,
+          });
         }
-        if (typeof usedTokens === "number" && Number.isFinite(usedTokens)) {
+        if (!sharpTokenDrop && (meterRefreshPending || standaloneCompactTurn)) {
+          // Clear stale pre-compact/CHECKPOINT token baseline so the first
+          // post-compact turn dropping to ~30k does not re-trigger sharpTokenDrop.
+          this.lastObservedContextTokens.delete(agent.id);
+        } else if (
+          typeof usedTokens === "number" &&
+          Number.isFinite(usedTokens)
+        ) {
           this.lastObservedContextTokens.set(agent.id, usedTokens);
         } else {
           this.lastObservedContextTokens.delete(agent.id);
@@ -2101,8 +2303,19 @@ export class CoordinatorFailoverManager {
           snapshot,
           paseo,
           treeKey,
+          trigger: timelineCompaction ? timelineCompaction.trigger : "provider",
+          preCompactTokens:
+            prevTokens ??
+            (meterRefreshPending &&
+            typeof usedTokens === "number" &&
+            Number.isFinite(usedTokens)
+              ? usedTokens
+              : undefined),
+          meterRefreshPending,
+          compactionId:
+            timelineCompaction?.key ?? turnId ?? `drop:${agent.id}:${nowMs}`,
         });
-        if (timelineCompactionKey && snapshot.lastUsage?.outputTokens === 0) {
+        if (timelineCompaction) {
           return;
         }
       } else if (

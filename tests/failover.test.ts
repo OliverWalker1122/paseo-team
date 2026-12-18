@@ -31,6 +31,7 @@ import {
   redactSensitiveText,
 } from "../server/quota.ts";
 import {
+  COORDINATOR_COMPACT_TIMELINE_KIND,
   COORDINATOR_HANDOFF_TIMELINE_KIND,
   LEGACY_TEAM_WAVE_LABEL_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
@@ -4070,4 +4071,391 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
     capPaseo,
   );
   assert.equal(env.sentMessages.length, sentBeforePreflight);
+});
+
+test("CoordinatorFailoverManager handles Antigravity /compact CHECKPOINT usage without double-compacting and appends compaction notice cards", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-18T14:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 300_000,
+    coordinatorAutoCompactScope: "all",
+  });
+
+  const reloadedIds: string[] = [];
+  const basePaseo = env.paseo as unknown as {
+    agents: {
+      list: (...args: unknown[]) => Promise<unknown>;
+      ref: (id: string) => Record<string, unknown>;
+    };
+    providers?: Record<string, unknown>;
+  };
+  const capPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const inner = basePaseo.agents.ref(id);
+        return {
+          ...inner,
+          async reload() {
+            reloadedIds.push(id);
+            return { agent: env.agents.get(id) };
+          },
+          async commands() {
+            if (id === "coord-unsupported") {
+              return { commands: [{ name: "help" }], error: null };
+            }
+            return { commands: [{ name: "compact" }], error: null };
+          },
+        };
+      },
+    },
+  } as never;
+
+  const makeTurn = (agentId: string, provider: string, turnId: string) => ({
+    agent: {
+      id: agentId,
+      workspaceId: "wks_agy",
+      parentAgentId: null,
+      provider,
+      cwd: env.cwd,
+      title: "Antigravity coord",
+      background: false,
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    turnId,
+    outcome: { kind: "completed" as const },
+  });
+
+  // Reusable subagent under coord-manual-agy so preservedSubagentCount === 1
+  env.agents.set("sub-dev-1", {
+    id: "sub-dev-1",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Developer: live subagent",
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      "paseo.parent-agent-id": "coord-manual-agy",
+    },
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+
+  // 1. Manual `/compact` on Antigravity at >= 300k:
+  //    Antigravity reports CHECKPOINT summarizer usage (320,691 tokens, outputTokens=6761)
+  //    with NO `compaction` timeline item and NO assistant message.
+  //    MUST NOT double-compact, MUST reload + re-inject Team context immediately,
+  //    and MUST append a card with trigger="manual" and meterRefreshPending=true.
+  env.agents.set("coord-manual-agy", {
+    id: "coord-manual-agy",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Manual Antigravity compact",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      inputTokens: 4_545,
+      cachedInputTokens: 309_385,
+      outputTokens: 6_761,
+      contextWindowUsedTokens: 320_691,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.timelines.set("coord-manual-agy", [
+    {
+      turnId: "acp:msg_prev",
+      item: { type: "assistant_message", text: "Previous answer." },
+    },
+    {
+      turnId: "acp:msg_manual_compact",
+      seq: 2350,
+      item: {
+        type: "user_message",
+        text: "/compact",
+        clientMessageId: "msg_manual_compact",
+      },
+    },
+  ]);
+
+  await manager.onTurnEnded(
+    makeTurn("coord-manual-agy", "antigravity", "acp:msg_manual_compact"),
+    capPaseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    0,
+    "Manual Antigravity /compact must never trigger a duplicate auto /compact",
+  );
+  assert.deepEqual(reloadedIds, ["coord-manual-agy"]);
+  assert.match(
+    manager.consumePostCompactSystemNote("coord-manual-agy") ?? "",
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+
+  const manualCard = env.appendedItems.find(
+    (entry) =>
+      entry.agentId === "coord-manual-agy" &&
+      entry.item.kind === COORDINATOR_COMPACT_TIMELINE_KIND,
+  );
+  assert.ok(manualCard, "Expected compaction notice card on manual /compact");
+  assert.deepEqual(
+    {
+      trigger: (manualCard.item.data as Record<string, unknown>).trigger,
+      meterRefreshPending: (manualCard.item.data as Record<string, unknown>)
+        .meterRefreshPending,
+      preservedSubagentCount: (manualCard.item.data as Record<string, unknown>)
+        .preservedSubagentCount,
+      preCompactTokens: (manualCard.item.data as Record<string, unknown>)
+        .preCompactTokens,
+    },
+    {
+      trigger: "manual",
+      meterRefreshPending: true,
+      preservedSubagentCount: 1,
+      preCompactTokens: 320_691,
+    },
+  );
+
+  // Next normal turn drops to 35k -> must NOT trigger a second reload or second card!
+  nowMs += 30_000;
+  env.agents.get("coord-manual-agy")!.lastUsage = {
+    inputTokens: 34_200,
+    outputTokens: 800,
+    contextWindowUsedTokens: 35_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  env.timelines.get("coord-manual-agy")!.push(
+    {
+      turnId: "acp:msg_after",
+      item: { type: "user_message", text: "Continue work" },
+    },
+    {
+      turnId: "acp:msg_after",
+      item: { type: "assistant_message", text: "Resuming from checkpoint." },
+    },
+  );
+  await manager.onTurnEnded(
+    makeTurn("coord-manual-agy", "antigravity", "acp:msg_after"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+  assert.equal(
+    reloadedIds.filter((id) => id === "coord-manual-agy").length,
+    1,
+    "Post-compact drop on next turn must not double-reload",
+  );
+  assert.equal(
+    env.appendedItems.filter(
+      (e) =>
+        e.agentId === "coord-manual-agy" &&
+        e.item.kind === COORDINATOR_COMPACT_TIMELINE_KIND,
+    ).length,
+    1,
+    "Post-compact drop on next turn must not append a duplicate notice card",
+  );
+
+  // 2. Plugin reload mid-compact (empty in-memory pendingAutoCompacts):
+  //    Timeline carries clientMessageId="paseo-team:auto-compact:..." with CHECKPOINT usage (320,691).
+  //    MUST recognize trigger="auto", avoid double-compact, reload, and append notice card.
+  const freshManager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    random: () => 0,
+  });
+  t.after(() => freshManager.dispose());
+
+  env.agents.set("coord-reloaded-agy", {
+    id: "coord-reloaded-agy",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Reloaded mid-compact",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      inputTokens: 4_545,
+      cachedInputTokens: 309_385,
+      outputTokens: 6_761,
+      contextWindowUsedTokens: 320_691,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.timelines.set("coord-reloaded-agy", [
+    {
+      turnId: "acp:paseo-team:auto-compact:coord-reloaded-agy:1797602622055",
+      seq: 99,
+      item: {
+        type: "user_message",
+        text: "/compact",
+        clientMessageId:
+          "paseo-team:auto-compact:coord-reloaded-agy:1797602622055",
+      },
+    },
+  ]);
+
+  await freshManager.onTurnEnded(
+    makeTurn(
+      "coord-reloaded-agy",
+      "antigravity",
+      "acp:paseo-team:auto-compact:coord-reloaded-agy:1797602622055",
+    ),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+  assert.ok(reloadedIds.includes("coord-reloaded-agy"));
+  const reloadedCard = env.appendedItems.find(
+    (entry) =>
+      entry.agentId === "coord-reloaded-agy" &&
+      entry.item.kind === COORDINATOR_COMPACT_TIMELINE_KIND,
+  );
+  assert.ok(reloadedCard);
+  assert.equal(
+    (reloadedCard.item.data as Record<string, unknown>).trigger,
+    "auto",
+  );
+  assert.equal(
+    (reloadedCard.item.data as Record<string, unknown>).meterRefreshPending,
+    true,
+  );
+
+  // 3. Codex auto-compact where meter drops immediately (310k -> 25k):
+  //    Card has trigger="auto", preCompactTokens=310_000, and meterRefreshPending omitted/falsy.
+  env.agents.set("coord-codex-drop", {
+    id: "coord-codex-drop",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Codex drop compact",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 400,
+      contextWindowUsedTokens: 310_000,
+      contextWindowMaxTokens: 1_000_000,
+    },
+  });
+  await manager.onTurnEnded(
+    makeTurn("coord-codex-drop", "codex", "t-cdx-1"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].text, "/compact");
+
+  env.agents.get("coord-codex-drop")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 25_000,
+    contextWindowMaxTokens: 1_000_000,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-codex-drop", "codex", "t-cdx-compact"),
+    capPaseo,
+  );
+  const codexCard = env.appendedItems.find(
+    (entry) =>
+      entry.agentId === "coord-codex-drop" &&
+      entry.item.kind === COORDINATOR_COMPACT_TIMELINE_KIND,
+  );
+  assert.ok(codexCard);
+  assert.equal(
+    (codexCard.item.data as Record<string, unknown>).trigger,
+    "auto",
+  );
+  assert.equal(
+    (codexCard.item.data as Record<string, unknown>).preCompactTokens,
+    310_000,
+  );
+  assert.equal(
+    (codexCard.item.data as Record<string, unknown>).meterRefreshPending,
+    undefined,
+  );
+
+  // 4. Negative guards:
+  //    (a) Unsupported provider (no `compact` command) -> `/compact` not treated as compaction.
+  //    (b) Turn starting with `/compact` that produced an `assistant_message` -> not a silent compaction.
+  env.agents.set("coord-unsupported", {
+    id: "coord-unsupported",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "custom-no-compact",
+    model: "plain-1",
+    status: "idle",
+    title: "Unsupported provider",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 50,
+      contextWindowUsedTokens: 100_000,
+      contextWindowMaxTokens: 200_000,
+    },
+  });
+  env.timelines.set("coord-unsupported", [
+    { turnId: "tu1", item: { type: "user_message", text: "/compact" } },
+  ]);
+  await manager.onTurnEnded(
+    makeTurn("coord-unsupported", "custom-no-compact", "tu1"),
+    capPaseo,
+  );
+  assert.equal(reloadedIds.includes("coord-unsupported"), false);
+  assert.equal(
+    env.appendedItems.some((e) => e.agentId === "coord-unsupported"),
+    false,
+  );
+
+  env.agents.set("coord-replied", {
+    id: "coord-replied",
+    workspaceId: "wks_agy",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Replied to /compact text",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 120,
+      contextWindowUsedTokens: 120_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.timelines.set("coord-replied", [
+    {
+      turnId: "tr1",
+      item: { type: "user_message", text: "/compact explain how this works" },
+    },
+    {
+      turnId: "tr1",
+      item: { type: "assistant_message", text: "Here is how /compact works." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    makeTurn("coord-replied", "antigravity", "tr1"),
+    capPaseo,
+  );
+  assert.equal(reloadedIds.includes("coord-replied"), false);
+  assert.equal(
+    env.appendedItems.some((e) => e.agentId === "coord-replied"),
+    false,
+  );
 });

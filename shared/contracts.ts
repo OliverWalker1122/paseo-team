@@ -28,6 +28,7 @@ export const TEAM_HANDOFF_COUNT_METADATA_KEY = "paseo-team.handoffCount";
 export const TEAM_HANDOFF_REASON_METADATA_KEY = "paseo-team.handoffReason";
 export const TEAM_DIRECTIVES_METADATA_KEY = "paseo-team.directives";
 export const COORDINATOR_HANDOFF_TIMELINE_KIND = "team-coordinator-handoff";
+export const COORDINATOR_COMPACT_TIMELINE_KIND = "team-coordinator-compact";
 
 export function hasTeamSlashPrefix(prompt: string): boolean {
   return /^\s*\/paseo-team(?:\s|$)/i.test(prompt);
@@ -234,6 +235,18 @@ export const CoordinatorHandoffTimelineDataSchema = z.object({
   at: z.string(),
 });
 
+export const CoordinatorCompactTimelineDataSchema = z.object({
+  trigger: z.enum(["auto", "manual", "provider"]),
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  teamName: z.string().optional(),
+  preservedSubagentCount: z.number().int().min(0),
+  preCompactTokens: z.number().int().min(0).optional(),
+  thresholdTokens: z.number().int().min(0).optional(),
+  meterRefreshPending: z.boolean().optional(),
+  at: z.string(),
+});
+
 export const AgentTreeSnapshotSchema = z.object({
   archived: z.boolean().optional(),
   archivedAt: z.string().nullable().optional(),
@@ -281,6 +294,9 @@ export type CoordinatorRecoveryStateDto = z.infer<
 >;
 export type CoordinatorHandoffTimelineDataDto = z.infer<
   typeof CoordinatorHandoffTimelineDataSchema
+>;
+export type CoordinatorCompactTimelineDataDto = z.infer<
+  typeof CoordinatorCompactTimelineDataSchema
 >;
 export type AgentTreeSnapshotDto = z.infer<typeof AgentTreeSnapshotSchema>;
 export type ConversationGraphPayloadDto = z.infer<

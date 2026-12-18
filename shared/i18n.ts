@@ -287,6 +287,24 @@ export const UI_TEXT = {
         : `${n} existing subagent${n === 1 ? "" : "s"} preserved for reuse`,
     handoffOpenGraphBtn: "Open Team graph",
     handoffOpenAgentBtn: "Open new coordinator",
+    compactCardTitle: "Context compacted",
+    compactTriggerAuto: "Auto-compact",
+    compactTriggerManual: "Manual /compact",
+    compactTriggerProvider: "Native compact",
+    compactCardSummary: (preTokensK: number | null, preservedCount: number) => {
+      const parts: string[] = [];
+      if (preTokensK !== null && preTokensK > 0) {
+        parts.push(`Pre-compact ~${preTokensK}k tokens`);
+      }
+      parts.push(
+        preservedCount > 0
+          ? `Team context refreshed (${preservedCount} subagent${preservedCount === 1 ? "" : "s"} preserved)`
+          : "Team context refreshed",
+      );
+      return parts.join(" · ");
+    },
+    compactMeterLagHint:
+      "The context meter still reflects the compaction step and will refresh to the compacted size on your next message.",
     recoveryWaitingTitle: "Waiting to resume",
     recoveryCheckingTitle: "Checking quota",
     recoveryResumingTitle: "Resuming",
@@ -562,6 +580,24 @@ export const UI_TEXT = {
         : `已保留 ${n} 个原 Developer / Reviewer 会话可继续复用`,
     handoffOpenGraphBtn: "在团队图谱查看",
     handoffOpenAgentBtn: "打开新主控",
+    compactCardTitle: "上下文已压缩",
+    compactTriggerAuto: "自动压缩",
+    compactTriggerManual: "手动 /compact",
+    compactTriggerProvider: "内置压缩",
+    compactCardSummary: (preTokensK: number | null, preservedCount: number) => {
+      const parts: string[] = [];
+      if (preTokensK !== null && preTokensK > 0) {
+        parts.push(`压缩前约 ${preTokensK}k tokens`);
+      }
+      parts.push(
+        preservedCount > 0
+          ? `已重注团队协议（保留 ${preservedCount} 个子会话可继续复用）`
+          : "已重注团队协议",
+      );
+      return parts.join(" · ");
+    },
+    compactMeterLagHint:
+      "右下角上下文占用环当前仍显示压缩步用量，发送下一条消息后会自动刷新为压缩后的实际占比。",
     recoveryWaitingTitle: "等待恢复",
     recoveryCheckingTitle: "正在检查额度",
     recoveryResumingTitle: "正在续跑",

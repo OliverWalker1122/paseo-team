@@ -9,6 +9,11 @@ import { useMemo, useState } from "react";
 import { TeamComposerToggle } from "./client/composer-item.tsx";
 import { registerTeamComposerPills } from "./client/composer-pill.tsx";
 import {
+  COORDINATOR_COMPACT_TIMELINE_KIND,
+  CoordinatorCompactTimelineDataSchema,
+  CoordinatorCompactCard,
+} from "./client/CompactTimelineItem.tsx";
+import {
   COORDINATOR_HANDOFF_TIMELINE_KIND,
   CoordinatorHandoffTimelineDataSchema,
   createCoordinatorHandoffCard,
@@ -229,6 +234,14 @@ export default function contribute(client: PluginClientContext) {
         version: 1,
         schema: kickoffTimelineDataSchema,
         Component: TeamKickoffBubble,
+      }),
+    );
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: COORDINATOR_COMPACT_TIMELINE_KIND,
+        version: 1,
+        schema: CoordinatorCompactTimelineDataSchema,
+        Component: CoordinatorCompactCard,
       }),
     );
     cleanups.push(

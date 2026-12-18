@@ -430,6 +430,10 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   assert.equal(mock.screens[0].id, "team-center");
   assert.equal(mock.screens[1].id, "team-conversation");
   assert.equal(mock.composerItems[0].id, "team-mode");
+  assert.ok(
+    mock.timelineRenderers.some((r) => r.kind === "team-coordinator-compact"),
+    "Expected CoordinatorCompactCard timeline renderer registration",
+  );
   // Initial list().entries seeds composer pills immediately without waiting for reconnect snapshot
   assert.equal(mock.pills.get("initial-team")?.label, "团队");
 
@@ -4047,4 +4051,108 @@ test("TeamConfigView renders and persists coordinator auto-compact threshold", a
     () => find("SettingsSelect", "Auto-compact applies to"),
     /Missing SettingsSelect/,
   );
+});
+
+test("CoordinatorCompactCard renders bilingual compaction details and conditional meter-lag hint", async () => {
+  uiSandbox.reset();
+  const { CoordinatorCompactCard, COORDINATOR_COMPACT_TIMELINE_KIND } =
+    await import("../client/CompactTimelineItem.tsx");
+
+  // 1. Chinese auto-compact with stale context meter hint
+  uiSandbox.locale = "zh-CN";
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: CoordinatorCompactCard,
+    props: {
+      agentId: "coord-1",
+      theme: THEME,
+      item: {
+        type: "plugin",
+        kind: COORDINATOR_COMPACT_TIMELINE_KIND,
+        version: 1,
+        data: {
+          trigger: "auto",
+          provider: "antigravity",
+          model: "gemini-4-neon",
+          teamName: "Default",
+          preservedSubagentCount: 2,
+          preCompactTokens: 313_020,
+          thresholdTokens: 300_000,
+          meterRefreshPending: true,
+          at: "2026-12-18T14:04:28.000Z",
+        },
+      },
+    },
+  });
+  const zhAutoText = collectText(uiSandbox.renderer.root);
+  assert.match(zhAutoText, /上下文已压缩/);
+  assert.match(zhAutoText, /自动压缩/);
+  assert.match(zhAutoText, /压缩前约 313k tokens/);
+  assert.match(zhAutoText, /保留 2 个子会话/);
+  assert.match(zhAutoText, /右下角上下文占用环当前仍显示压缩步用量/);
+  assert.equal(
+    findNodes(uiSandbox.renderer.root, (n) => n.props.name === "Minimize2")
+      .length,
+    1,
+  );
+  assert.equal(
+    findNodes(uiSandbox.renderer.root, (n) => n.props.name === "Info").length,
+    1,
+  );
+
+  // 2. English manual compact without meter lag (already refreshed)
+  uiSandbox.locale = "en";
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: CoordinatorCompactCard,
+    props: {
+      agentId: "coord-1",
+      theme: THEME,
+      item: {
+        type: "plugin",
+        kind: COORDINATOR_COMPACT_TIMELINE_KIND,
+        version: 1,
+        data: {
+          trigger: "manual",
+          preservedSubagentCount: 0,
+          meterRefreshPending: false,
+          at: "2026-12-18T14:05:00.000Z",
+        },
+      },
+    },
+  });
+  const enManualText = collectText(uiSandbox.renderer.root);
+  assert.match(enManualText, /Context compacted/);
+  assert.match(enManualText, /Manual \/compact/);
+  assert.match(enManualText, /Team context refreshed/);
+  assert.doesNotMatch(enManualText, /context meter still reflects/i);
+  assert.equal(
+    findNodes(uiSandbox.renderer.root, (n) => n.props.name === "Info").length,
+    0,
+  );
+
+  // 3. Provider native compact badge
+  uiSandbox.renderer.render({
+    __vnode: true,
+    type: CoordinatorCompactCard,
+    props: {
+      agentId: "coord-1",
+      theme: THEME,
+      item: {
+        type: "plugin",
+        kind: COORDINATOR_COMPACT_TIMELINE_KIND,
+        version: 1,
+        data: {
+          trigger: "provider",
+          preservedSubagentCount: 1,
+          preCompactTokens: 350_000,
+          at: "2026-12-18T14:06:00.000Z",
+        },
+      },
+    },
+  });
+  const enNativeText = collectText(uiSandbox.renderer.root);
+  assert.match(enNativeText, /Native compact/);
+  assert.match(enNativeText, /Pre-compact ~350k tokens/);
+  assert.match(enNativeText, /1 subagent preserved/);
 });
