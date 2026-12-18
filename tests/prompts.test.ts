@@ -849,3 +849,35 @@ test("coordinator protocol embeds static minimal tool signatures and reviewers u
   assert.match(refreshNote, /`dev-48d0fb33`.*workspaceId=`wks_wt1`/);
   assert.doesNotMatch(refreshNote, CJK_PATTERN);
 });
+
+test("plan review, expert, and coordinator prompts balance risk reduction against silent scope narrowing and workaround debt", () => {
+  const protocol = buildCoordinatorProtocol();
+  assert.match(
+    protocol,
+    /whether existing\/shared paths should stay isolated or evolve/,
+  );
+  assert.match(
+    protocol,
+    /challenge the direction when flaws or unnecessary complexity exist \(without dropping user goals\)/,
+  );
+  assert.match(
+    protocol,
+    /accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround/,
+  );
+
+  const expert = buildExpertPrompt();
+  assert.match(
+    expert,
+    /real state flow, shared state\/limits, and impact on existing callers/,
+  );
+
+  const planReviewer = buildReviewerPrompt({ stage: "plan" });
+  assert.match(
+    planReviewer,
+    /meets the same goal without introducing workaround debt[\s\S]*note the trade-offs of any narrower alternative/,
+  );
+  assert.match(
+    planReviewer,
+    /including unintended impact on existing paths[\s\S]*optional narrower alternatives to a sound plan in `advice:`/,
+  );
+});
