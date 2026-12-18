@@ -1569,7 +1569,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
       : 300_000;
 
   const autoCompactPresetValues = [
-    0, 200_000, 250_000, 300_000, 350_000, 400_000,
+    0, 150_000, 200_000, 250_000, 300_000, 350_000, 400_000,
   ];
   const autoCompactValues = autoCompactPresetValues.includes(autoCompactTokens)
     ? autoCompactPresetValues

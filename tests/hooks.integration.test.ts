@@ -2043,3 +2043,119 @@ test("history RPC shares scans and overlays live changes without subscribing to 
   );
   assert.equal(h.listRequests.length, 2);
 });
+
+test("post-compaction coordinator reload re-injects Team protocol, tool signatures, and active subagent state via agent.open.before", async (t) => {
+  const h = createServerHarness(t);
+  const cwd = h.workspaceDir;
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: { Standard: samplePreset },
+    coordinatorAutoCompactTokens: 300_000,
+  });
+
+  h.agentDirectory.set("coord-compact", {
+    id: "coord-compact",
+    workspaceId: "wks_compact",
+    cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Long team session",
+    labels: {},
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 400,
+      contextWindowUsedTokens: 320_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  h.agentDirectory.set("dev-live-1", {
+    id: "dev-live-1",
+    parentAgentId: "coord-compact",
+    workspaceId: "wks_wt_9",
+    cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Developer (engine)",
+    labels: {
+      "paseo.parent-agent-id": "coord-compact",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  // 1. Coordinator exceeds 300k -> plugin sends `/compact`
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: "coord-compact",
+      workspaceId: "wks_compact",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd,
+      title: "Long team session",
+      background: false,
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    turnId: "t1",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].text, "/compact");
+
+  // 2. `/compact` turn completes -> agent.open.before receives the fresh guide + post-compact active subagent note
+  h.agentDirectory.get("coord-compact")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 320_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: "coord-compact",
+      workspaceId: "wks_compact",
+      parentAgentId: null,
+      provider: "antigravity",
+      cwd,
+      title: "Long team session",
+      background: false,
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+    turnId: "t-compact",
+    outcome: { kind: "completed" },
+  });
+
+  const reopened = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: "coord-compact",
+      cwd,
+      workspaceId: "wks_compact",
+      provider: "antigravity",
+      purpose: "interactive",
+      reason: "resume",
+      title: "Long team session",
+      labels: {},
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
+
+  assert.equal(reopened.tools.length, 3);
+  assert.ok(
+    reopened.appendSystemPrompt.some((p) =>
+      p.includes("# Paseo Team Mode Protocol"),
+    ),
+  );
+  const refresh = reopened.appendSystemPrompt.find((p) =>
+    p.includes("[Team Post-Compact Context Refresh]"),
+  );
+  assert.ok(refresh, "Expected post-compact refresh block on session reopen");
+  assert.match(refresh, /`dev-live-1`.*workspaceId=`wks_wt_9`/);
+  assert.match(refresh, /mcp_paseo_paseo_team_dispatch/);
+});

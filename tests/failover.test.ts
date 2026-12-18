@@ -3622,7 +3622,8 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
   );
   assert.equal(env.sentMessages.length, 2);
 
-  // 7. Unsupported provider (codex) never receives raw `/compact`
+  // 7. Codex (`gpt-6.2-sol`, 500k window) DOES trigger `/compact` at 300k;
+  //    however waitingOn > 0 defers `/compact` so Paseo does not coalesce queued notifications ahead of it!
   env.agents.set("coord-codex", {
     id: "coord-codex",
     workspaceId: "wks_ac",
@@ -3631,6 +3632,7 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
     model: "gpt-6.2-sol",
     status: "idle",
     title: "Codex coord",
+    waitingOn: 1,
     metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     lastUsage: {
       outputTokens: 500,
@@ -3638,10 +3640,192 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
       contextWindowMaxTokens: 500_000,
     },
   });
-  await manager.onTurnEnded(makeTurn("coord-codex", "codex", "tc1"), env.paseo);
+  await manager.onTurnEnded(makeTurn("coord-codex", "codex", "tc0"), env.paseo);
   assert.equal(env.sentMessages.length, 2);
 
-  // 8. Setting coordinatorAutoCompactTokens=0 disables auto-compaction
+  env.agents.get("coord-codex")!.waitingOn = 0;
+  await manager.onTurnEnded(makeTurn("coord-codex", "codex", "tc1"), env.paseo);
+  assert.equal(env.sentMessages.length, 3);
+  assert.equal(env.sentMessages[2].agentId, "coord-codex");
+  assert.equal(env.sentMessages[2].text, "/compact");
+
+  // 8. Dynamic capability check via handle.commands(): unknown provider WITH /compact triggers;
+  //    unknown provider WITHOUT /compact does not!
+  const basePaseo = env.paseo as unknown as {
+    agents: { ref: (id: string) => Record<string, unknown> };
+  };
+  const origRef = basePaseo.agents.ref.bind(basePaseo.agents);
+  const reloadedIds: string[] = [];
+  const capPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const base = origRef(id);
+        return {
+          ...base,
+          async reload() {
+            reloadedIds.push(id);
+            return null;
+          },
+          async commands() {
+            if (id === "coord-opencode") {
+              return { commands: [{ name: "compact" }], error: null };
+            }
+            return { commands: [{ name: "help" }], error: null };
+          },
+        };
+      },
+    },
+  } as never;
+
+  env.agents.set("coord-no-compact", {
+    id: "coord-no-compact",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "custom-plain",
+    model: "plain-1",
+    status: "idle",
+    title: "Plain coord",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 500,
+      contextWindowUsedTokens: 350_000,
+      contextWindowMaxTokens: 1_000_000,
+    },
+  });
+  await manager.onTurnEnded(
+    makeTurn("coord-no-compact", "custom-plain", "tp1"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+
+  env.agents.set("coord-opencode", {
+    id: "coord-opencode",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "opencode",
+    model: "oc-1",
+    status: "idle",
+    title: "OpenCode coord",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 500,
+      contextWindowUsedTokens: 350_000,
+      contextWindowMaxTokens: 1_000_000,
+    },
+  });
+  await manager.onTurnEnded(
+    makeTurn("coord-opencode", "opencode", "to1"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 4);
+  assert.equal(env.sentMessages[3].agentId, "coord-opencode");
+  assert.equal(env.sentMessages[3].text, "/compact");
+
+  // 9. Post-compaction Team context re-injection:
+  //    Add a live reusable subagent under coord-codex, finish Codex's `/compact`,
+  //    verify handle.reload() runs, consumePostCompactSystemNote carries preset + subagent ID + workspaceId,
+  //    AND the very next bridged subagent completion prepends the refresh block ONCE!
+  env.agents.set("dev-under-codex", {
+    id: "dev-under-codex",
+    parentAgentId: "coord-codex",
+    workspaceId: "wks_wt_codex",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Developer (hot-path)",
+    labels: {
+      "paseo.parent-agent-id": "coord-codex",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+  env.agents.get("coord-codex")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 28_000,
+    contextWindowMaxTokens: 500_000,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-codex", "codex", "tc-compact-done"),
+    capPaseo,
+  );
+  assert.deepEqual(reloadedIds, ["coord-codex"]);
+  const sysNote = manager.consumePostCompactSystemNote("coord-codex");
+  assert.ok(sysNote, "Expected post-compact system note for agent.open.before");
+  assert.match(sysNote, /\[Team Post-Compact Context Refresh\]/);
+  assert.match(sysNote, /Active Preset: `Default`/);
+  assert.match(sysNote, /mcp__paseo__paseo_team_dispatch/);
+  assert.match(sysNote, /`dev-under-codex`.*workspaceId=`wks_wt_codex`/);
+  // One-shot consumption
+  assert.equal(manager.consumePostCompactSystemNote("coord-codex"), null);
+
+  // Next bridged subagent result gets the one-shot post-compact context refresh prepended
+  env.timelines.set("dev-under-codex", [
+    { turnId: "td1", item: { type: "assistant_message", text: "CI passed." } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-under-codex",
+        workspaceId: "wks_wt_codex",
+        parentAgentId: "coord-codex",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer (hot-path)",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "td1",
+      outcome: { kind: "completed" },
+    },
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 5);
+  assert.match(
+    env.sentMessages[4].text,
+    /^\[Team Post-Compact Context Refresh\]/,
+  );
+  assert.match(env.sentMessages[4].text, /dev-under-codex/);
+  assert.match(env.sentMessages[4].text, /CI passed\./);
+
+  // Second bridged subagent result does NOT duplicate the refresh block
+  env.timelines.set("dev-under-codex", [
+    {
+      turnId: "td2",
+      item: { type: "assistant_message", text: "Round 2 done." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-under-codex",
+        workspaceId: "wks_wt_codex",
+        parentAgentId: "coord-codex",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer (hot-path)",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "td2",
+      outcome: { kind: "completed" },
+    },
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, 6);
+  assert.doesNotMatch(
+    env.sentMessages[5].text,
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+
+  // 10. Setting coordinatorAutoCompactTokens=0 disables auto-compact,
+  //     YET manual `/compact` (`type: "compaction"`) and built-in compaction (sharp drop)
+  //     STILL re-inject Team context!
   saveConfig({
     schemaVersion: 5,
     default: "Default",
@@ -3675,7 +3859,57 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
   });
   await manager.onTurnEnded(
     makeTurn("coord-claude", "claude", "tcl1"),
-    env.paseo,
+    capPaseo,
   );
-  assert.equal(env.sentMessages.length, 2);
+  assert.equal(env.sentMessages.length, 6);
+  assert.equal(manager.consumePostCompactSystemNote("coord-claude"), null);
+
+  // Built-in compaction drops context sharply (350k -> 45k) -> triggers reload + refresh note!
+  env.agents.get("coord-claude")!.lastUsage = {
+    outputTokens: 400,
+    contextWindowUsedTokens: 45_000,
+    contextWindowMaxTokens: 1_000_000,
+  };
+  await manager.onTurnEnded(
+    makeTurn("coord-claude", "claude", "tcl2"),
+    capPaseo,
+  );
+  assert.ok(reloadedIds.includes("coord-claude"));
+  assert.match(
+    manager.consumePostCompactSystemNote("coord-claude") ?? "",
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+
+  // Manual `/compact` timeline entry with outputTokens=0 (even on a small session) -> triggers reload + refresh note!
+  env.agents.set("coord-manual", {
+    id: "coord-manual",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Manual compact coord",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 0,
+      contextWindowUsedTokens: 20_000,
+      contextWindowMaxTokens: 258_400,
+    },
+  });
+  env.timelines.set("coord-manual", [
+    {
+      turnId: "tm1",
+      item: { type: "user_message", text: "/compact" },
+    },
+    {
+      turnId: "tm1",
+      item: { type: "compaction", status: "completed", trigger: "manual" },
+    },
+  ]);
+  await manager.onTurnEnded(makeTurn("coord-manual", "codex", "tm1"), capPaseo);
+  assert.ok(reloadedIds.includes("coord-manual"));
+  assert.match(
+    manager.consumePostCompactSystemNote("coord-manual") ?? "",
+    /\[Team Post-Compact Context Refresh\]/,
+  );
 });

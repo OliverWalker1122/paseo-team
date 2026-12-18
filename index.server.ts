@@ -1006,10 +1006,27 @@ export default function contribute(
         }
 
         // The SDK scopes appended instructions to this open.
+        const postCompactNote = teamEnabled
+          ? failover.consumePostCompactSystemNote(request.agentId)
+          : null;
         const prompts = [...existingPrompts];
-        if (!prompts.includes(guide)) prompts.push(guide);
-        else if (hasRosterTool && hasDispatchTool && hasAnswerTool)
+        let promptChanged = false;
+        if (!prompts.includes(guide)) {
+          prompts.push(guide);
+          promptChanged = true;
+        }
+        if (postCompactNote && !prompts.includes(postCompactNote)) {
+          prompts.push(postCompactNote);
+          promptChanged = true;
+        }
+        if (
+          !promptChanged &&
+          hasRosterTool &&
+          hasDispatchTool &&
+          hasAnswerTool
+        ) {
           return undefined;
+        }
         const nextTools = [
           ...existingTools,
           ...(hasRosterTool ? [] : [rosterTool]),

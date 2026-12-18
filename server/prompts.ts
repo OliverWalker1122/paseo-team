@@ -225,6 +225,57 @@ export function buildSupersededCoordinatorNotice(
   return `# Paseo Team Coordinator Superseded (Read-Only)\nThis session has already handed off coordinator duties to the backup coordinator session \`${newCoordinatorId}\` in this workspace. Do NOT dispatch subagents, send prompts to existing subagents, or edit files. If a late \`[Agent finished]\` arrives, ignore it or briefly note that the new coordinator owns the task.`;
 }
 
+export function buildPostCompactTeamRefreshNote(options: {
+  teamName?: string;
+  rosterLines?: string[];
+  userConstraints?: string[];
+  preservedSubagents: HandoffSubagentBrief[];
+  provider?: string | null;
+}): string {
+  const dispatchTool = formatPaseoToolName(
+    "paseo_team_dispatch",
+    options.provider,
+  );
+  const rosterTool = formatPaseoToolName("paseo_team_roster", options.provider);
+  const answerTool = formatPaseoToolName("paseo_team_answer", options.provider);
+  const aliasNote = formatProviderToolAliasNote(
+    "paseo_team_dispatch",
+    options.provider,
+  );
+  const lines = [
+    "[Team Post-Compact Context Refresh]",
+    `Conversation context was compacted. You remain the active Paseo Team coordinator: never modify repository product code directly; dispatch or reuse team roles via \`${dispatchTool}\`${aliasNote}.`,
+    `- Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
+  ];
+  if (options.teamName) {
+    lines.push(`- Active Preset: \`${options.teamName}\``);
+  }
+  if (options.userConstraints && options.userConstraints.length > 0) {
+    lines.push("- Active Task Constraints:");
+    for (const c of options.userConstraints) {
+      lines.push(`  ${c}`);
+    }
+  }
+  if (options.rosterLines && options.rosterLines.length > 0) {
+    lines.push("- Active Team Roster:");
+    for (const r of options.rosterLines) {
+      lines.push(`  ${r}`);
+    }
+  }
+  if (options.preservedSubagents.length > 0) {
+    lines.push(
+      "- Existing team subagents (reuse via `agentId` for same-phase rework/follow-up; keep their workspace):",
+    );
+    for (const s of options.preservedSubagents) {
+      const scopePart = s.scopeLabel ? ` | scope=${s.scopeLabel}` : "";
+      lines.push(
+        `  - \`${s.agentId}\` | ${s.role} | ${s.modelBadge} | status=${s.status}${scopePart}${handoffWorkspace(s)} | ${s.title}`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
 export interface HandoffSubagentBrief {
   agentId: string;
   workspaceId?: string;

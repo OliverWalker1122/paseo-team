@@ -4025,6 +4025,10 @@ test("TeamConfigView renders and persists coordinator auto-compact threshold", a
   const select = find("SettingsSelect", "Auto-compact context");
   assert.equal(select.value, "300000");
 
+  change("Auto-compact context", "150000");
+  await flush();
+  assert.equal(saves.at(-1)?.coordinatorAutoCompactTokens, 150_000);
+
   change("Auto-compact context", "250000");
   await flush();
   assert.equal(saves.at(-1)?.coordinatorAutoCompactTokens, 250_000);

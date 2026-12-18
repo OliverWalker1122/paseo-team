@@ -244,7 +244,7 @@ export const UI_TEXT = {
     coordCurrentChatBadge: "Current chat model",
     coordAutoCompactLabel: "Auto-compact context",
     coordAutoCompactHint:
-      "Runs /compact in place when coordinator context hits this watermark (Antigravity & Claude).",
+      "Runs /compact when coordinator context hits this watermark (Antigravity, Claude, Codex, or any provider with /compact) and re-injects Team protocol, roster, and active subagent state afterward.",
     coordAutoCompactOff: "Off",
     coordAutoCompactTokens: (k: number) => `${k}k tokens`,
     coordAutoCompactRecommended: (k: number) => `${k}k tokens (recommended)`,
@@ -514,7 +514,7 @@ export const UI_TEXT = {
     coordCurrentChatBadge: "跟随当前对话",
     coordAutoCompactLabel: "主控自动压缩水位",
     coordAutoCompactHint:
-      "主控上下文达到此水位后自动原地触发 /compact 压缩（支持 Antigravity / Claude）。",
+      "主控上下文达到此水位后自动原地触发 /compact 压缩（支持 Antigravity / Claude / Codex 及带 /compact 命令的 Provider），并在压缩后自动重注团队协议、花名册与活跃子会话状态。",
     coordAutoCompactOff: "关闭",
     coordAutoCompactTokens: (k: number) => `${k}k tokens`,
     coordAutoCompactRecommended: (k: number) => `${k}k tokens（推荐）`,

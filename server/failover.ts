@@ -54,6 +54,7 @@ import {
   isResumableClosedAgent,
   type LiveAgentRecord,
   memberSpec,
+  resolveTeamGuideForCwd,
   savedTaskDirectives,
   readProviderCatalog,
   sendFromAgent,
@@ -66,6 +67,7 @@ import {
   buildFreshCoordinatorChecklistRequestPrompt,
   buildFreshCoordinatorTakeoverPrompt,
   buildMergedBatchResultPrompt,
+  buildPostCompactTeamRefreshNote,
   buildSubagentHandoffPrompt,
   withMemberFocus,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
@@ -89,11 +91,18 @@ import {
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
 const DEFAULT_CONTINUE_PROMPT = "Continue the unfinished task.";
-const AUTO_COMPACT_SUPPORTED_PROVIDERS = new Set(["antigravity", "claude"]);
+const AUTO_COMPACT_KNOWN_PROVIDERS = new Set([
+  "antigravity",
+  "claude",
+  "codex",
+]);
 const AUTO_COMPACT_MIN_INTERVAL_MS = 60_000;
 const AUTO_COMPACT_PENDING_TTL_MS = 5 * 60_000;
 const AUTO_COMPACT_RETRY_BACKOFF_MS = 10 * 60_000;
 const AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS = 50_000;
+const COMPACTION_DROP_MIN_PREV_TOKENS = 80_000;
+const COMPACTION_DROP_MIN_DELTA_TOKENS = 50_000;
+const COMPACTION_DROP_MAX_RATIO = 0.65;
 
 interface PendingAutoCompactState {
   preCompactTokens: number;
@@ -489,6 +498,11 @@ export class CoordinatorFailoverManager {
     string,
     AutoCompactTrackerState
   >();
+  private readonly providerCompactSupport = new Map<string, boolean>();
+  private readonly lastObservedContextTokens = new Map<string, number>();
+  private readonly lastHandledCompactionKey = new Map<string, string>();
+  private readonly postCompactSystemNotes = new Map<string, string>();
+  private readonly pendingDeliveryContextRefreshes = new Map<string, string>();
   private readonly handedOffTo = new Map<string, string>();
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
@@ -555,6 +569,18 @@ export class CoordinatorFailoverManager {
   // Only a sent checklist may constrain the coordinator's tools.
   isFreshRelayPending(agentId: string): boolean {
     return this.pendingFreshRelays.has(agentId);
+  }
+
+  /**
+   * Consumes any one-shot post-compaction Team context note prepared for
+   * `agent.open.before` when `handle.reload()` reopens the coordinator session.
+   */
+  consumePostCompactSystemNote(agentId: string): string | null {
+    const note = this.postCompactSystemNotes.get(agentId) ?? null;
+    if (note !== null) {
+      this.postCompactSystemNotes.delete(agentId);
+    }
+    return note;
   }
 
   getAllRecoveryStates(): ReadonlyMap<string, CoordinatorRecoveryStateDto> {
@@ -738,6 +764,10 @@ export class CoordinatorFailoverManager {
     this.pendingFreshRelays.delete(agentId);
     this.pendingAutoCompacts.delete(agentId);
     this.autoCompactTrackers.delete(agentId);
+    this.lastObservedContextTokens.delete(agentId);
+    this.lastHandledCompactionKey.delete(agentId);
+    this.postCompactSystemNotes.delete(agentId);
+    this.pendingDeliveryContextRefreshes.delete(agentId);
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (rec.freshRelay && rec.targetCoordinatorId === agentId)
         this.outbox.removePendingDelivery(rec.deliveryId);
@@ -877,13 +907,23 @@ export class CoordinatorFailoverManager {
         this.outbox.upsertPendingDelivery(rec);
       }
       if (rec.sourceAgentId) {
+        const refreshNote =
+          this.pendingDeliveryContextRefreshes.get(activeCoordId);
+        const promptToSend =
+          refreshNote &&
+          !rec.prompt.startsWith("[Team Post-Compact Context Refresh]")
+            ? `${refreshNote}\n\n${rec.prompt}`
+            : rec.prompt;
         const sent = await sendFromAgent(
           target,
-          rec.prompt,
+          promptToSend,
           rec.sourceAgentId,
           rec.messageId,
         );
         if (!sent) return;
+        if (refreshNote) {
+          this.pendingDeliveryContextRefreshes.delete(activeCoordId);
+        }
       } else {
         if (hasActiveTurn(live)) return;
         await target.send(rec.prompt, { messageId: rec.messageId });
@@ -1196,6 +1236,161 @@ export class CoordinatorFailoverManager {
     }
   }
 
+  private async supportsCompactCommand(
+    handle: ReturnType<PaseoApi["agents"]["ref"]>,
+    providerId: string | undefined,
+  ): Promise<boolean> {
+    const normalized = normalizeProviderId(providerId);
+    if (AUTO_COMPACT_KNOWN_PROVIDERS.has(normalized)) return true;
+    if (!normalized) return false;
+    const cached = this.providerCompactSupport.get(normalized);
+    if (cached !== undefined) return cached;
+    const commandsFn = (
+      handle as {
+        commands?: () => Promise<{
+          commands?: Array<{ name?: string }>;
+          error?: string | null;
+        }>;
+      }
+    ).commands;
+    if (typeof commandsFn !== "function") return false;
+    try {
+      const res = await commandsFn.call(handle);
+      if (res?.error) return false;
+      const list = Array.isArray(res?.commands) ? res.commands : [];
+      const supported = list.some((c) => {
+        const name =
+          typeof c?.name === "string"
+            ? c.name.trim().replace(/^\//, "").toLowerCase()
+            : "";
+        return name === "compact";
+      });
+      this.providerCompactSupport.set(normalized, supported);
+      return supported;
+    } catch {
+      return false;
+    }
+  }
+
+  private extractCompletedCompactionKey(
+    page: TimelinePageLike | null | undefined,
+    turnId: string | null,
+  ): string | null {
+    if (!page || !Array.isArray(page.entries)) return null;
+    for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+      const entry = page.entries[i] as TimelineEntryLike & {
+        id?: unknown;
+        seq?: unknown;
+      };
+      const item = entry?.item as
+        { type?: unknown; status?: unknown } | undefined;
+      if (item?.type === "compaction" && item?.status === "completed") {
+        if (typeof entry.id === "string" && entry.id.trim()) {
+          return `id:${entry.id.trim()}`;
+        }
+        if (typeof entry.seq === "number" && Number.isFinite(entry.seq)) {
+          return `seq:${entry.seq}`;
+        }
+        if (typeof entry.turnId === "string" && entry.turnId.trim()) {
+          return `turn:${entry.turnId.trim()}`;
+        }
+        return `turn:${turnId ?? i}`;
+      }
+      // Stop once we cross back past the current turn boundary into an earlier
+      // prompt or assistant reply so an older compaction item is never re-matched.
+      if (item?.type === "user_message" || item?.type === "assistant_message") {
+        break;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Re-injects essential Paseo Team plugin context right after any compaction
+   * (plugin auto-compact, manual `/compact`, or provider built-in compaction):
+   * 1. Prepares a concise `[Team Post-Compact Context Refresh]` containing the
+   *    active preset, roster, task directives, tool signatures, and live
+   *    reusable subagent IDs/workspaces.
+   * 2. Reopens the idle coordinator session via `handle.reload()` so
+   *    `agent.open.before` refreshes `appendSystemPrompt` and re-registers Team
+   *    MCP tools (zero extra LLM turns).
+   * 3. Keeps a one-shot copy for the next bridged `[Team Subagent Result]`
+   *    delivery so resumed threads also see active subagent IDs at the recency edge.
+   */
+  private async reinforceTeamContextAfterCompactionLocked(options: {
+    agentId: string;
+    handle: ReturnType<PaseoApi["agents"]["ref"]>;
+    snapshot: AgentSnapshotLike & {
+      cwd?: string;
+      metadata?: Record<string, unknown>;
+      archivedAt?: string | null;
+      background?: boolean;
+    };
+    paseo: PaseoApi;
+    treeKey: string;
+  }): Promise<void> {
+    const { agentId, handle, snapshot, paseo, treeKey } = options;
+    let teamName: string | undefined;
+    let rosterLines: string[] | undefined;
+    let userConstraints: string[] | undefined;
+
+    if (snapshot.cwd?.trim()) {
+      try {
+        const directives = savedTaskDirectives(snapshot.metadata) ?? {};
+        const resolved = await resolveTeamGuideForCwd(paseo, snapshot.cwd, {
+          ...directives,
+          provider: snapshot.provider,
+          includeLiveQuotaStatus: false,
+        });
+        teamName = resolved.teamName;
+        rosterLines = resolved.rosterLines;
+        userConstraints = resolved.userConstraints;
+      } catch {
+        // Keep core coordinator boundaries & tool signatures even if preset resolution fails.
+      }
+    }
+
+    const liveMap = await fetchLiveAgentMap(paseo);
+    const preserved = this.collectPreservedSubagents(liveMap, agentId, treeKey);
+    const preservedSubagents: HandoffSubagentBrief[] = preserved.map((rec) => {
+      const role =
+        inferTeamRole({ labels: rec.labels, title: rec.title }) ?? "subagent";
+      const modelBadge = rec.model
+        ? `${rec.provider}/${rec.model}`
+        : rec.provider;
+      return {
+        agentId: rec.id,
+        ...(rec.workspaceId ? { workspaceId: rec.workspaceId } : {}),
+        role,
+        modelBadge,
+        status: rec.status,
+        title: rec.title || role,
+        ...(rec.scopeLabel ? { scopeLabel: rec.scopeLabel } : {}),
+      };
+    });
+
+    const refreshNote = buildPostCompactTeamRefreshNote({
+      teamName,
+      rosterLines,
+      userConstraints,
+      preservedSubagents,
+      provider: snapshot.provider,
+    });
+
+    this.postCompactSystemNotes.set(agentId, refreshNote);
+    this.pendingDeliveryContextRefreshes.set(agentId, refreshNote);
+
+    const reloadFn = (handle as { reload?: () => Promise<unknown> }).reload;
+    if (!hasActiveTurn(snapshot) && typeof reloadFn === "function") {
+      await reloadFn.call(handle).catch((err) => {
+        console.warn(
+          `[paseo-team] post-compact reload failed on coordinator ${agentId}:`,
+          err,
+        );
+      });
+    }
+  }
+
   private async maybeTriggerCoordinatorAutoCompactLocked(options: {
     agentId: string;
     handle: ReturnType<PaseoApi["agents"]["ref"]>;
@@ -1252,23 +1447,20 @@ export class CoordinatorFailoverManager {
     }
 
     if (
-      !AUTO_COMPACT_SUPPORTED_PROVIDERS.has(
-        normalizeProviderId(snapshot.provider),
-      )
-    ) {
-      return false;
-    }
-
-    if (
       snapshot.lastUsage?.outputTokens === 0 ||
       hasActiveTurn(snapshot) ||
+      (typeof snapshot.waitingOn === "number" && snapshot.waitingOn > 0) ||
       this.inFlightHandoffs.has(agentId) ||
       this.pendingFreshRelays.has(agentId) ||
       this.isProviderInCooldown(snapshot.provider) ||
       this.outbox
         .listPendingDeliveries()
-        .some((rec) => rec.freshRelay && rec.targetCoordinatorId === agentId)
+        .some((rec) => rec.targetCoordinatorId === agentId)
     ) {
+      return false;
+    }
+
+    if (!(await this.supportsCompactCommand(handle, snapshot.provider))) {
       return false;
     }
 
@@ -1719,33 +1911,6 @@ export class CoordinatorFailoverManager {
       if (handledRelay) return;
     }
 
-    const pendingCompact = this.pendingAutoCompacts.get(agent.id);
-    if (pendingCompact) {
-      this.pendingAutoCompacts.delete(agent.id);
-      const nowMs = this.now();
-      if (nowMs - pendingCompact.startedAt <= AUTO_COMPACT_PENDING_TTL_MS) {
-        if (outcome.kind === "completed") {
-          this.autoCompactTrackers.set(agent.id, {
-            awaitingPostCompactTurn: true,
-            lastCompactAt: nowMs,
-          });
-          return;
-        }
-        this.autoCompactTrackers.set(agent.id, {
-          awaitingPostCompactTurn: false,
-          lastCompactAt: nowMs,
-          backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
-          minRetryTokens:
-            pendingCompact.preCompactTokens +
-            AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
-        });
-      }
-    }
-
-    const failoverCfg = this.readFailoverConfig();
-    const autoCompactThreshold = this.readAutoCompactTokens();
-    if (failoverCfg.strategy === "off" && autoCompactThreshold <= 0) return;
-
     const handle = paseo.agents.ref(agent.id);
     const snapshot = (await handle.refresh().catch(() => null))?.agent as
       | (AgentSnapshotLike & {
@@ -1768,26 +1933,119 @@ export class CoordinatorFailoverManager {
     }
     if (this.isHandedOff(agent.id, snapshot.metadata)) return;
 
-    if (outcome.kind === "completed" && autoCompactThreshold > 0) {
-      const triggeredCompact =
-        await this.maybeTriggerCoordinatorAutoCompactLocked({
+    const pendingCompact = this.pendingAutoCompacts.get(agent.id);
+    if (pendingCompact) {
+      this.pendingAutoCompacts.delete(agent.id);
+      const nowMs = this.now();
+      if (nowMs - pendingCompact.startedAt <= AUTO_COMPACT_PENDING_TTL_MS) {
+        if (outcome.kind === "completed") {
+          this.lastObservedContextTokens.delete(agent.id);
+          this.autoCompactTrackers.set(agent.id, {
+            awaitingPostCompactTurn: true,
+            lastCompactAt: nowMs,
+          });
+          await this.reinforceTeamContextAfterCompactionLocked({
+            agentId: agent.id,
+            handle,
+            snapshot,
+            paseo,
+            treeKey,
+          });
+          return;
+        }
+        this.autoCompactTrackers.set(agent.id, {
+          awaitingPostCompactTurn: false,
+          lastCompactAt: nowMs,
+          backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
+          minRetryTokens:
+            pendingCompact.preCompactTokens +
+            AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
+        });
+      }
+    }
+
+    const failoverCfg = this.readFailoverConfig();
+    const autoCompactThreshold = this.readAutoCompactTokens();
+
+    let tailPage: TimelinePageLike | null = null;
+    if (outcome.kind === "completed") {
+      const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens;
+      const prevTokens = this.lastObservedContextTokens.get(agent.id);
+      const sharpTokenDrop =
+        typeof prevTokens === "number" &&
+        typeof usedTokens === "number" &&
+        Number.isFinite(usedTokens) &&
+        prevTokens >= COMPACTION_DROP_MIN_PREV_TOKENS &&
+        usedTokens > 0 &&
+        usedTokens <= prevTokens * COMPACTION_DROP_MAX_RATIO &&
+        prevTokens - usedTokens >= COMPACTION_DROP_MIN_DELTA_TOKENS;
+
+      let timelineCompactionKey: string | null = null;
+      if (!sharpTokenDrop && snapshot.lastUsage?.outputTokens === 0) {
+        tailPage = (await handle.timeline
+          ?.refetch?.({ direction: "tail", limit: 12 })
+          .catch(() => null)) as TimelinePageLike | null;
+        const candidateKey = this.extractCompletedCompactionKey(
+          tailPage,
+          turnId,
+        );
+        if (
+          candidateKey &&
+          this.lastHandledCompactionKey.get(agent.id) !== candidateKey
+        ) {
+          timelineCompactionKey = candidateKey;
+        }
+      }
+
+      if (sharpTokenDrop || timelineCompactionKey) {
+        if (timelineCompactionKey) {
+          this.lastHandledCompactionKey.set(agent.id, timelineCompactionKey);
+        }
+        if (typeof usedTokens === "number" && Number.isFinite(usedTokens)) {
+          this.lastObservedContextTokens.set(agent.id, usedTokens);
+        } else {
+          this.lastObservedContextTokens.delete(agent.id);
+        }
+        await this.reinforceTeamContextAfterCompactionLocked({
           agentId: agent.id,
           handle,
           snapshot,
-          thresholdTokens: autoCompactThreshold,
+          paseo,
+          treeKey,
         });
-      if (triggeredCompact) return;
+        if (timelineCompactionKey && snapshot.lastUsage?.outputTokens === 0) {
+          return;
+        }
+      } else if (
+        typeof usedTokens === "number" &&
+        Number.isFinite(usedTokens) &&
+        usedTokens > 0
+      ) {
+        this.lastObservedContextTokens.set(agent.id, usedTokens);
+      }
+
+      if (autoCompactThreshold > 0) {
+        const triggeredCompact =
+          await this.maybeTriggerCoordinatorAutoCompactLocked({
+            agentId: agent.id,
+            handle,
+            snapshot,
+            thresholdTokens: autoCompactThreshold,
+          });
+        if (triggeredCompact) return;
+      }
     }
 
     if (failoverCfg.strategy === "off") return;
 
-    let tailPage: TimelinePageLike | null = null;
     if (outcome.kind === "completed") {
       // Only fetch tail timeline on zero-output turns to avoid unnecessary daemon traffic.
       if (snapshot.lastUsage?.outputTokens !== 0) return;
-      tailPage = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 12 })
-        .catch(() => null)) as TimelinePageLike | null;
+      if (!tailPage) {
+        tailPage = (await handle.timeline
+          ?.refetch?.({ direction: "tail", limit: 12 })
+          .catch(() => null)) as TimelinePageLike | null;
+      }
     }
 
     const interruption = classifyTurnInterruption({
@@ -3849,6 +4107,11 @@ export class CoordinatorFailoverManager {
     this.pendingFreshRelays.clear();
     this.pendingAutoCompacts.clear();
     this.autoCompactTrackers.clear();
+    this.providerCompactSupport.clear();
+    this.lastObservedContextTokens.clear();
+    this.lastHandledCompactionKey.clear();
+    this.postCompactSystemNotes.clear();
+    this.pendingDeliveryContextRefreshes.clear();
     this.handedOffTo.clear();
     this.pendingBridgeChildren.clear();
     this.providerCooldownUntil.clear();

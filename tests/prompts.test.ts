@@ -17,6 +17,7 @@ import {
   buildFreshCoordinatorTakeoverPrompt,
   buildKickoffPrompt,
   buildMergedBatchResultPrompt,
+  buildPostCompactTeamRefreshNote,
   buildReviewerPrompt,
   buildSubagentHandoffPrompt,
   buildSupersededCoordinatorNotice,
@@ -825,4 +826,26 @@ test("coordinator protocol embeds static minimal tool signatures and reviewers u
     assert.match(reviewer, /Verdict: REQUEST_CHANGES \| Blocking: <N>/);
     assert.match(reviewer, /Verdict: BLOCKED \| Blocking: <N>/);
   }
+
+  const refreshNote = buildPostCompactTeamRefreshNote({
+    teamName: "Standard",
+    rosterLines: ["- Developer: `codex/gpt-6.3-astra`"],
+    userConstraints: ["- Use 3 code reviewers."],
+    preservedSubagents: [
+      {
+        agentId: "dev-48d0fb33",
+        workspaceId: "wks_wt1",
+        role: "developer",
+        modelBadge: "codex/gpt-6.3-astra",
+        status: "idle",
+        title: "Developer (hot-path)",
+      },
+    ],
+    provider: "antigravity",
+  });
+  assert.match(refreshNote, /\[Team Post-Compact Context Refresh\]/);
+  assert.match(refreshNote, /mcp_paseo_paseo_team_dispatch/);
+  assert.match(refreshNote, /Active Preset: `Standard`/);
+  assert.match(refreshNote, /`dev-48d0fb33`.*workspaceId=`wks_wt1`/);
+  assert.doesNotMatch(refreshNote, CJK_PATTERN);
 });

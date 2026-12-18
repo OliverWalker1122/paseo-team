@@ -392,6 +392,7 @@ export interface AgentSnapshotLike {
   status?: string;
   activeTurn?: unknown;
   pendingPermissions?: unknown[];
+  waitingOn?: number;
   lastError?: string | null;
   lastUserMessageAt?: string | null;
   lastUsage?: {
