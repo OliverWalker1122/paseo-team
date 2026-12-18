@@ -1567,6 +1567,8 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
     Number.isFinite(draft.coordinatorAutoCompactTokens)
       ? Math.max(0, Math.round(draft.coordinatorAutoCompactTokens))
       : 300_000;
+  const autoCompactScope =
+    draft.coordinatorAutoCompactScope === "all" ? "all" : "antigravity";
 
   const autoCompactPresetValues = [
     0, 150_000, 200_000, 250_000, 300_000, 350_000, 400_000,
@@ -1970,6 +1972,30 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                 });
               }}
             />
+            {autoCompactTokens > 0 ? (
+              <SettingsSelect
+                label={t.coordAutoCompactScopeLabel}
+                hint={t.coordAutoCompactScopeHint}
+                value={autoCompactScope}
+                options={[
+                  {
+                    value: "antigravity",
+                    label: t.coordAutoCompactScopeAntigravity,
+                  },
+                  {
+                    value: "all",
+                    label: t.coordAutoCompactScopeAll,
+                  },
+                ]}
+                onValueChange={(value) =>
+                  void persistNextConfig({
+                    ...draft,
+                    coordinatorAutoCompactScope:
+                      value === "all" ? "all" : "antigravity",
+                  })
+                }
+              />
+            ) : null}
           </SettingsCard>
         </SettingsSection>
 

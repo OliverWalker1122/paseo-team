@@ -244,10 +244,16 @@ export const UI_TEXT = {
     coordCurrentChatBadge: "Current chat model",
     coordAutoCompactLabel: "Auto-compact context",
     coordAutoCompactHint:
-      "Runs /compact when coordinator context hits this watermark (Antigravity, Claude, Codex, or any provider with /compact) and re-injects Team protocol, roster, and active subagent state afterward.",
+      "Runs /compact when coordinator context hits this watermark (yields at >=85% of model ceiling). Team context re-injection runs automatically after any compaction on all providers.",
     coordAutoCompactOff: "Off",
     coordAutoCompactTokens: (k: number) => `${k}k tokens`,
     coordAutoCompactRecommended: (k: number) => `${k}k tokens (recommended)`,
+    coordAutoCompactScopeLabel: "Auto-compact applies to",
+    coordAutoCompactScopeHint:
+      "Antigravity lacks a native threshold knob; Claude & Codex have native settings. Post-compact Team context re-injection always runs for every provider.",
+    coordAutoCompactScopeAntigravity:
+      "Antigravity only (recommended, avoids native overlap)",
+    coordAutoCompactScopeAll: "All providers with /compact",
     sectionFailover: "Quota protection",
     sectionFailoverInfo:
       "Shared 5h / usage limit policy for the Coordinator and any role with Backup models configured above. Superseded tabs stay in place (never archived). Avoid running another auto-resume watchdog plugin simultaneously when Wait for reset is enabled.",
@@ -514,10 +520,16 @@ export const UI_TEXT = {
     coordCurrentChatBadge: "跟随当前对话",
     coordAutoCompactLabel: "主控自动压缩水位",
     coordAutoCompactHint:
-      "主控上下文达到此水位后自动原地触发 /compact 压缩（支持 Antigravity / Claude / Codex 及带 /compact 命令的 Provider），并在压缩后自动重注团队协议、花名册与活跃子会话状态。",
+      "主控上下文达到此水位后自动原地触发 /compact（超过模型上限 85% 时自动让位给原生压缩）。任意压缩完成后都会对所有 Provider 自动重注团队上下文。",
     coordAutoCompactOff: "关闭",
     coordAutoCompactTokens: (k: number) => `${k}k tokens`,
     coordAutoCompactRecommended: (k: number) => `${k}k tokens（推荐）`,
+    coordAutoCompactScopeLabel: "自动压缩作用范围",
+    coordAutoCompactScopeHint:
+      "Antigravity 无原生阈值配置；Claude / Codex 已有各自原生配置项。压缩后自动重注团队协议与子会话状态始终对所有 Provider 生效。",
+    coordAutoCompactScopeAntigravity:
+      "仅 Antigravity（推荐，避免与原生配置重叠）",
+    coordAutoCompactScopeAll: "全部支持 /compact 的 Provider",
     sectionFailover: "限额应对策略",
     sectionFailoverInfo:
       "全队共用的 5h / 配额限额处理策略：对上方「主控」及任意配置了「备用」模型的角色生效；旧会话一律保留在原位不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",

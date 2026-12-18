@@ -4025,6 +4025,13 @@ test("TeamConfigView renders and persists coordinator auto-compact threshold", a
   const select = find("SettingsSelect", "Auto-compact context");
   assert.equal(select.value, "300000");
 
+  const scopeSelect = find("SettingsSelect", "Auto-compact applies to");
+  assert.equal(scopeSelect.value, "antigravity");
+
+  change("Auto-compact applies to", "all");
+  await flush();
+  assert.equal(saves.at(-1)?.coordinatorAutoCompactScope, "all");
+
   change("Auto-compact context", "150000");
   await flush();
   assert.equal(saves.at(-1)?.coordinatorAutoCompactTokens, 150_000);
@@ -4036,4 +4043,8 @@ test("TeamConfigView renders and persists coordinator auto-compact threshold", a
   change("Auto-compact context", "0");
   await flush();
   assert.equal(saves.at(-1)?.coordinatorAutoCompactTokens, 0);
+  assert.throws(
+    () => find("SettingsSelect", "Auto-compact applies to"),
+    /Missing SettingsSelect/,
+  );
 });

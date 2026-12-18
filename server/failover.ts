@@ -31,8 +31,10 @@ import {
 } from "../shared/contracts.ts";
 import { detectPromptLanguage, type UiLanguage } from "../shared/i18n.ts";
 import {
+  type CoordinatorAutoCompactScope,
   DEFAULT_MAX_HANDOFFS,
   loadConfig,
+  normalizeCoordinatorAutoCompactScope,
   normalizeCoordinatorAutoCompactTokens,
   normalizeCoordinatorFailover,
   resolveEffectiveTeam,
@@ -100,6 +102,7 @@ const AUTO_COMPACT_MIN_INTERVAL_MS = 60_000;
 const AUTO_COMPACT_PENDING_TTL_MS = 5 * 60_000;
 const AUTO_COMPACT_RETRY_BACKOFF_MS = 10 * 60_000;
 const AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS = 50_000;
+const AUTO_COMPACT_NATIVE_YIELD_RATIO = 0.85;
 const COMPACTION_DROP_MIN_PREV_TOKENS = 80_000;
 const COMPACTION_DROP_MIN_DELTA_TOKENS = 50_000;
 const COMPACTION_DROP_MAX_RATIO = 0.65;
@@ -1225,14 +1228,25 @@ export class CoordinatorFailoverManager {
     }
   }
 
-  private readAutoCompactTokens(): number {
+  private readAutoCompactConfig(): {
+    thresholdTokens: number;
+    scope: CoordinatorAutoCompactScope;
+  } {
     try {
       const { config } = loadConfig();
-      return normalizeCoordinatorAutoCompactTokens(
-        config.coordinatorAutoCompactTokens,
-      );
+      return {
+        thresholdTokens: normalizeCoordinatorAutoCompactTokens(
+          config.coordinatorAutoCompactTokens,
+        ),
+        scope: normalizeCoordinatorAutoCompactScope(
+          config.coordinatorAutoCompactScope,
+        ),
+      };
     } catch {
-      return normalizeCoordinatorAutoCompactTokens(undefined);
+      return {
+        thresholdTokens: normalizeCoordinatorAutoCompactTokens(undefined),
+        scope: normalizeCoordinatorAutoCompactScope(undefined),
+      };
     }
   }
 
@@ -1272,33 +1286,49 @@ export class CoordinatorFailoverManager {
     }
   }
 
-  private extractCompletedCompactionKey(
+  private extractCurrentTurnCompaction(
     page: TimelinePageLike | null | undefined,
     turnId: string | null,
-  ): string | null {
+  ): { status: "loading" | "completed"; key: string } | null {
     if (!page || !Array.isArray(page.entries)) return null;
     for (let i = page.entries.length - 1; i >= 0; i -= 1) {
       const entry = page.entries[i] as TimelineEntryLike & {
         id?: unknown;
         seq?: unknown;
       };
+      if (
+        turnId &&
+        typeof entry?.turnId === "string" &&
+        entry.turnId.trim() &&
+        entry.turnId.trim() !== turnId
+      ) {
+        break;
+      }
       const item = entry?.item as
         { type?: unknown; status?: unknown } | undefined;
-      if (item?.type === "compaction" && item?.status === "completed") {
+      if (
+        item?.type === "compaction" &&
+        (item?.status === "loading" || item?.status === "completed")
+      ) {
+        let key: string;
         if (typeof entry.id === "string" && entry.id.trim()) {
-          return `id:${entry.id.trim()}`;
+          key = `id:${entry.id.trim()}`;
+        } else if (
+          typeof entry.seq === "number" &&
+          Number.isFinite(entry.seq)
+        ) {
+          key = `seq:${entry.seq}`;
+        } else if (typeof entry.turnId === "string" && entry.turnId.trim()) {
+          key = `turn:${entry.turnId.trim()}`;
+        } else {
+          key = `turn:${turnId ?? i}`;
         }
-        if (typeof entry.seq === "number" && Number.isFinite(entry.seq)) {
-          return `seq:${entry.seq}`;
-        }
-        if (typeof entry.turnId === "string" && entry.turnId.trim()) {
-          return `turn:${entry.turnId.trim()}`;
-        }
-        return `turn:${turnId ?? i}`;
+        return { status: item.status, key };
       }
-      // Stop once we cross back past the current turn boundary into an earlier
-      // prompt or assistant reply so an older compaction item is never re-matched.
-      if (item?.type === "user_message" || item?.type === "assistant_message") {
+      // `user_message` marks the start of the current turn (do NOT stop on
+      // `assistant_message` because mid-turn provider auto-compaction appears
+      // before the turn's final assistant reply).
+      if (item?.type === "user_message") {
         break;
       }
     }
@@ -1395,13 +1425,29 @@ export class CoordinatorFailoverManager {
     agentId: string;
     handle: ReturnType<PaseoApi["agents"]["ref"]>;
     snapshot: AgentSnapshotLike & {
+      cwd?: string;
       metadata?: Record<string, unknown>;
       archivedAt?: string | null;
       background?: boolean;
     };
+    paseo: PaseoApi;
+    treeKey: string;
+    turnId: string | null;
+    tailPage: TimelinePageLike | null;
     thresholdTokens: number;
+    scope: CoordinatorAutoCompactScope;
   }): Promise<boolean> {
-    const { agentId, handle, snapshot, thresholdTokens } = options;
+    const {
+      agentId,
+      handle,
+      snapshot,
+      paseo,
+      treeKey,
+      turnId,
+      thresholdTokens,
+      scope,
+    } = options;
+    let { tailPage } = options;
     if (thresholdTokens <= 0) return false;
 
     const nowMs = this.now();
@@ -1437,12 +1483,19 @@ export class CoordinatorFailoverManager {
       return false;
     }
 
+    // Yield to the provider's own built-in auto-compaction whenever the
+    // configured watermark sits inside the model's upper 15% safety headroom.
     if (
       typeof maxTokens === "number" &&
       Number.isFinite(maxTokens) &&
       maxTokens > 0 &&
-      thresholdTokens >= maxTokens * 0.95
+      thresholdTokens >= maxTokens * AUTO_COMPACT_NATIVE_YIELD_RATIO
     ) {
+      return false;
+    }
+
+    const normalizedProvider = normalizeProviderId(snapshot.provider);
+    if (scope === "antigravity" && normalizedProvider !== "antigravity") {
       return false;
     }
 
@@ -1477,6 +1530,44 @@ export class CoordinatorFailoverManager {
       ) {
         return false;
       }
+    }
+
+    // Pre-flight idempotency check: inspect the current turn's tail timeline
+    // right before sending `/compact`. If the provider is already compacting or
+    // just ran built-in mid-turn auto-compaction during this turn, never double-
+    // compact—just reinforce Team context if it completed.
+    if (!tailPage) {
+      tailPage = (await handle.timeline
+        ?.refetch?.({ direction: "tail", limit: 12 })
+        .catch(() => null)) as TimelinePageLike | null;
+    }
+    const currentTurnCompaction = this.extractCurrentTurnCompaction(
+      tailPage,
+      turnId,
+    );
+    if (currentTurnCompaction) {
+      if (currentTurnCompaction.status === "loading") {
+        return false;
+      }
+      const alreadyHandled =
+        this.lastHandledCompactionKey.get(agentId) ===
+        currentTurnCompaction.key;
+      this.lastHandledCompactionKey.set(agentId, currentTurnCompaction.key);
+      this.lastObservedContextTokens.delete(agentId);
+      this.autoCompactTrackers.set(agentId, {
+        awaitingPostCompactTurn: true,
+        lastCompactAt: nowMs,
+      });
+      if (!alreadyHandled) {
+        await this.reinforceTeamContextAfterCompactionLocked({
+          agentId,
+          handle,
+          snapshot,
+          paseo,
+          treeKey,
+        });
+      }
+      return true;
     }
 
     const pending: PendingAutoCompactState = {
@@ -1965,7 +2056,8 @@ export class CoordinatorFailoverManager {
     }
 
     const failoverCfg = this.readFailoverConfig();
-    const autoCompactThreshold = this.readAutoCompactTokens();
+    const { thresholdTokens: autoCompactThreshold, scope: autoCompactScope } =
+      this.readAutoCompactConfig();
 
     let tailPage: TimelinePageLike | null = null;
     if (outcome.kind === "completed") {
@@ -1985,15 +2077,12 @@ export class CoordinatorFailoverManager {
         tailPage = (await handle.timeline
           ?.refetch?.({ direction: "tail", limit: 12 })
           .catch(() => null)) as TimelinePageLike | null;
-        const candidateKey = this.extractCompletedCompactionKey(
-          tailPage,
-          turnId,
-        );
+        const found = this.extractCurrentTurnCompaction(tailPage, turnId);
         if (
-          candidateKey &&
-          this.lastHandledCompactionKey.get(agent.id) !== candidateKey
+          found?.status === "completed" &&
+          this.lastHandledCompactionKey.get(agent.id) !== found.key
         ) {
-          timelineCompactionKey = candidateKey;
+          timelineCompactionKey = found.key;
         }
       }
 
@@ -2030,7 +2119,12 @@ export class CoordinatorFailoverManager {
             agentId: agent.id,
             handle,
             snapshot,
+            paseo,
+            treeKey,
+            turnId,
+            tailPage,
             thresholdTokens: autoCompactThreshold,
+            scope: autoCompactScope,
           });
         if (triggeredCompact) return;
       }

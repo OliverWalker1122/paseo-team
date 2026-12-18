@@ -33,6 +33,8 @@ export interface CoordinatorFailoverConfig {
   continuePrompt?: string;
 }
 
+export type CoordinatorAutoCompactScope = "antigravity" | "all";
+
 export interface PaseoTeamConfig {
   schemaVersion: 5;
   teams: Record<string, TeamPreset>;
@@ -40,12 +42,21 @@ export interface PaseoTeamConfig {
   projects: Record<string, string>;
   coordinatorFailover?: CoordinatorFailoverConfig;
   coordinatorAutoCompactTokens?: number;
+  coordinatorAutoCompactScope?: CoordinatorAutoCompactScope;
 }
 
 export const DEFAULT_MAX_HANDOFFS = 3;
 export const DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS = 300_000;
 export const MIN_COORDINATOR_AUTO_COMPACT_TOKENS = 80_000;
 export const MAX_COORDINATOR_AUTO_COMPACT_TOKENS = 1_000_000;
+export const DEFAULT_COORDINATOR_AUTO_COMPACT_SCOPE: CoordinatorAutoCompactScope =
+  "antigravity";
+
+export function normalizeCoordinatorAutoCompactScope(
+  raw: unknown,
+): CoordinatorAutoCompactScope {
+  return raw === "all" ? "all" : DEFAULT_COORDINATOR_AUTO_COMPACT_SCOPE;
+}
 
 export function normalizeCoordinatorAutoCompactTokens(raw: unknown): number {
   if (raw === 0) return 0;
@@ -271,6 +282,7 @@ export function createEmptyConfig(): PaseoTeamConfig {
     projects: {},
     coordinatorFailover: defaultCoordinatorFailover(),
     coordinatorAutoCompactTokens: DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS,
+    coordinatorAutoCompactScope: DEFAULT_COORDINATOR_AUTO_COMPACT_SCOPE,
   };
 }
 
@@ -377,6 +389,9 @@ export function migrateConfig(raw: unknown): PaseoTeamConfig {
     coordinatorFailover: normalizeCoordinatorFailover(obj.coordinatorFailover),
     coordinatorAutoCompactTokens: normalizeCoordinatorAutoCompactTokens(
       obj.coordinatorAutoCompactTokens,
+    ),
+    coordinatorAutoCompactScope: normalizeCoordinatorAutoCompactScope(
+      obj.coordinatorAutoCompactScope,
     ),
   };
 }

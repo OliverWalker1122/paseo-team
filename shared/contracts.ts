@@ -94,6 +94,8 @@ export const CoordinatorFailoverConfigSchema = z.object({
   continuePrompt: z.string().optional(),
 });
 
+export const CoordinatorAutoCompactScopeSchema = z.enum(["antigravity", "all"]);
+
 export const PaseoTeamConfigSchema = z.object({
   schemaVersion: z.literal(5),
   teams: z.record(z.string(), TeamPresetSchema),
@@ -106,6 +108,7 @@ export const PaseoTeamConfigSchema = z.object({
     .min(0)
     .max(1_000_000)
     .optional(),
+  coordinatorAutoCompactScope: CoordinatorAutoCompactScopeSchema.optional(),
 });
 
 export const ProviderThinkingChoiceSchema = z.object({

@@ -3622,8 +3622,9 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
   );
   assert.equal(env.sentMessages.length, 2);
 
-  // 7. Codex (`gpt-6.2-sol`, 500k window) DOES trigger `/compact` at 300k;
-  //    however waitingOn > 0 defers `/compact` so Paseo does not coalesce queued notifications ahead of it!
+  // 7. Default scope ("antigravity") does NOT trigger `/compact` on Codex (avoids overlapping Codex native config),
+  //    while switching scope to "all" enables Codex/Claude/capability-probed providers.
+  //    Even with scope="all", waitingOn > 0 defers `/compact` so Paseo never coalesces queued notifications ahead of it!
   env.agents.set("coord-codex", {
     id: "coord-codex",
     workspaceId: "wks_ac",
@@ -3632,7 +3633,7 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
     model: "gpt-6.2-sol",
     status: "idle",
     title: "Codex coord",
-    waitingOn: 1,
+    waitingOn: 0,
     metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
     lastUsage: {
       outputTokens: 500,
@@ -3640,6 +3641,31 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
       contextWindowMaxTokens: 500_000,
     },
   });
+  await manager.onTurnEnded(
+    makeTurn("coord-codex", "codex", "tc-default-scope"),
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+
+  // Switch scope to "all": now waitingOn=1 still defers, waitingOn=0 triggers `/compact`
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 300_000,
+    coordinatorAutoCompactScope: "all",
+  });
+  env.agents.get("coord-codex")!.waitingOn = 1;
   await manager.onTurnEnded(makeTurn("coord-codex", "codex", "tc0"), env.paseo);
   assert.equal(env.sentMessages.length, 2);
 
@@ -3912,4 +3938,136 @@ test("CoordinatorFailoverManager auto-compacts Antigravity/Claude coordinators a
     manager.consumePostCompactSystemNote("coord-manual") ?? "",
     /\[Team Post-Compact Context Refresh\]/,
   );
+
+  // 11. Pre-flight anti-collision guards against provider built-in auto-compaction:
+  //     (a) Mid-turn provider auto-compaction (outputTokens > 0, peak usage >= 300k,
+  //         timeline has `compaction: completed` BEFORE final `assistant_message`) ->
+  //         MUST NOT send duplicate `/compact`, and MUST still reload + re-inject Team context!
+  //     (b) Active `compaction: loading` -> MUST abort `/compact`!
+  //     (c) 85% native-ceiling yield: 220k threshold on 258.4k model (>= 85%) yields to provider native compact!
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 300_000,
+    coordinatorAutoCompactScope: "all",
+  });
+
+  const sentBeforePreflight = env.sentMessages.length;
+  env.agents.set("coord-midturn", {
+    id: "coord-midturn",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Midturn native compact",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 450,
+      contextWindowUsedTokens: 315_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.timelines.set("coord-midturn", [
+    { turnId: "t-mid", item: { type: "user_message", text: "Continue task" } },
+    {
+      turnId: "t-mid",
+      item: {
+        type: "compaction",
+        status: "completed",
+        trigger: "auto",
+        preTokens: 315_000,
+      },
+    },
+    {
+      turnId: "t-mid",
+      item: { type: "assistant_message", text: "Finished step." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    makeTurn("coord-midturn", "antigravity", "t-mid"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, sentBeforePreflight);
+  assert.ok(reloadedIds.includes("coord-midturn"));
+  assert.match(
+    manager.consumePostCompactSystemNote("coord-midturn") ?? "",
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+
+  // Active `compaction: loading` aborts `/compact`
+  env.agents.set("coord-loading", {
+    id: "coord-loading",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Loading compact",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 300,
+      contextWindowUsedTokens: 315_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.timelines.set("coord-loading", [
+    { turnId: "t-load", item: { type: "user_message", text: "Continue" } },
+    { turnId: "t-load", item: { type: "compaction", status: "loading" } },
+  ]);
+  await manager.onTurnEnded(
+    makeTurn("coord-loading", "antigravity", "t-load"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, sentBeforePreflight);
+
+  // 85% native-ceiling yield: 220k >= 258.4k * 0.85 (219.64k) -> yields to Codex native auto-compact
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 220_000,
+    coordinatorAutoCompactScope: "all",
+  });
+  env.agents.set("coord-astra", {
+    id: "coord-astra",
+    workspaceId: "wks_ac",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Astra 258k",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 300,
+      contextWindowUsedTokens: 230_000,
+      contextWindowMaxTokens: 258_400,
+    },
+  });
+  await manager.onTurnEnded(
+    makeTurn("coord-astra", "codex", "t-astra-yield"),
+    capPaseo,
+  );
+  assert.equal(env.sentMessages.length, sentBeforePreflight);
 });

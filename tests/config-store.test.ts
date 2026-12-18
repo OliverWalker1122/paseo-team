@@ -12,12 +12,14 @@ import test from "node:test";
 import { FocusSchema, TeamPresetSchema } from "../shared/contracts.ts";
 import {
   AUTO_MODEL,
+  DEFAULT_COORDINATOR_AUTO_COMPACT_SCOPE,
   DEFAULT_COORDINATOR_AUTO_COMPACT_TOKENS,
   configRevision,
   createEmptyConfig,
   defaultConfigPath,
   loadConfig,
   migrateConfig,
+  normalizeCoordinatorAutoCompactScope,
   normalizeCoordinatorAutoCompactTokens,
   normalizeRoleSpec,
   resolveEffectiveTeam,
@@ -436,7 +438,17 @@ test("coordinatorAutoCompactTokens defaults to 300k, allows 0 to disable, clamps
   const custom = migrateConfig({
     ...createEmptyConfig(),
     coordinatorAutoCompactTokens: 250_000,
+    coordinatorAutoCompactScope: "all",
   });
   saveConfig(custom, file);
-  assert.equal(loadConfig(file).config.coordinatorAutoCompactTokens, 250_000);
+  const loadedCustom = loadConfig(file).config;
+  assert.equal(loadedCustom.coordinatorAutoCompactTokens, 250_000);
+  assert.equal(loadedCustom.coordinatorAutoCompactScope, "all");
+  assert.equal(
+    createEmptyConfig().coordinatorAutoCompactScope,
+    DEFAULT_COORDINATOR_AUTO_COMPACT_SCOPE,
+  );
+  assert.equal(normalizeCoordinatorAutoCompactScope(undefined), "antigravity");
+  assert.equal(normalizeCoordinatorAutoCompactScope("invalid"), "antigravity");
+  assert.equal(normalizeCoordinatorAutoCompactScope("all"), "all");
 });
