@@ -219,10 +219,10 @@ test("coordinator guide and kickoff prompt include user-language rule, anti-bloa
     guide,
     /Right-sized collaboration & context hygiene[\s\S]*role="expert"[\s\S]*disjoint editable files[\s\S]*parallel Developers[\s\S]*start a fresh session[\s\S]*name concrete features or steps to the user[\s\S]*Ask the user before expanding into time-consuming or out-of-scope work/,
   );
-  // 3. Review briefs, balanced adjudication, and R2 reviewer reuse
+  // 3. Blind review briefs (R1 & R2), balanced adjudication, and R2 reviewer reuse
   assert.match(
     guide,
-    /Independent review & pragmatic convergence[\s\S]*original request[\s\S]*not a complete list[\s\S]*challenge the direction[\s\S]*verify fixes independently/,
+    /Independent review & pragmatic convergence[\s\S]*blind to your own framing in both R1 and R2[\s\S]*original request[\s\S]*Do NOT supply checklists of suspected risks[\s\S]*challenge the direction[\s\S]*verify adopted fixes[\s\S]*independently/,
   );
   assert.match(
     guide,
@@ -359,7 +359,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   assert.match(planPrompt, /R2/);
   assert.match(
     planPrompt,
-    /Coordinator hints are leads, not limits[\s\S]*where existing code applies/,
+    /Cold-read independence[\s\S]*never as your review scope or output outline[\s\S]*where existing code applies/,
   );
 
   const codePrompt = buildReviewerPrompt({ stage: "code" });
@@ -369,7 +369,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   );
   assert.match(
     codePrompt,
-    /relevant installed domain or project skills[\s\S]*Coordinator hints are leads, not limits[\s\S]*claims to verify[\s\S]*In Round 2 \(R2\)/,
+    /relevant installed domain or project skills[\s\S]*Cold-read independence[\s\S]*claims to verify[\s\S]*never as your review scope or output outline[\s\S]*In Round 2 \(R2\)/,
   );
 
   for (const prompt of [planPrompt, codePrompt]) {
@@ -880,4 +880,47 @@ test("plan review, expert, and coordinator prompts balance risk reduction agains
     planReviewer,
     /including unintended impact on existing paths[\s\S]*optional narrower alternatives to a sound plan in `advice:`/,
   );
+});
+
+test("plan and code review prompts enforce blind unprimed reviews in both R1 and R2", () => {
+  const protocol = buildCoordinatorProtocol();
+  assert.match(
+    protocol,
+    /keep plan and code review briefs blind to your own framing in both R1 and R2/i,
+  );
+  assert.match(
+    protocol,
+    /Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer\/Expert rationalizations/,
+  );
+  assert.match(
+    protocol,
+    /hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps/,
+  );
+  assert.match(protocol, /plus adopted R1 `blocking:` rulings in R2/);
+  assert.doesNotMatch(
+    protocol,
+    /Label suspected risks as|what Developer\/Expert claims to have done/i,
+  );
+
+  const planReviewer = buildReviewerPrompt({ stage: "plan" });
+  assert.match(
+    planReviewer,
+    /Cold-read independence[\s\S]*core assumptions[\s\S]*first principles[\s\S]*never as your review scope or output outline/,
+  );
+  assert.match(
+    planReviewer,
+    /In Round 2 \(R2\), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the full revision for any newly introduced flaws/,
+  );
+  assert.doesNotMatch(planReviewer, /Coordinator hints are leads/i);
+
+  const codeReviewer = buildReviewerPrompt({ stage: "code" });
+  assert.match(
+    codeReviewer,
+    /Cold-read independence[\s\S]*actual diff and surrounding code[\s\S]*rationalizations[\s\S]*never as your review scope or output outline/,
+  );
+  assert.match(
+    codeReviewer,
+    /In Round 2 \(R2\), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the updated diff for regressions or new defects on affected paths/,
+  );
+  assert.doesNotMatch(codeReviewer, /Coordinator hints are leads/i);
 });
