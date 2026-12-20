@@ -956,3 +956,38 @@ test("buildBridgedSubagentResultPrompt includes timeout and urgent flush reason 
     /Immediate flush triggered by failure or blocker\. Other preserved subagents still running: `rev-2`/,
   );
 });
+
+test("coordinator protocol and post-compact refresh forbid in-turn timers and steer periodic checks to create_heartbeat", () => {
+  const agyProtocol = buildCoordinatorProtocol({ provider: "antigravity" });
+  assert.match(
+    agyProtocol,
+    /without polling or setting in-turn `schedule` timers \(one-shot timers keep the turn open and delay callbacks; use `mcp_paseo_create_heartbeat` for periodic checks\)/,
+  );
+  assert.doesNotMatch(agyProtocol, CJK_PATTERN);
+
+  const claudeProtocol = buildCoordinatorProtocol({ provider: "claude" });
+  assert.match(
+    claudeProtocol,
+    /without polling or setting in-turn timers \(use `mcp__paseo__create_heartbeat` for periodic checks\)/,
+  );
+  assert.doesNotMatch(claudeProtocol, /`schedule` timers/);
+
+  const agyRefresh = buildPostCompactTeamRefreshNote({
+    provider: "antigravity",
+    preservedSubagents: [],
+  });
+  assert.match(
+    agyRefresh,
+    /without polling or setting in-turn `schedule` timers \(use `mcp_paseo_create_heartbeat` for periodic checks\)/,
+  );
+  assert.doesNotMatch(agyRefresh, CJK_PATTERN);
+
+  const codexRefresh = buildPostCompactTeamRefreshNote({
+    provider: "codex",
+    preservedSubagents: [],
+  });
+  assert.match(
+    codexRefresh,
+    /without polling or setting in-turn timers \(use `mcp__paseo__create_heartbeat` for periodic checks\)/,
+  );
+});

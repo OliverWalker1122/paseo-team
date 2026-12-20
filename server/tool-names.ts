@@ -5,7 +5,8 @@ export type PaseoTeamToolLeaf =
   | "respond_to_permission"
   | "get_agent_activity"
   | "create_agent"
-  | "send_agent_prompt";
+  | "send_agent_prompt"
+  | "create_heartbeat";
 
 export function normalizeProviderId(provider?: string | null): string {
   if (!provider) return "";

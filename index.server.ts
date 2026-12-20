@@ -1162,6 +1162,7 @@ export default function contribute(
               agent.id,
               notice,
               `paseo-team:${questionKey}`,
+              coordSnap.provider,
             );
             notifiedPermissions.add(questionKey);
             if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
@@ -1496,6 +1497,7 @@ export default function contribute(
                       agent.id,
                       notice,
                       `paseo-team:permission:${permKey}`,
+                      coordSnap.provider,
                     )
                     .catch(() => {});
                 })();

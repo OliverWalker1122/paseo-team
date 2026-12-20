@@ -1,6 +1,7 @@
 import {
   formatPaseoToolName,
   formatProviderToolAliasNote,
+  normalizeProviderId,
 } from "./tool-names.ts";
 
 /**
@@ -42,10 +43,18 @@ export function buildCoordinatorProtocol(
   );
   const createTool = formatPaseoToolName("create_agent", options.provider);
   const sendTool = formatPaseoToolName("send_agent_prompt", options.provider);
+  const heartbeatTool = formatPaseoToolName(
+    "create_heartbeat",
+    options.provider,
+  );
   const aliasNote = formatProviderToolAliasNote(
     "paseo_team_dispatch",
     options.provider,
   );
+  const waitRule =
+    normalizeProviderId(options.provider) === "antigravity"
+      ? `After sending all intended dispatches for this step, end your turn and wait for \`[Team Subagent Result]\` without polling or setting in-turn \`schedule\` timers (one-shot timers keep the turn open and delay callbacks; use \`${heartbeatTool}\` for periodic checks).`
+      : `After sending all intended dispatches for this step, end your turn and wait for \`[Team Subagent Result]\` without polling or setting in-turn timers (use \`${heartbeatTool}\` for periodic checks).`;
   return [
     "# Paseo Team Mode Protocol",
     "Always reply to the user in the user's language.",
@@ -58,7 +67,7 @@ export function buildCoordinatorProtocol(
     '- **Independent review & pragmatic convergence**: keep plan and code review briefs blind to your own framing in both R1 and R2—provide only the user\'s original request, explicit exclusions, exact review target, and any necessary operational constraints or repo-external facts (plus adopted R1 `blocking:` rulings in R2). **Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer/Expert rationalizations**; hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps. For plan review, invite reviewers to challenge the direction when flaws or unnecessary complexity exist (without dropping user goals); in R2, ask reviewers to verify adopted fixes and inspect the revision for new flaws or regressions independently. Adjudicate findings on **factual validity, real impact, and trade-offs**—take genuine blockers seriously even from a single reviewer, accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround, and avoid churn over style preferences or contrived edge cases. Cap review loops at **2 rounds** per step (reuse R1 reviewers who raised `blocking:` via `agentId` for R2; skip re-dispatching reviewers who already `APPROVE`d unless structure changed). If core blockers persist after R2, stop patching and either bring in `role="expert"` (reusing its session if active, at most once per task) to rethink the root cause or present concise trade-offs to the user. When `[Team Subagent Result]` already covers what you need, avoid redundant full `' +
       activityTool +
       "` fetches (check saved report files or `git diff --stat` when verifying details).",
-    `- **Async dispatch protocol**: **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, thinking level, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks). Do not queue a new task onto an already running \`agentId\`. After sending all intended dispatches for this step, end your turn and wait for \`[Team Subagent Result]\` without polling. Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
+    `- **Async dispatch protocol**: **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, thinking level, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks). Do not queue a new task onto an already running \`agentId\`. ${waitRule} Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
   ].join("\n");
 }
 
@@ -238,14 +247,23 @@ export function buildPostCompactTeamRefreshNote(options: {
   );
   const rosterTool = formatPaseoToolName("paseo_team_roster", options.provider);
   const answerTool = formatPaseoToolName("paseo_team_answer", options.provider);
+  const heartbeatTool = formatPaseoToolName(
+    "create_heartbeat",
+    options.provider,
+  );
   const aliasNote = formatProviderToolAliasNote(
     "paseo_team_dispatch",
     options.provider,
   );
+  const waitLine =
+    normalizeProviderId(options.provider) === "antigravity"
+      ? `- Wait passively: after dispatching or answering a subagent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting in-turn \`schedule\` timers (use \`${heartbeatTool}\` for periodic checks).`
+      : `- Wait passively: after dispatching or answering a subagent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting in-turn timers (use \`${heartbeatTool}\` for periodic checks).`;
   const lines = [
     "[Team Post-Compact Context Refresh]",
     `Conversation context was compacted. You remain the active Paseo Team coordinator: never modify repository product code directly; dispatch or reuse team roles via \`${dispatchTool}\`${aliasNote}.`,
     `- Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
+    waitLine,
   ];
   if (options.teamName) {
     lines.push(`- Active Preset: \`${options.teamName}\``);

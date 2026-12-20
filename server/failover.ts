@@ -53,6 +53,7 @@ import {
 } from "./delivery.ts";
 import {
   collectGroupCoordinatorIds,
+  coordinatorCallbackBehavior,
   fetchLiveAgentMap,
   hasActiveTurn,
   hasSameTreeParent,
@@ -926,6 +927,7 @@ export class CoordinatorFailoverManager {
     sourceAgentId: string,
     prompt: string,
     messageId: string,
+    targetProvider?: string,
   ): Promise<void> {
     const handle = paseo.agents.ref(targetCoordinatorId);
     let refreshNote: string | null = null;
@@ -939,7 +941,16 @@ export class CoordinatorFailoverManager {
       );
     }
     const promptToSend = refreshNote ? `${refreshNote}\n\n${prompt}` : prompt;
-    if (await sendFromAgent(handle, promptToSend, sourceAgentId, messageId)) {
+    const behavior = coordinatorCallbackBehavior(targetProvider);
+    if (
+      await sendFromAgent(
+        handle,
+        promptToSend,
+        sourceAgentId,
+        messageId,
+        behavior,
+      )
+    ) {
       if (refreshNote) {
         this.pendingDeliveryContextRefreshes.delete(targetCoordinatorId);
       }
@@ -1010,6 +1021,7 @@ export class CoordinatorFailoverManager {
           promptToSend,
           rec.sourceAgentId,
           rec.messageId,
+          coordinatorCallbackBehavior(live.provider),
         );
         if (!sent) return;
         if (refreshNote) {
@@ -2904,6 +2916,7 @@ export class CoordinatorFailoverManager {
           agent.id,
           notice,
           `paseo-team:waiting:${agent.id}:${turnId ?? this.now()}`,
+          activeCoordSnap.provider,
         ).catch(() => {});
       }
       return true;
@@ -3290,6 +3303,7 @@ export class CoordinatorFailoverManager {
           agentId,
           notice,
           `paseo-team:swapped:${agentId}:${newSubId}`,
+          activeCoordSnap.provider,
         ).catch(() => {});
       }
 

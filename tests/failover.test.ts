@@ -1609,7 +1609,7 @@ test("Boundary 2 (C1 first, then in-flight R1 on same provider): R1_backup attac
   assert.equal(env.sentMessages[0].agentId, c2Id);
   assert.match(env.sentMessages[0].text, /\[Team Auto Backup Switch\]/);
   assert.equal(env.sentMessages[0].options.sourceAgentId, "r1");
-  assert.equal(env.sentMessages[0].options.activeTurnBehavior, "queue");
+  assert.equal(env.sentMessages[0].options.activeTurnBehavior, "steer");
   assert.doesNotMatch(env.sentMessages[0].text, /5-hour limit/);
 });
 
@@ -5411,4 +5411,127 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full bloc
     /\[All Blocking Items \(Partial — read full report file for remaining details\)\]/,
   );
   assert.match(hugeFormatted.summary, /### B6\. Blocker 6/);
+});
+
+test("bridged subagent results use steer for Antigravity coordinators and queue for non-Antigravity coordinators", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-agy", {
+    id: "coord-agy",
+    workspaceId: "wks_agy",
+    parentAgentId: null,
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Antigravity Coordinator",
+    status: "running",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("dev-agy", {
+    id: "dev-agy",
+    workspaceId: "wks_agy",
+    parentAgentId: "coord-agy",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-agy",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-agy", [
+    { item: { type: "assistant_message", text: "Implemented v0.6 cleanly." } },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-agy",
+        workspaceId: "wks_agy",
+        parentAgentId: "coord-agy",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "dev-turn-agy",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].agentId, "coord-agy");
+  assert.equal(env.sentMessages[0].options.sourceAgentId, "dev-agy");
+  assert.equal(env.sentMessages[0].options.activeTurnBehavior, "steer");
+  assert.match(env.sentMessages[0].text, /\[Team Subagent Result\]/);
+
+  env.agents.set("coord-claude", {
+    id: "coord-claude",
+    workspaceId: "wks_claude",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Claude Coordinator",
+    status: "running",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("dev-claude", {
+    id: "dev-claude",
+    workspaceId: "wks_claude",
+    parentAgentId: "coord-claude",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-claude",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-claude", [
+    { item: { type: "assistant_message", text: "Done on claude team." } },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-claude",
+        workspaceId: "wks_claude",
+        parentAgentId: "coord-claude",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "dev-turn-claude",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.sentMessages.length, 2);
+  assert.equal(env.sentMessages[1].agentId, "coord-claude");
+  assert.equal(env.sentMessages[1].options.sourceAgentId, "dev-claude");
+  assert.equal(env.sentMessages[1].options.activeTurnBehavior, "queue");
 });

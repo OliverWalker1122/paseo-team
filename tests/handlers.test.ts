@@ -15,6 +15,7 @@ import {
   buildConversationGraph,
   buildConversationGraphFromMap,
   buildQuestionAnswersPayload,
+  coordinatorCallbackBehavior,
   createRosterTool,
   createTeamAnswerTool,
   createTeamDispatchTool,
@@ -2502,6 +2503,83 @@ test("real SDK rejects anonymous queue and adapts agent queue to legacy host cap
   );
   assert.equal(sent.length, 2);
   assert.equal(sent[1].options.sourceAgentId, "dev");
+
+  // Antigravity coordinator callbacks steer deferred wait turns; non-Antigravity stay queued.
+  assert.equal(coordinatorCallbackBehavior("antigravity"), "steer");
+  assert.equal(
+    coordinatorCallbackBehavior("antigravity/gemini-4-neon"),
+    "steer",
+  );
+  assert.equal(coordinatorCallbackBehavior("claude"), "queue");
+  assert.equal(coordinatorCallbackBehavior("codex/gpt-6"), "queue");
+  assert.equal(coordinatorCallbackBehavior(undefined), "queue");
+
+  const steerModern: SentMessage[] = [];
+  assert.equal(
+    await sendFromAgent(
+      offlineClient(steerModern).agents.ref("coord"),
+      "question",
+      "dev",
+      "msg-steer-1",
+      "steer",
+    ),
+    true,
+  );
+  assert.equal(steerModern[0].options.sourceAgentId, "dev");
+  assert.equal(steerModern[0].options.activeTurnBehavior, "steer");
+
+  // Legacy hosts without agentActiveTurnBehaviors fall back cleanly from steer to queue.
+  const steerLegacyBehaviors: SentMessage[] = [];
+  assert.equal(
+    await sendFromAgent(
+      offlineClient(steerLegacyBehaviors, { behaviors: false }).agents.ref(
+        "coord",
+      ),
+      "question",
+      "dev",
+      "msg-steer-2",
+      "steer",
+    ),
+    true,
+  );
+  assert.equal(steerLegacyBehaviors[0].options.sourceAgentId, "dev");
+  assert.equal(steerLegacyBehaviors[0].options.activeTurnBehavior, undefined);
+
+  // Legacy hosts without provenance fall back cleanly from steer to idle check + plain send.
+  const steerLegacyProv: SentMessage[] = [];
+  const legacyAgents = new Map<string, Record<string, unknown>>([
+    ["coord-busy", { id: "coord-busy", status: "running" }],
+    ["coord-idle", { id: "coord-idle", status: "idle" }],
+  ]);
+  const legacyClient = offlineClient(steerLegacyProv, {
+    provenance: false,
+    behaviors: false,
+    agents: legacyAgents,
+  });
+  assert.equal(
+    await sendFromAgent(
+      legacyClient.agents.ref("coord-busy"),
+      "q",
+      "dev",
+      "msg-steer-3",
+      "steer",
+    ),
+    false,
+  );
+  assert.equal(steerLegacyProv.length, 0);
+  assert.equal(
+    await sendFromAgent(
+      legacyClient.agents.ref("coord-idle"),
+      "q",
+      "dev",
+      "msg-steer-4",
+      "steer",
+    ),
+    true,
+  );
+  assert.equal(steerLegacyProv.length, 1);
+  assert.equal(steerLegacyProv[0].options.sourceAgentId, undefined);
+  assert.equal(steerLegacyProv[0].options.activeTurnBehavior, undefined);
 });
 
 test("devops role is optional for startup, falls back cleanly to developer when unset, uses dedicated spec when set, and renders bilingual graph labels", async (t) => {

@@ -1201,7 +1201,7 @@ test("Team subagents are auto-denied stray Paseo management tools and trigger co
   assert.equal(h.sentMessages[0].agentId, "coord-main");
   assert.match(h.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
   assert.equal(h.sentMessages[0].options.sourceAgentId, "sub-stuck");
-  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "queue");
+  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "steer");
   assert.match(h.sentMessages[0].text, /sub-stuck/);
   assert.match(h.sentMessages[0].text, /bash/);
 
@@ -1316,7 +1316,7 @@ test("subagent question events route to active coordinator and scoped respond_to
   assert.equal(h.sentMessages[0].agentId, "coord-q");
   assert.match(h.sentMessages[0].text, /\[Team Subagent Question\]/);
   assert.equal(h.sentMessages[0].options.sourceAgentId, "dev-q");
-  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "queue");
+  assert.equal(h.sentMessages[0].options.activeTurnBehavior, "steer");
   assert.match(h.sentMessages[0].text, /perm-q-1/);
   assert.match(h.sentMessages[0].text, /mcp_paseo_paseo_team_answer/);
   assert.match(h.sentMessages[0].text, /answers: \["<answer for question 1>"/);

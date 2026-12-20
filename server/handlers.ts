@@ -940,26 +940,50 @@ export function hasActiveTurn(agent: {
   );
 }
 
-// Only this SDK preflight failure guarantees that no request reached the host.
+const LEGACY_PROVENANCE_ERROR =
+  "Update the Paseo host to send messages with agent provenance.";
+const LEGACY_STEER_ERROR =
+  "Update the Paseo host to steer a running turn from an agent. Leave the behavior out to queue the message, or use interrupt.";
+
+/**
+ * Selects Paseo's active-turn behavior for subagent-to-coordinator callbacks.
+ * Antigravity ACP keeps a turn open (`deferTurnOnRunningTools`) while waiting on
+ * one-shot timers or background tools, and exposes `prompt.steer` strictly for
+ * waking that deferred idle-wait state (refusing mid-inference steers cleanly
+ * back to the queue without interrupting foreground work).
+ */
+export function coordinatorCallbackBehavior(
+  coordinatorProvider?: string | null,
+): "queue" | "steer" {
+  return normalizeProviderId(coordinatorProvider) === "antigravity"
+    ? "steer"
+    : "queue";
+}
+
+// Only these SDK preflight failures guarantee that no request reached the host.
 // Without provenance a plain send can steer a running turn, so defer when busy.
 export async function sendFromAgent(
   target: PaseoAgentHandle,
   text: string,
   sourceAgentId: string,
   messageId?: string,
+  activeTurnBehavior: "queue" | "steer" = "queue",
 ): Promise<boolean> {
   try {
     await target.send(text, {
       sourceAgentId,
-      activeTurnBehavior: "queue",
+      activeTurnBehavior,
       messageId,
     });
   } catch (err) {
     if (
-      !(err instanceof Error) ||
-      err.message !==
-        "Update the Paseo host to send messages with agent provenance."
-    )
+      activeTurnBehavior === "steer" &&
+      err instanceof Error &&
+      err.message === LEGACY_STEER_ERROR
+    ) {
+      return sendFromAgent(target, text, sourceAgentId, messageId, "queue");
+    }
+    if (!(err instanceof Error) || err.message !== LEGACY_PROVENANCE_ERROR)
       throw err;
     const live = (await target.refresh())?.agent;
     if (
@@ -1726,7 +1750,7 @@ export function createTeamDispatchTool(
               };
             }
             return {
-              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling.`,
+              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.`,
               structuredContent: {
                 agentId: targetId,
                 role: args.role,
@@ -1938,7 +1962,7 @@ export function createTeamDispatchTool(
               });
 
           return {
-            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling.`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.`,
             structuredContent: {
               agentId: createdHandle.id,
               workspaceId: targetWorkspaceId,
@@ -2515,7 +2539,7 @@ export function createTeamAnswerTool(
             text:
               behavior === "deny"
                 ? `Dismissed question \`${requestId}\` on \`${targetId}\`. End your turn or ask the user if a decision is still required.`
-                : `Answered question \`${requestId}\` on \`${targetId}\` and closed the question card. End your turn now and wait for the subagent's report without polling.`,
+                : `Answered question \`${requestId}\` on \`${targetId}\` and closed the question card. End your turn now and wait for the subagent's report without polling or setting timers.`,
             structuredContent: {
               agentId: targetId,
               requestId,
