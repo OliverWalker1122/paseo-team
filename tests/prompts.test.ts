@@ -924,3 +924,35 @@ test("plan and code review prompts enforce blind unprimed reviews in both R1 and
   );
   assert.doesNotMatch(codeReviewer, /Coordinator hints are leads/i);
 });
+
+test("buildBridgedSubagentResultPrompt includes timeout and urgent flush reason hints when siblings remain in flight", () => {
+  const timedOut = buildBridgedSubagentResultPrompt({
+    childAgentId: "rev-1",
+    role: "code-reviewer",
+    title: "Code Review R1 #1",
+    outcomeKind: "completed",
+    summary: "Verdict: REQUEST_CHANGES | Blocking: 1",
+    remainingInFlightIds: ["rev-2", "rev-3"],
+    flushReason: "timeout",
+    coordinatorProvider: "antigravity",
+  });
+  assert.match(
+    timedOut,
+    /Wait timeout reached; flushing arrived result first\. Other preserved subagents still running: `rev-2`, `rev-3`/,
+  );
+
+  const urgent = buildBridgedSubagentResultPrompt({
+    childAgentId: "rev-1",
+    role: "code-reviewer",
+    title: "Code Review R1 #1",
+    outcomeKind: "failed",
+    summary: "Error: failed",
+    remainingInFlightIds: ["rev-2"],
+    flushReason: "urgent",
+    coordinatorProvider: "antigravity",
+  });
+  assert.match(
+    urgent,
+    /Immediate flush triggered by failure or blocker\. Other preserved subagents still running: `rev-2`/,
+  );
+});

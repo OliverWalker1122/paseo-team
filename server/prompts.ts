@@ -487,6 +487,7 @@ export function buildBridgedSubagentResultPrompt(options: {
   outcomeKind: "completed" | "failed" | "canceled";
   summary: string;
   remainingInFlightIds: string[];
+  flushReason?: "complete" | "urgent" | "timeout";
   extraHint?: string;
   coordinatorProvider?: string | null;
 }): string {
@@ -503,9 +504,15 @@ export function buildBridgedSubagentResultPrompt(options: {
 
   const isReviewer =
     options.role === "code-reviewer" || options.role === "plan-reviewer";
+  const reasonTag =
+    options.flushReason === "timeout"
+      ? "Wait timeout reached; flushing arrived result first. "
+      : options.flushReason === "urgent"
+        ? "Immediate flush triggered by failure or blocker. "
+        : "";
   const remainingLine =
     options.remainingInFlightIds.length > 0
-      ? `\nOther preserved subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")} (wait for them if needed before final adjudication).`
+      ? `\n${reasonTag}Other preserved subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")} (wait for them if needed before final adjudication).`
       : isReviewer && options.outcomeKind === "completed"
         ? "\nAll reviewers for this round have reported: adjudicate findings on factual validity and real impact, send rework for genuine blockers, and do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes."
         : "";

@@ -14,6 +14,7 @@ import { saveConfig } from "../server/config-store.ts";
 import {
   detectReplyVerdict,
   detectReplyVerdictMetadata,
+  extractBlockingBlocks,
   extractBlockingLines,
   formatSubagentDeliverySummary,
 } from "../server/delivery.ts";
@@ -34,6 +35,7 @@ import {
   COORDINATOR_COMPACT_TIMELINE_KIND,
   COORDINATOR_HANDOFF_TIMELINE_KIND,
   LEGACY_TEAM_WAVE_LABEL_KEY,
+  TEAM_ACTIVE_GROUP_METADATA_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
@@ -4458,4 +4460,955 @@ test("CoordinatorFailoverManager handles Antigravity /compact CHECKPOINT usage w
     env.appendedItems.some((e) => e.agentId === "coord-replied"),
     false,
   );
+});
+
+test("post-compact context refresh injects fresh subagent state into parallel batches and notifyCoordinator, and clears after normal coordinator turns", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-20T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    parallelWaitTimeoutMs: 30 * 60_000,
+  });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [
+          { model: "claude/claude-opus-5-5" },
+          { model: "codex/gpt-6.3-astra" },
+        ],
+        separatePlanReviewers: false,
+        planReviewers: [
+          { model: "claude/claude-opus-5-5" },
+          { model: "codex/gpt-6.3-astra" },
+        ],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+    coordinatorAutoCompactTokens: 400_000,
+    coordinatorAutoCompactScope: "all",
+  });
+
+  // 1. Parallel batch receives fresh [Team Post-Compact Context Refresh] immediately (no 30m delay / stale snapshot)
+  env.agents.set("coord-par", {
+    id: "coord-par",
+    workspaceId: "wks_p",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Parallel post-compact test",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    lastUsage: {
+      outputTokens: 4_000,
+      contextWindowUsedTokens: 405_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.agents.set("rev-1", {
+    id: "rev-1",
+    workspaceId: "wks_p",
+    parentAgentId: "coord-par",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "running",
+    title: "Code Reviewer #1",
+    labels: {
+      "paseo.parent-agent-id": "coord-par",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "cr-r1",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+  env.agents.set("rev-2", {
+    id: "rev-2",
+    workspaceId: "wks_p",
+    parentAgentId: "coord-par",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "running",
+    title: "Code Reviewer #2",
+    labels: {
+      "paseo.parent-agent-id": "coord-par",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "cr-r1",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  // Trigger manual `/compact` completion on coord-par
+  env.timelines.set("coord-par", [
+    { turnId: "t-c", item: { type: "user_message", text: "/compact" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-par",
+        workspaceId: "wks_p",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Parallel post-compact test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-c",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+
+  // Before reviewers finish, a new subagent is added and rev-1 becomes idle
+  env.agents.set("dev-added-later", {
+    id: "dev-added-later",
+    workspaceId: "wks_p",
+    parentAgentId: "coord-par",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "running",
+    title: "Dev spawned after compact",
+    labels: {
+      "paseo.parent-agent-id": "coord-par",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  env.agents.get("rev-1")!.status = "idle";
+  env.timelines.set("rev-1", [
+    {
+      turnId: "r1-t1",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-1",
+        workspaceId: "wks_p",
+        parentAgentId: "coord-par",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "r1-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  // Buffered waiting on rev-2
+  assert.equal(env.sentMessages.length, 0);
+
+  env.agents.get("rev-2")!.status = "idle";
+  env.timelines.set("rev-2", [
+    {
+      turnId: "r2-t1",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-2",
+        workspaceId: "wks_p",
+        parentAgentId: "coord-par",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "r2-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /^\[Team Post-Compact Context Refresh\]/,
+  );
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Team Parallel Results\] 2 subagent/,
+  );
+  assert.match(
+    env.sentMessages[0].text,
+    /`dev-added-later`/,
+    "Post-compact refresh must reflect fresh subagents at delivery time, not a stale snapshot",
+  );
+
+  // Subsequent single completion does NOT duplicate refresh
+  env.agents.get("dev-added-later")!.status = "idle";
+  env.timelines.set("dev-added-later", [
+    { turnId: "d-t1", item: { type: "assistant_message", text: "Done." } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-added-later",
+        workspaceId: "wks_p",
+        parentAgentId: "coord-par",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Dev spawned after compact",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "d-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.doesNotMatch(
+    env.sentMessages[1].text,
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+
+  // 2. notifyCoordinator (e.g. [Team Subagent Question]) consumes pending refresh immediately
+  env.timelines.set("coord-par", [
+    { turnId: "t-c2", item: { type: "user_message", text: "/compact" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-par",
+        workspaceId: "wks_p",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Parallel post-compact test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-c2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  await manager.notifyCoordinator(
+    env.paseo,
+    "coord-par",
+    "dev-added-later",
+    "[Team Subagent Question] dev-added-later asked a question",
+    "paseo-team:question:dev-added-later:q1",
+  );
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(
+    env.sentMessages[2].text,
+    /^\[Team Post-Compact Context Refresh\][\s\S]*\[Team Subagent Question\]/,
+  );
+
+  // 3. Normal non-compact coordinator turn clears pending delivery refresh so later deliveries stay clean
+  env.timelines.set("coord-par", [
+    { turnId: "t-c3", item: { type: "user_message", text: "/compact" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-par",
+        workspaceId: "wks_p",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Parallel post-compact test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-c3",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  env.agents.get("coord-par")!.lastUsage = {
+    outputTokens: 300,
+    contextWindowUsedTokens: 42_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  env.timelines.set("coord-par", [
+    { turnId: "t-human", item: { type: "user_message", text: "Status?" } },
+    {
+      turnId: "t-human",
+      item: { type: "assistant_message", text: "All good." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-par",
+        workspaceId: "wks_p",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Parallel post-compact test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-human",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  env.timelines.set("dev-added-later", [
+    {
+      turnId: "d-t2",
+      item: { type: "assistant_message", text: "Late report." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-added-later",
+        workspaceId: "wks_p",
+        parentAgentId: "coord-par",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Dev spawned after compact",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "d-t2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 4);
+  assert.doesNotMatch(
+    env.sentMessages[3].text,
+    /\[Team Post-Compact Context Refresh\]/,
+  );
+});
+
+test("provider switch and provider_switch timeline entries do not falsely trigger compaction detection", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-20T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({ now: () => nowMs });
+  t.after(() => manager.dispose());
+
+  const reloadedIds: string[] = [];
+  const basePaseo = env.paseo as unknown as {
+    agents: {
+      list: (...args: unknown[]) => Promise<unknown>;
+      ref: (id: string) => Record<string, unknown>;
+    };
+  };
+  const trackedPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const inner = basePaseo.agents.ref(id);
+        return {
+          ...inner,
+          async reload() {
+            reloadedIds.push(id);
+            return { agent: env.agents.get(id) };
+          },
+        };
+      },
+    },
+  } as never;
+
+  // Turn 1 on Codex at 160k tokens
+  env.agents.set("coord-switch", {
+    id: "coord-switch",
+    workspaceId: "wks_sw",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Switch test",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    runtimeInfo: { sessionId: "codex-sess-1" },
+    lastUsage: {
+      outputTokens: 600,
+      contextWindowUsedTokens: 160_000,
+      contextWindowMaxTokens: 258_400,
+    },
+  });
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-switch",
+        workspaceId: "wks_sw",
+        parentAgentId: null,
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Switch test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-codex-1",
+      outcome: { kind: "completed" },
+    },
+    trackedPaseo,
+  );
+  assert.equal(reloadedIds.length, 0);
+
+  // Turn 2 after switching Codex -> Antigravity drops to 88k tokens: MUST NOT trigger compaction
+  nowMs += 60_000;
+  const swAgent = env.agents.get("coord-switch")!;
+  swAgent.provider = "antigravity";
+  swAgent.model = "gemini-4-neon";
+  swAgent.runtimeInfo = { sessionId: "agy-sess-2" };
+  swAgent.lastUsage = {
+    outputTokens: 500,
+    contextWindowUsedTokens: 88_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-switch",
+        workspaceId: "wks_sw",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Switch test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-agy-2",
+      outcome: { kind: "completed" },
+    },
+    trackedPaseo,
+  );
+  assert.equal(reloadedIds.length, 0);
+  assert.equal(env.appendedItems.length, 0);
+  assert.equal(manager.consumePostCompactSystemNote("coord-switch"), null);
+
+  // Turn 3 grows to 180k on Antigravity, then Turn 4 has a timeline `provider_switch` dropping to 55k: MUST NOT trigger
+  swAgent.lastUsage = {
+    outputTokens: 500,
+    contextWindowUsedTokens: 180_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-switch",
+        workspaceId: "wks_sw",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Switch test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-agy-3",
+      outcome: { kind: "completed" },
+    },
+    trackedPaseo,
+  );
+  swAgent.lastUsage = {
+    outputTokens: 400,
+    contextWindowUsedTokens: 55_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  env.timelines.set("coord-switch", [
+    { turnId: null, item: { type: "provider_switch" } },
+    { turnId: "t-agy-4", item: { type: "user_message", text: "Continue" } },
+    { turnId: "t-agy-4", item: { type: "assistant_message", text: "OK" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-switch",
+        workspaceId: "wks_sw",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Switch test",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "t-agy-4",
+      outcome: { kind: "completed" },
+    },
+    trackedPaseo,
+  );
+  assert.equal(reloadedIds.length, 0);
+  assert.equal(env.appendedItems.length, 0);
+});
+
+test("provider cooldown clears immediately on early recovery with real output, but stays active on zero-output or quota turns", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-20T10:45:00.000Z");
+  const manager = new CoordinatorFailoverManager({ now: () => nowMs });
+  t.after(() => manager.dispose());
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: {
+      Default: {
+        developer: { model: "codex/gpt-6.3-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        separatePlanReviewers: false,
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    projects: {},
+    coordinatorFailover: { strategy: "wait_reset", fallbacks: [] },
+  });
+
+  env.agents.set("coord-cd", {
+    id: "coord-cd",
+    workspaceId: "wks_cd",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Cooldown test",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  env.agents.set("rev-claude", {
+    id: "rev-claude",
+    workspaceId: "wks_cd",
+    parentAgentId: "coord-cd",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "idle",
+    title: "Code Reviewer #1",
+    labels: {
+      "paseo.parent-agent-id": "coord-cd",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_SLOT_LABEL_KEY]: "0",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  // Subagent hits Claude 5h limit -> cooldown recorded
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-claude",
+        workspaceId: "wks_cd",
+        parentAgentId: "coord-cd",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t-limit",
+      outcome: {
+        kind: "failed",
+        error: { message: "You've hit your 5-hour limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getProviderCooldowns().has("claude"), true);
+
+  // Zero-output completed turn does NOT clear cooldown
+  env.agents.get("rev-claude")!.lastUsage = { outputTokens: 0 };
+  env.timelines.set("rev-claude", [
+    { turnId: "t-zero", item: { type: "assistant_message", text: "" } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-claude",
+        workspaceId: "wks_cd",
+        parentAgentId: "coord-cd",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t-zero",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getProviderCooldowns().has("claude"), true);
+
+  // Manual recovery succeeds with real output -> clears Claude cooldown immediately
+  manager.onTurnStarted("rev-claude");
+  env.agents.get("rev-claude")!.lastUsage = { outputTokens: 1_250 };
+  env.timelines.set("rev-claude", [
+    {
+      turnId: "t-ok",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-claude",
+        workspaceId: "wks_cd",
+        parentAgentId: "coord-cd",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "t-ok",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getProviderCooldowns().has("claude"), false);
+});
+
+test("reused subagents with activeGroup metadata fan in with newly created peers and isolate cleared groups", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-20T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    parallelWaitTimeoutMs: 30 * 60_000,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-mix", {
+    id: "coord-mix",
+    workspaceId: "wks_m",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Mixed wave fan-in",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  // Reused dev-old has stale creation label `wave-1`, updated via metadata to `wave-2`
+  env.agents.set("dev-old", {
+    id: "dev-old",
+    workspaceId: "wks_m",
+    parentAgentId: "coord-mix",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Dev Pkg 1",
+    labels: {
+      "paseo.parent-agent-id": "coord-mix",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "wave-1",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+      [TEAM_ACTIVE_GROUP_METADATA_KEY]: "wave-2",
+    },
+  });
+  // Newly created dev-new has label `wave-2`
+  env.agents.set("dev-new", {
+    id: "dev-new",
+    workspaceId: "wks_m",
+    parentAgentId: "coord-mix",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "running",
+    title: "Dev Pkg 2",
+    labels: {
+      "paseo.parent-agent-id": "coord-mix",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "wave-2",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  env.timelines.set("dev-old", [
+    { turnId: "do1", item: { type: "assistant_message", text: "Pkg 1 done." } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-old",
+        workspaceId: "wks_m",
+        parentAgentId: "coord-mix",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Dev Pkg 1",
+        background: false,
+        metadata: {
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+          [TEAM_ACTIVE_GROUP_METADATA_KEY]: "wave-2",
+        },
+      },
+      turnId: "do1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  // Held waiting for dev-new in wave-2!
+  assert.equal(env.sentMessages.length, 0);
+
+  env.agents.get("dev-new")!.status = "idle";
+  env.timelines.set("dev-new", [
+    { turnId: "dn1", item: { type: "assistant_message", text: "Pkg 2 done." } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-new",
+        workspaceId: "wks_m",
+        parentAgentId: "coord-mix",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Dev Pkg 2",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "dn1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Team Parallel Results\] 2 subagent/,
+  );
+  assert.match(env.sentMessages[0].text, /Pkg 1 done\./);
+  assert.match(env.sentMessages[0].text, /Pkg 2 done\./);
+});
+
+test("parallel batch default wait timeout is 30 minutes and 1-item timeout flush retains timeout hint", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-20T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({ now: () => nowMs });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-to", {
+    id: "coord-to",
+    workspaceId: "wks_to",
+    cwd: env.cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    title: "Timeout test",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  env.agents.set("rev-fast", {
+    id: "rev-fast",
+    workspaceId: "wks_to",
+    parentAgentId: "coord-to",
+    cwd: env.cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Code Review #1",
+    labels: {
+      "paseo.parent-agent-id": "coord-to",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "cr-slow",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+  env.agents.set("rev-slow", {
+    id: "rev-slow",
+    workspaceId: "wks_to",
+    parentAgentId: "coord-to",
+    cwd: env.cwd,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    status: "running",
+    activeTurn: { turnId: "slow-1" },
+    title: "Code Review #2",
+    labels: {
+      "paseo.parent-agent-id": "coord-to",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "cr-slow",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  env.timelines.set("rev-fast", [
+    {
+      turnId: "rf-1",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: REQUEST_CHANGES | Blocking: 1",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-fast",
+        workspaceId: "wks_to",
+        parentAgentId: "coord-to",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Review #1",
+        background: false,
+        metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
+      },
+      turnId: "rf-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+
+  // At 15 minutes (< 30m default): must STILL hold waiting for rev-slow
+  nowMs += 15 * 60_000;
+  await manager.flushPendingDeliveries(env.paseo);
+  assert.equal(env.sentMessages.length, 0);
+
+  // At 30 minutes: flushes single arrived item WITH explicit timeout hint
+  nowMs += 15 * 60_000;
+  await manager.flushPendingDeliveries(env.paseo);
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /Wait timeout reached; flushing arrived result first\./,
+  );
+  assert.match(env.sentMessages[0].text, /rev-slow/);
+});
+
+test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full blocking bodies, trim mid-block lead stubs, and keep verification highlights clean", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-deliv-blocks-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const introPad =
+    "已对照仓库源码、测试夹具与运行文档完成独立全范围核查。".repeat(4);
+  const pad = "细节背景说明与源码核查记录。".repeat(260);
+  const report = [
+    "# 独立方案评审结论",
+    "",
+    "**REQUEST_CHANGES，发现 3 项阻塞问题、2 项非阻塞建议。**",
+    "",
+    introPad,
+    "",
+    "## 一、阻塞性问题",
+    "",
+    "### B1. 资金硬上限存在绕过路径",
+    "",
+    "**位置**：`src/risk/budget.rs:42-88`",
+    "",
+    pad,
+    "",
+    "### B2. 双协议切换导致孤儿挂单",
+    "",
+    "**位置**：`src/venue/pf.rs:110-165`",
+    "",
+    "失效路径：",
+    "1. 市场由 Legacy 切至 V2。",
+    "2. 旧挂单进入 `INVALIDATED` 但本地未释放预占。",
+    "```rust",
+    "// # inside fence must not break heading parsing",
+    "assert!(order.is_settled());",
+    "```",
+    "",
+    "### B3. 跨所赔付极性未校验",
+    "",
+    "**位置**：`src/discovery.rs:607-633`",
+    "",
+    "如果两边结果映射反序，80c 报价将直接反向亏损。",
+    "",
+    "## 二、非阻塞建议",
+    "",
+    "### non-blocking: 1. 补充定向回归测试",
+    "- 建议增加边界单测覆盖空盘口场景。",
+    "",
+    "## 三、独立验证结果",
+    "- `npm run test:unit`：42/42 通过，退出码 0。",
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 3",
+  ].join("\n");
+
+  const blocks = extractBlockingBlocks(report);
+  assert.equal(blocks.length, 3);
+  assert.match(blocks[1].content, /src\/venue\/pf\.rs:110-165/);
+  assert.match(blocks[1].content, /assert!\(order\.is_settled\(\)\);/);
+  assert.match(blocks[2].content, /src\/discovery\.rs:607-633/);
+
+  const formatted = formatSubagentDeliverySummary({
+    agentId: "rev-block-full",
+    turnKey: "turn-1",
+    rawText: report,
+    configDir: dir,
+  });
+  assert.equal(formatted.verdict, "REQUEST_CHANGES");
+  assert.equal(formatted.hasBlockingItems, true);
+  assert.match(
+    formatted.summary,
+    /\[All Blocking Items \(Preserved in Full\)\]/,
+  );
+  // Full body of B2 and B3 (not just headings!) preserved inline
+  assert.match(formatted.summary, /src\/venue\/pf\.rs:110-165/);
+  assert.match(formatted.summary, /assert!\(order\.is_settled\(\)\);/);
+  assert.match(formatted.summary, /src\/discovery\.rs:607-633/);
+  assert.match(formatted.summary, /80c 报价将直接反向亏损/);
+  // Non-blocking advice mentioning "测试" must NOT leak into Verification Highlights
+  assert.doesNotMatch(formatted.summary, /建议增加边界单测/);
+  // Real verification command/result IS kept
+  assert.match(formatted.summary, /\[Verification Highlights\]/);
+  assert.match(formatted.summary, /npm run test:unit.*42\/42/);
+
+  // Oversized blocking content switches heading honestly to Partial while keeping later headings
+  const hugeReport = [
+    "# Review",
+    "",
+    "## Blocking",
+    ...Array.from(
+      { length: 6 },
+      (_, idx) =>
+        `### B${idx + 1}. Blocker ${idx + 1}\n\n${"Detailed failure evidence ".repeat(90)}`,
+    ),
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 6",
+  ].join("\n");
+  const hugeFormatted = formatSubagentDeliverySummary({
+    agentId: "rev-block-huge",
+    turnKey: "turn-2",
+    rawText: hugeReport,
+    configDir: dir,
+  });
+  assert.match(
+    hugeFormatted.summary,
+    /\[All Blocking Items \(Partial — read full report file for remaining details\)\]/,
+  );
+  assert.match(hugeFormatted.summary, /### B6\. Blocker 6/);
 });

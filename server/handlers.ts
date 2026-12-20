@@ -26,7 +26,11 @@ import {
   type LiveAgentStatusDto,
   type ProviderCatalogItemDto,
   type ProviderModelOptionDto,
+  readTeamGroupId,
   readTeamGroupLabel,
+  readTeamScopeLabel,
+  TEAM_ACTIVE_GROUP_METADATA_KEY,
+  TEAM_ACTIVE_SCOPE_METADATA_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
@@ -1666,16 +1670,41 @@ export function createTeamDispatchTool(
               };
             }
 
+            const trimmedReuseGroup = args.group?.trim() || "";
+            const trimmedReuseScope = args.scope?.trim() || "";
+            const currentEffectiveGroup = readTeamGroupId(
+              usableSnap.labels,
+              usableSnap.metadata,
+            );
+            const currentEffectiveScope = readTeamScopeLabel(
+              usableSnap.labels,
+              usableSnap.metadata,
+            );
+            const reuseMetaPatch: Record<string, string | boolean> = {};
+            if (usableSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true) {
+              reuseMetaPatch[TEAM_SUBAGENT_METADATA_KEY] = true;
+              reuseMetaPatch[TEAM_DISPATCHED_METADATA_KEY] = true;
+            }
+            if (trimmedReuseGroup) {
+              if (trimmedReuseGroup !== currentEffectiveGroup) {
+                reuseMetaPatch[TEAM_ACTIVE_GROUP_METADATA_KEY] =
+                  trimmedReuseGroup;
+              }
+            } else if (currentEffectiveGroup !== null) {
+              reuseMetaPatch[TEAM_ACTIVE_GROUP_METADATA_KEY] = "";
+            }
             if (
-              usableSnap.metadata?.[TEAM_DISPATCHED_METADATA_KEY] !== true &&
+              trimmedReuseScope &&
+              trimmedReuseScope !== currentEffectiveScope
+            ) {
+              reuseMetaPatch[TEAM_ACTIVE_SCOPE_METADATA_KEY] =
+                trimmedReuseScope;
+            }
+            if (
+              Object.keys(reuseMetaPatch).length > 0 &&
               typeof targetRef.setMetadata === "function"
             ) {
-              await targetRef
-                .setMetadata({
-                  [TEAM_SUBAGENT_METADATA_KEY]: true,
-                  [TEAM_DISPATCHED_METADATA_KEY]: true,
-                })
-                .catch(() => {});
+              await targetRef.setMetadata(reuseMetaPatch).catch(() => {});
             }
 
             const resumedFromClosed = usableSnap.status === "closed";
@@ -2665,12 +2694,8 @@ export function toLiveAgentRecord(
     handoffGroup,
     handoffFrom,
     handoffTo,
-    scopeLabel:
-      typeof labels[TEAM_SCOPE_LABEL_KEY] === "string" &&
-      labels[TEAM_SCOPE_LABEL_KEY].trim()
-        ? labels[TEAM_SCOPE_LABEL_KEY].trim()
-        : null,
-    groupId: readTeamGroupLabel(labels),
+    scopeLabel: readTeamScopeLabel(labels, metadata),
+    groupId: readTeamGroupId(labels, metadata),
     resumableClosed: isResumableClosedAgent(rawAgent),
     background: Boolean(a.background),
     archivedAt: typeof a.archivedAt === "string" ? a.archivedAt : null,
@@ -3191,7 +3216,9 @@ export function buildAgentTree(
     const role: AgentRoleDto =
       inferTeamRole({ labels: child.labels, title: child.title }) ?? "subagent";
     const groupId =
-      child.groupId || readTeamGroupLabel(child.labels) || undefined;
+      child.groupId !== undefined
+        ? child.groupId || undefined
+        : readTeamGroupLabel(child.labels) || undefined;
     const prev = groups[groups.length - 1];
     if (canJoinParallelGroup(prev, child, role, groupId)) {
       prev.members.push(child);

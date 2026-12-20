@@ -8,6 +8,10 @@ export const TEAM_ROLE_LABEL_KEY = "paseo-team.role";
 export const TEAM_SLOT_LABEL_KEY = "paseo-team.slot";
 export const TEAM_SCOPE_LABEL_KEY = "paseo-team.scope";
 export const TEAM_GROUP_LABEL_KEY = "paseo-team.group";
+/** Persisted metadata override updated when an existing subagent is reused into a new group ("" clears stale label). */
+export const TEAM_ACTIVE_GROUP_METADATA_KEY = "paseo-team.activeGroup";
+/** Persisted metadata override updated when an existing subagent is reused with a new scope label. */
+export const TEAM_ACTIVE_SCOPE_METADATA_KEY = "paseo-team.activeScope";
 /** Read-only fallback for historical agents created before `paseo-team.group`. */
 export const LEGACY_TEAM_WAVE_LABEL_KEY = "paseo-team.wave";
 
@@ -20,6 +24,35 @@ export function readTeamGroupLabel(
   const legacy = labels[LEGACY_TEAM_WAVE_LABEL_KEY];
   if (typeof legacy === "string" && legacy.trim()) return legacy.trim();
   return null;
+}
+
+export function readTeamGroupId(
+  labels?: Readonly<Record<string, string>> | null,
+  metadata?: Readonly<Record<string, unknown>> | null,
+): string | null {
+  if (
+    metadata &&
+    typeof metadata[TEAM_ACTIVE_GROUP_METADATA_KEY] === "string"
+  ) {
+    const active = (metadata[TEAM_ACTIVE_GROUP_METADATA_KEY] as string).trim();
+    return active || null;
+  }
+  return readTeamGroupLabel(labels);
+}
+
+export function readTeamScopeLabel(
+  labels?: Readonly<Record<string, string>> | null,
+  metadata?: Readonly<Record<string, unknown>> | null,
+): string | null {
+  if (
+    metadata &&
+    typeof metadata[TEAM_ACTIVE_SCOPE_METADATA_KEY] === "string"
+  ) {
+    const active = (metadata[TEAM_ACTIVE_SCOPE_METADATA_KEY] as string).trim();
+    return active || null;
+  }
+  const raw = labels?.[TEAM_SCOPE_LABEL_KEY];
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 export const TEAM_HANDOFF_GROUP_METADATA_KEY = "paseo-team.handoffGroup";
 export const TEAM_HANDOFF_FROM_METADATA_KEY = "paseo-team.handoffFrom";

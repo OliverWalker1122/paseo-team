@@ -38,6 +38,8 @@ import {
 } from "../server/handlers.ts";
 import {
   LEGACY_TEAM_WAVE_LABEL_KEY,
+  TEAM_ACTIVE_GROUP_METADATA_KEY,
+  TEAM_ACTIVE_SCOPE_METADATA_KEY,
   TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
@@ -4554,4 +4556,150 @@ test("createTeamDispatchTool fences premature expert/reviewer dispatch while a s
   );
   assert.notEqual(afterDoneReview.isError, true);
   assert.equal(created.length, 5);
+});
+
+test("createTeamDispatchTool reuse updates activeGroup/activeScope metadata and clears stale creation group when omitted", async (t) => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "paseo-team-reuse-grp-"));
+  const cfgDir = mkdtempSync(
+    path.join(os.tmpdir(), "paseo-team-reuse-grp-cfg-"),
+  );
+  const prevCfg = process.env.PASEO_TEAM_CONFIG_DIR;
+  process.env.PASEO_TEAM_CONFIG_DIR = cfgDir;
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.PASEO_TEAM_CONFIG_DIR;
+    else process.env.PASEO_TEAM_CONFIG_DIR = prevCfg;
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(cfgDir, { recursive: true, force: true });
+  });
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    teams: { Default: readyPreset },
+    projects: {},
+  });
+
+  const agents = new Map<string, Record<string, unknown>>();
+  agents.set("coord-1", {
+    id: "coord-1",
+    workspaceId: "wks-1",
+    parentAgentId: null,
+    cwd,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "running",
+    title: "Coord",
+    labels: {},
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  agents.set("dev-reused", {
+    id: "dev-reused",
+    workspaceId: "wks-1",
+    parentAgentId: "coord-1",
+    cwd,
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    status: "idle",
+    title: "Dev Pkg 1",
+    labels: {
+      "paseo.parent-agent-id": "coord-1",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "wave-1",
+      [TEAM_SCOPE_LABEL_KEY]: "pkg-1",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+
+  const metadataPatches: Array<Record<string, unknown>> = [];
+  const sent: Array<{ agentId: string; text: string }> = [];
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(id: string) {
+        return {
+          async refresh() {
+            const agent = agents.get(id);
+            return agent ? { agent } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            metadataPatches.push(patch);
+            const agent = agents.get(id);
+            if (agent) {
+              const cur = (agent.metadata ?? {}) as Record<string, unknown>;
+              agent.metadata = { ...cur, ...patch };
+            }
+          },
+          async send(text: string) {
+            sent.push({ agentId: id, text });
+          },
+        };
+      },
+    },
+  } as never;
+
+  const tool = createTeamDispatchTool();
+  const ctx = {
+    paseo,
+    agent: {
+      id: "coord-1",
+      workspaceId: "wks-1",
+      cwd,
+      provider: "antigravity",
+    },
+  } as never;
+
+  // 1. Reuse into a new group + scope -> updates metadata overrides
+  const res1 = await tool.execute(
+    {
+      role: "developer",
+      agentId: "dev-reused",
+      group: "wave-2",
+      scope: "pkg-2",
+      prompt: "Run wave 2",
+    },
+    ctx,
+  );
+  assert.notEqual(res1.isError, true);
+  assert.deepEqual(metadataPatches.at(-1), {
+    [TEAM_ACTIVE_GROUP_METADATA_KEY]: "wave-2",
+    [TEAM_ACTIVE_SCOPE_METADATA_KEY]: "pkg-2",
+  });
+  const recAfterWave2 = toLiveAgentRecord(agents.get("dev-reused"));
+  assert.equal(recAfterWave2?.groupId, "wave-2");
+  assert.equal(recAfterWave2?.scopeLabel, "pkg-2");
+
+  // 2. Reuse standalone WITHOUT group -> clears activeGroup to "" (does not leak stale wave-1) while keeping scope
+  const res2 = await tool.execute(
+    {
+      role: "developer",
+      agentId: "dev-reused",
+      prompt: "Standalone follow-up",
+    },
+    ctx,
+  );
+  assert.notEqual(res2.isError, true);
+  assert.deepEqual(metadataPatches.at(-1), {
+    [TEAM_ACTIVE_GROUP_METADATA_KEY]: "",
+  });
+  const recAfterClear = toLiveAgentRecord(agents.get("dev-reused"));
+  assert.equal(recAfterClear?.groupId, null);
+  assert.equal(recAfterClear?.scopeLabel, "pkg-2");
+
+  // 3. Reusing standalone again when already cleared avoids redundant setMetadata calls
+  const patchCountBefore = metadataPatches.length;
+  const res3 = await tool.execute(
+    {
+      role: "developer",
+      agentId: "dev-reused",
+      prompt: "Second standalone follow-up",
+    },
+    ctx,
+  );
+  assert.notEqual(res3.isError, true);
+  assert.equal(metadataPatches.length, patchCountBefore);
 });
