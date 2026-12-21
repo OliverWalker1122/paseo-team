@@ -1,3 +1,4 @@
+import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { listWorkspaceAgents } from "../shared/agents.ts";
@@ -4641,11 +4642,11 @@ test("createTeamDispatchTool reuse updates activeGroup/activeScope metadata and 
   const cfgDir = mkdtempSync(
     path.join(os.tmpdir(), "paseo-team-reuse-grp-cfg-"),
   );
-  const prevCfg = process.env.PASEO_TEAM_CONFIG_DIR;
-  process.env.PASEO_TEAM_CONFIG_DIR = cfgDir;
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = cfgDir;
   t.after(() => {
-    if (prevCfg === undefined) delete process.env.PASEO_TEAM_CONFIG_DIR;
-    else process.env.PASEO_TEAM_CONFIG_DIR = prevCfg;
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
     rmSync(cwd, { recursive: true, force: true });
     rmSync(cfgDir, { recursive: true, force: true });
   });

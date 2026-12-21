@@ -1,3 +1,4 @@
+import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
 import {
   mkdirSync,

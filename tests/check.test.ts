@@ -1,7 +1,10 @@
+import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
 import {
   mkdir,
   mkdtemp,
+  readdir,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -259,4 +262,28 @@ test("listing validates packaged files, both image headers and symlink boundarie
   await symlink(temp, path.join(root, "assets", "linked"), "junction");
   await writeMetadata(["assets/linked/outside.png"], [zh]);
   assert.match((await strict()).join(), /without links/);
+});
+
+test("all unit and integration test suites isolate XDG_CONFIG_HOME from user config", async () => {
+  const testsDir = fileURLToPath(new URL("./", import.meta.url));
+  const files = (await readdir(testsDir)).filter((name) =>
+    name.endsWith(".test.ts"),
+  );
+  assert.ok(files.length > 0);
+  const unsupportedConfigEnv = new RegExp(
+    `\\b${"PASEO_TEAM"}_${"CONFIG_DIR"}\\b`,
+  );
+  for (const name of files) {
+    const content = await readFile(path.join(testsDir, name), "utf8");
+    assert.match(
+      content,
+      /^import "\.\/support\/isolate-config\.ts";/m,
+      `${name} must import ./support/isolate-config.ts so tests never touch user ~/.config/paseo-team`,
+    );
+    assert.doesNotMatch(
+      content,
+      unsupportedConfigEnv,
+      `${name} must use XDG_CONFIG_HOME instead of an unsupported config dir env var`,
+    );
+  }
 });

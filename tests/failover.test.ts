@@ -1,3 +1,4 @@
+import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
 import {
   existsSync,
@@ -3395,11 +3396,15 @@ test("a cross-workspace coordinator with stale subagent markers cannot report to
   assert.equal(env.createdAgents.length, 0);
 });
 
-test("structured verdict trailer takes deterministic precedence and legacy empty-blocking prose never breaks APPROVE", () => {
+test("structured verdict trailer takes deterministic precedence and legacy empty-blocking prose never breaks APPROVE", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-verdict-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
   // 1. Structured trailer `Verdict: APPROVE | Blocking: 0` wins deterministically
   const structuredApprove = formatSubagentDeliverySummary({
     agentId: "rev-struct-1",
     turnKey: "t1",
+    configDir: dir,
     rawText: [
       "Verified all changes.",
       "**blocking:** R1 item mentioned in prose context.",
@@ -3422,6 +3427,7 @@ test("structured verdict trailer takes deterministic precedence and legacy empty
   const structuredBlock = formatSubagentDeliverySummary({
     agentId: "rev-struct-2",
     turnKey: "t2",
+    configDir: dir,
     rawText: [
       "1. Missing null check at src/a.ts:14",
       "2. Race condition at src/b.ts:88",
@@ -3435,6 +3441,7 @@ test("structured verdict trailer takes deterministic precedence and legacy empty
   const longStructured = formatSubagentDeliverySummary({
     agentId: "rev-struct-long",
     turnKey: "t3",
+    configDir: dir,
     inlineMaxChars: 200,
     rawText: `${"Detailed analysis line.\n".repeat(40)}\nVerdict: APPROVE | Blocking: 0`,
   });
@@ -3452,6 +3459,7 @@ test("structured verdict trailer takes deterministic precedence and legacy empty
     const out = formatSubagentDeliverySummary({
       agentId: "rev-legacy-ok",
       turnKey: "t4",
+      configDir: dir,
       rawText: legacyApprove,
     });
     assert.equal(out.verdict, "APPROVE");
@@ -3470,6 +3478,7 @@ test("structured verdict trailer takes deterministic precedence and legacy empty
     const out = formatSubagentDeliverySummary({
       agentId: "rev-real-block",
       turnKey: "t5",
+      configDir: dir,
       rawText: realBlocker,
     });
     assert.equal(out.verdict, "REQUEST_CHANGES");
