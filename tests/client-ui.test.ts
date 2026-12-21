@@ -4157,3 +4157,269 @@ test("CoordinatorCompactCard renders bilingual compaction details and conditiona
   assert.match(enNativeText, /Pre-compact ~350k tokens/);
   assert.match(enNativeText, /1 subagent preserved/);
 });
+
+test("ReorderableList geometry helpers handle equal heights, variable heights, clamping, and array moves", async () => {
+  const {
+    moveArrayItem,
+    clampDragOffset,
+    computeDropIndex,
+    computeItemDragLayout,
+  } = await import("../client/ReorderableList.tsx");
+
+  assert.deepEqual(moveArrayItem(["a", "b", "c"], 2, 0), ["c", "a", "b"]);
+  assert.deepEqual(moveArrayItem(["a", "b", "c"], 0, 2), ["b", "c", "a"]);
+  assert.deepEqual(moveArrayItem(["a", "b", "c"], 1, 1), ["a", "b", "c"]);
+  assert.deepEqual(moveArrayItem(["a", "b", "c"], -1, 2), ["a", "b", "c"]);
+  assert.deepEqual(moveArrayItem(["a", "b", "c"], 0, 5), ["a", "b", "c"]);
+
+  // Equal heights: [80, 80, 80]
+  assert.equal(clampDragOffset([80, 80, 80], 0, -50), 0);
+  assert.equal(clampDragOffset([80, 80, 80], 0, 500), 160);
+  assert.equal(clampDragOffset([80, 80, 80], 2, -500), -160);
+  assert.equal(clampDragOffset([80, 80, 80], 2, 50), 0);
+  assert.equal(clampDragOffset([80, 80, 80], 1, Number.NaN), 0);
+
+  assert.equal(computeDropIndex([80, 80, 80], 0, 39), 0);
+  assert.equal(computeDropIndex([80, 80, 80], 0, 41), 1);
+  assert.equal(computeDropIndex([80, 80, 80], 0, 121), 2);
+  assert.equal(computeDropIndex([80, 80, 80], 2, -39), 2);
+  assert.equal(computeDropIndex([80, 80, 80], 2, -41), 1);
+  assert.equal(computeDropIndex([80, 80, 80], 2, -121), 0);
+
+  // Variable heights: row 0 = 120px, row 1 = 60px -> swap once dragged past half of sibling
+  assert.equal(computeDropIndex([120, 60], 0, 29), 0);
+  assert.equal(computeDropIndex([120, 60], 0, 31), 1);
+  assert.equal(computeDropIndex([120, 60], 1, -59), 1);
+  assert.equal(computeDropIndex([120, 60], 1, -61), 0);
+
+  // Visual displacement and live display index
+  assert.deepEqual(computeItemDragLayout(2, 2, 0, 80, -140), {
+    translateY: -140,
+    displayIndex: 0,
+  });
+  assert.deepEqual(computeItemDragLayout(0, 2, 0, 80, -140), {
+    translateY: 80,
+    displayIndex: 1,
+  });
+  assert.deepEqual(computeItemDragLayout(1, 2, 0, 80, -140), {
+    translateY: 80,
+    displayIndex: 2,
+  });
+  assert.deepEqual(computeItemDragLayout(1, 0, 2, 80, 140), {
+    translateY: -80,
+    displayIndex: 0,
+  });
+  assert.deepEqual(computeItemDragLayout(0, 1, 2, 80, 60), {
+    translateY: 0,
+    displayIndex: 0,
+  });
+});
+
+test("TeamConfigView drags code and plan reviewers to reorder, mirrors shared seats, and handles cancel and in-flight saves", async () => {
+  const bundle = setupBundle();
+  bundle.config.teams.A.codeReviewers = [
+    {
+      model: "main/first",
+      thinking: "high",
+      mode: "read-only",
+      focus: "检查并发",
+      fallbacks: [{ model: "other/other-model" }],
+    },
+  ];
+  bundle.config.teams.A.planReviewers = [
+    ...bundle.config.teams.A.codeReviewers,
+  ];
+
+  // 1. Single reviewer hides the drag handle cleanly.
+  await openTeamSetup(bundle, "/reorder-single");
+  assert.equal(
+    findNodes(uiSandbox.renderer.root, (n) => n.props.name === "GripVertical")
+      .length,
+    0,
+  );
+
+  // 2. Three code reviewers: drag #3 up to #1 with variable measured heights.
+  const multiBundle = setupBundle();
+  multiBundle.config.teams.A.codeReviewers = [
+    {
+      model: "main/first",
+      thinking: "high",
+      mode: "read-only",
+      focus: "架构边界",
+      fallbacks: [{ model: "other/other-model" }],
+    },
+    {
+      model: "other/other-model",
+      thinking: "high",
+      mode: "auto",
+    },
+    {
+      model: "main/preferred",
+      thinking: "high",
+      mode: "full-access",
+      focus: "性能与安全",
+    },
+  ];
+  multiBundle.config.teams.A.planReviewers = [
+    ...multiBundle.config.teams.A.codeReviewers,
+  ];
+
+  const { saves, flush, change } = await openTeamSetup(
+    multiBundle,
+    "/reorder-multi",
+  );
+
+  // Report variable heights [100, 70, 70] to the three row wrappers.
+  const rowLayoutNodes = findNodes(
+    uiSandbox.renderer.root,
+    (n) => n.type === "View" && typeof n.props.onLayout === "function",
+  );
+  assert.equal(rowLayoutNodes.length, 3);
+  [100, 70, 70].forEach((height, idx) => {
+    (rowLayoutNodes[idx].props.onLayout as (e: unknown) => void)({
+      nativeEvent: { layout: { x: 0, y: idx * 80, width: 600, height } },
+    });
+  });
+
+  const findHandle = (label: string) => {
+    const node = findNodes(
+      uiSandbox.renderer.root,
+      (n) =>
+        n.type === "View" &&
+        n.props.accessibilityRole === "adjustable" &&
+        n.props.accessibilityLabel === label,
+    )[0];
+    assert.ok(node, `Missing drag handle ${label}`);
+    return node.props;
+  };
+
+  // Hover & small no-op drag (does not cross midpoint -> zero saves).
+  const handle3Noop = findHandle("拖动调整「代码审查 #3」顺序");
+  assert.equal(
+    (handle3Noop.onStartShouldSetResponder as () => boolean)(),
+    true,
+  );
+  (handle3Noop.onPointerEnter as () => void)();
+  uiSandbox.renderer.rerender();
+  (handle3Noop.onResponderGrant as (e: unknown) => void)({
+    nativeEvent: { pageY: 300 },
+  });
+  uiSandbox.renderer.rerender();
+  (handle3Noop.onResponderMove as (e: unknown) => void)({
+    nativeEvent: { pageY: 285 },
+  });
+  uiSandbox.renderer.rerender();
+  (handle3Noop.onResponderRelease as (e: unknown) => void)({
+    nativeEvent: { pageY: 285 },
+  });
+  await flush();
+  assert.equal(saves.length, 0);
+
+  // Terminated drag cancels cleanly without saving.
+  const handle3Cancel = findHandle("拖动调整「代码审查 #3」顺序");
+  (handle3Cancel.onResponderGrant as (e: unknown) => void)({
+    nativeEvent: { pageY: 300 },
+  });
+  uiSandbox.renderer.rerender();
+  (handle3Cancel.onResponderMove as (e: unknown) => void)({
+    nativeEvent: { pageY: 140 },
+  });
+  uiSandbox.renderer.rerender();
+  (handle3Cancel.onResponderTerminate as () => void)();
+  await flush();
+  assert.equal(saves.length, 0);
+
+  // Full drag of #3 up to slot #1 with deferred save RPC to verify zero-flicker pending order.
+  let resolveDeferredSave!: () => void;
+  const deferredSaveGate = new Promise<void>((resolve) => {
+    resolveDeferredSave = resolve;
+  });
+  const baseSaveHandler = uiSandbox.rpcHandlers.get("paseo_team.config.save")!;
+  uiSandbox.rpcHandlers.set("paseo_team.config.save", async (input) => {
+    await deferredSaveGate;
+    return baseSaveHandler(input);
+  });
+
+  const handle3 = findHandle("拖动调整「代码审查 #3」顺序");
+  (handle3.onResponderGrant as (e: unknown) => void)({
+    nativeEvent: { pageY: 300 },
+  });
+  uiSandbox.renderer.rerender();
+  // Move up by -160px: row 2 (startTop=170, h=70) moves to top slot (0).
+  (handle3.onResponderMove as (e: unknown) => void)({
+    nativeEvent: { pageY: 140 },
+  });
+  uiSandbox.renderer.rerender();
+
+  // While dragging, the dragged row (#3 -> slot #1) has live label "代码审查 #1"
+  // and elevated zIndex while rows #1 and #2 shift down by +70px.
+  const rowsDuringDrag = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "SettingsRow" &&
+      String(n.props.label).startsWith("代码审查 #"),
+  );
+  assert.deepEqual(
+    rowsDuringDrag.map((r) => r.props.label),
+    ["代码审查 #2", "代码审查 #3", "代码审查 #1"],
+  );
+
+  // Release at top -> save starts in-flight; visual order stays reordered and blocks new drags.
+  (handle3.onResponderRelease as (e: unknown) => void)({
+    nativeEvent: { pageY: 140 },
+  });
+  uiSandbox.renderer.rerender();
+  const rowsWhileSaving = findNodes(
+    uiSandbox.renderer.root,
+    (n) =>
+      n.type === "SettingsRow" &&
+      String(n.props.label).startsWith("代码审查 #"),
+  );
+  assert.match(collectText(rowsWhileSaving[0]), /main \/ preferred/);
+  assert.equal(
+    (
+      findHandle("拖动调整「代码审查 #1」顺序")
+        .onStartShouldSetResponder as () => boolean
+    )(),
+    false,
+  );
+
+  // Resolve save RPC -> saved order preserves focus/fallbacks and mirrors planReviewers.
+  resolveDeferredSave();
+  await flush();
+  uiSandbox.rpcHandlers.set("paseo_team.config.save", baseSaveHandler);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(
+    saves[0].teams.A.codeReviewers.map((r) => r.model),
+    ["main/preferred", "main/first", "other/other-model"],
+  );
+  assert.equal(saves[0].teams.A.codeReviewers[0].focus, "性能与安全");
+  assert.equal(saves[0].teams.A.codeReviewers[1].focus, "架构边界");
+  assert.deepEqual(saves[0].teams.A.codeReviewers[1].fallbacks, [
+    { model: "other/other-model" },
+  ]);
+  assert.deepEqual(
+    saves[0].teams.A.planReviewers,
+    saves[0].teams.A.codeReviewers,
+  );
+
+  // 3. Enable separatePlanReviewers and reorder plan reviewers via accessibility action
+  // without changing codeReviewers order.
+  change("单独设置方案审查", true);
+  await flush();
+  const planHandle2 = findHandle("拖动调整「方案审查 #2」顺序");
+  (planHandle2.onAccessibilityAction as (e: unknown) => void)({
+    nativeEvent: { actionName: "increment" },
+  });
+  await flush();
+
+  const latest = saves.at(-1)!;
+  assert.deepEqual(
+    latest.teams.A.planReviewers.map((r) => r.model),
+    ["main/first", "main/preferred", "other/other-model"],
+  );
+  assert.deepEqual(
+    latest.teams.A.codeReviewers.map((r) => r.model),
+    ["main/preferred", "main/first", "other/other-model"],
+  );
+});

@@ -14,7 +14,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   type BaseRoleModelSpecDto,
   type ConfigBundleDto,
@@ -43,6 +43,7 @@ import {
   supportsEffort,
 } from "./model-suggestions.ts";
 import { type HoverState, MONO_FONT, resolveUiTokens } from "./ui-theme.ts";
+import { moveArrayItem, ReorderableList } from "./ReorderableList.tsx";
 import { CalloutBanner } from "./ui-primitives.tsx";
 
 const AUTO_EFFORT = "auto";
@@ -381,6 +382,7 @@ function RoleModelRow({
   lang,
   title,
   hint,
+  leading,
   unsetLabel,
   resetLabel,
   inheritedMode,
@@ -398,6 +400,7 @@ function RoleModelRow({
   lang: UiLanguage;
   title: string;
   hint?: string;
+  leading?: ReactNode;
   unsetLabel?: string;
   resetLabel?: string;
   inheritedMode?: string;
@@ -539,295 +542,301 @@ function RoleModelRow({
     checkChange({ ...spec, mode }, mode ?? defaultMode);
   };
 
-  return (
-    <View>
-      <SettingsRow
-        label={title}
-        hint={focusHint(hint, spec.focus, t.focusLabel)}
+  const rowContent = (
+    <SettingsRow label={title} hint={focusHint(hint, spec.focus, t.focusLabel)}>
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: compact ? "flex-start" : "flex-end",
+          gap: 6,
+        }}
       >
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: compact ? "flex-start" : "flex-end",
-            gap: 6,
-          }}
-        >
-          <PickerButton
-            theme={theme}
-            model
-            minWidth={compact ? 180 : 210}
-            maxWidth={compact ? "100%" : 340}
-            detail={currentModel}
-            onHoverPicker={onHoverPicker}
-            muted={Boolean(unsetLabel && currentModel === "auto")}
-            label={formatModelButtonLabel(
-              currentModel,
-              providers,
-              lang,
-              unsetLabel,
-            )}
-            onPress={() => setDialog({ owner: spec, view: "model" })}
-          />
-          <PickerButton
-            theme={theme}
-            minWidth={88}
-            detail={spec.thinking}
-            onHoverPicker={onHoverPicker}
-            muted={effortChoices.length === 0 || currentEffort === AUTO_EFFORT}
-            disabled={effortChoices.length === 0}
-            label={effortLabel}
-            onPress={() => setDialog({ owner: spec, view: "effort" })}
-          />
-          <PickerButton
-            theme={theme}
-            minWidth={112}
-            detail={
-              modeChoices.find((choice) => choice.id === effectiveMode)
-                ?.description || effectiveMode
-            }
-            onHoverPicker={onHoverPicker}
-            icon={
-              isDangerousModeId(effectiveMode) ? "ShieldOff" : "ShieldCheck"
-            }
-            tone={isDangerousModeId(effectiveMode) ? "warning" : undefined}
-            muted={modeChoices.length === 0 || currentMode === AUTO_MODE}
-            disabled={modeChoices.length === 0}
-            label={modeLabel}
-            onPress={() => setDialog({ owner: spec, view: "mode" })}
-          />
-          {onFallbacksChange ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${title} · ${t.roleFallbacksBtn(roleFallbacks.length)}`}
-              onPress={() => setFallbacksOpen((prev) => !prev)}
-              style={({ hovered }: HoverState) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 9,
-                paddingVertical: 7,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor:
-                  fallbacksOpen || roleFallbacks.length > 0
-                    ? theme.colors.accent
-                    : theme.colors.border,
-                backgroundColor:
-                  hovered || fallbacksOpen
-                    ? theme.colors.surface2
-                    : theme.colors.surface1,
-              })}
-            >
-              <Icon
-                name={fallbacksOpen ? "ChevronDown" : "ChevronRight"}
-                size={13}
-                color={
-                  roleFallbacks.length > 0
-                    ? theme.colors.accent
-                    : theme.colors.foregroundMuted
-                }
-              />
-              <Text
-                numberOfLines={1}
-                style={{
-                  color:
-                    roleFallbacks.length > 0
-                      ? theme.colors.foreground
-                      : theme.colors.foregroundMuted,
-                  fontSize: 12,
-                  fontWeight: "500",
-                }}
-              >
-                {t.roleFallbacksBtn(roleFallbacks.length)}
-              </Text>
-            </Pressable>
-          ) : null}
-          {onFallbacksChange ? (
-            <FocusControl
-              theme={theme}
-              lang={lang}
-              title={title}
-              owner={spec}
-              value={spec.focus}
-              onSave={(focus) => onChange({ ...spec, focus })}
-            />
-          ) : null}
-          {onReset ? (
-            <ActionButton
-              theme={theme}
-              icon="RotateCcw"
-              label={resetLabel ?? t.devopsResetBtn}
-              accessibilityLabel={`${resetLabel ?? t.devopsResetBtn} · ${title}`}
-              onPress={onReset}
-            />
-          ) : null}
-          {onRemove ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${t.removeRoleBtn} · ${title}`}
-              onPress={onRemove}
-              style={({ hovered }: HoverState) => ({
-                alignItems: "center",
-                justifyContent: "center",
-                width: 30,
-                height: 30,
-                borderRadius: 7,
-                borderWidth: 1,
-                borderColor: hovered
-                  ? theme.colors.statusDanger
+        <PickerButton
+          theme={theme}
+          model
+          minWidth={compact ? 180 : 210}
+          maxWidth={compact ? "100%" : 340}
+          detail={currentModel}
+          onHoverPicker={onHoverPicker}
+          muted={Boolean(unsetLabel && currentModel === "auto")}
+          label={formatModelButtonLabel(
+            currentModel,
+            providers,
+            lang,
+            unsetLabel,
+          )}
+          onPress={() => setDialog({ owner: spec, view: "model" })}
+        />
+        <PickerButton
+          theme={theme}
+          minWidth={88}
+          detail={spec.thinking}
+          onHoverPicker={onHoverPicker}
+          muted={effortChoices.length === 0 || currentEffort === AUTO_EFFORT}
+          disabled={effortChoices.length === 0}
+          label={effortLabel}
+          onPress={() => setDialog({ owner: spec, view: "effort" })}
+        />
+        <PickerButton
+          theme={theme}
+          minWidth={112}
+          detail={
+            modeChoices.find((choice) => choice.id === effectiveMode)
+              ?.description || effectiveMode
+          }
+          onHoverPicker={onHoverPicker}
+          icon={isDangerousModeId(effectiveMode) ? "ShieldOff" : "ShieldCheck"}
+          tone={isDangerousModeId(effectiveMode) ? "warning" : undefined}
+          muted={modeChoices.length === 0 || currentMode === AUTO_MODE}
+          disabled={modeChoices.length === 0}
+          label={modeLabel}
+          onPress={() => setDialog({ owner: spec, view: "mode" })}
+        />
+        {onFallbacksChange ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${title} · ${t.roleFallbacksBtn(roleFallbacks.length)}`}
+            onPress={() => setFallbacksOpen((prev) => !prev)}
+            style={({ hovered }: HoverState) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 9,
+              paddingVertical: 7,
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor:
+                fallbacksOpen || roleFallbacks.length > 0
+                  ? theme.colors.accent
                   : theme.colors.border,
-                backgroundColor: hovered
+              backgroundColor:
+                hovered || fallbacksOpen
                   ? theme.colors.surface2
                   : theme.colors.surface1,
-              })}
-            >
-              <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
-            </Pressable>
-          ) : null}
-        </View>
-
-        {picker ? (
-          <Modal
-            title={`${pickerTitles[picker.view]} · ${title}`}
-            open
-            onOpenChange={(open) => {
-              if (!open) closePicker();
-            }}
+            })}
           >
-            <Modal.Content contentContainerStyle={{ gap: 6 }}>
-              {picker.view === "confirm" ? (
-                <>
-                  <CalloutBanner theme={theme}>
-                    <Text
-                      style={{ color: theme.colors.foreground, fontSize: 13 }}
-                    >
-                      {t.changeWarning}
-                    </Text>
-                  </CalloutBanner>
-                  <DiffRow theme={theme}>
-                    {currentModel} → {picker.next.model}
-                  </DiffRow>
-                  <DiffRow theme={theme}>
-                    {t.modeLabel} · {effectiveMode ?? t.unknownMode} →{" "}
-                    {picker.nextMode ?? t.unknownMode}
-                  </DiffRow>
-                  <DiffRow theme={theme}>
-                    {t.effortLabel} · {spec.thinking ?? t.effortDefault} →{" "}
-                    {picker.next.thinking ?? t.effortDefault}
-                  </DiffRow>
-                  <View
+            <Icon
+              name={fallbacksOpen ? "ChevronDown" : "ChevronRight"}
+              size={13}
+              color={
+                roleFallbacks.length > 0
+                  ? theme.colors.accent
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              numberOfLines={1}
+              style={{
+                color:
+                  roleFallbacks.length > 0
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted,
+                fontSize: 12,
+                fontWeight: "500",
+              }}
+            >
+              {t.roleFallbacksBtn(roleFallbacks.length)}
+            </Text>
+          </Pressable>
+        ) : null}
+        {onFallbacksChange ? (
+          <FocusControl
+            theme={theme}
+            lang={lang}
+            title={title}
+            owner={spec}
+            value={spec.focus}
+            onSave={(focus) => onChange({ ...spec, focus })}
+          />
+        ) : null}
+        {onReset ? (
+          <ActionButton
+            theme={theme}
+            icon="RotateCcw"
+            label={resetLabel ?? t.devopsResetBtn}
+            accessibilityLabel={`${resetLabel ?? t.devopsResetBtn} · ${title}`}
+            onPress={onReset}
+          />
+        ) : null}
+        {onRemove ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`${t.removeRoleBtn} · ${title}`}
+            onPress={onRemove}
+            style={({ hovered }: HoverState) => ({
+              alignItems: "center",
+              justifyContent: "center",
+              width: 30,
+              height: 30,
+              borderRadius: 7,
+              borderWidth: 1,
+              borderColor: hovered
+                ? theme.colors.statusDanger
+                : theme.colors.border,
+              backgroundColor: hovered
+                ? theme.colors.surface2
+                : theme.colors.surface1,
+            })}
+          >
+            <Icon name="Trash2" size={13} color={theme.colors.statusDanger} />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {picker ? (
+        <Modal
+          title={`${pickerTitles[picker.view]} · ${title}`}
+          open
+          onOpenChange={(open) => {
+            if (!open) closePicker();
+          }}
+        >
+          <Modal.Content contentContainerStyle={{ gap: 6 }}>
+            {picker.view === "confirm" ? (
+              <>
+                <CalloutBanner theme={theme}>
+                  <Text
+                    style={{ color: theme.colors.foreground, fontSize: 13 }}
+                  >
+                    {t.changeWarning}
+                  </Text>
+                </CalloutBanner>
+                <DiffRow theme={theme}>
+                  {currentModel} → {picker.next.model}
+                </DiffRow>
+                <DiffRow theme={theme}>
+                  {t.modeLabel} · {effectiveMode ?? t.unknownMode} →{" "}
+                  {picker.nextMode ?? t.unknownMode}
+                </DiffRow>
+                <DiffRow theme={theme}>
+                  {t.effortLabel} · {spec.thinking ?? t.effortDefault} →{" "}
+                  {picker.next.thinking ?? t.effortDefault}
+                </DiffRow>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    flexWrap: "wrap",
+                    justifyContent: "flex-end",
+                    gap: 8,
+                  }}
+                >
+                  <ActionButton
+                    theme={theme}
+                    label={t.cancelBtn}
+                    onPress={closePicker}
+                  />
+                  <ActionButton
+                    theme={theme}
+                    danger
+                    label={t.confirmChange}
+                    onPress={() => apply(picker.next)}
+                  />
+                </View>
+              </>
+            ) : picker.view === "model" ? (
+              <>
+                <TextInput
+                  value={query}
+                  onChangeText={setQuery}
+                  placeholder={t.searchModelPlaceholder}
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: 13,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    marginBottom: 4,
+                    fontFamily: MONO_FONT,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                />
+                {filteredGroups.length === 0 ? (
+                  <Text
                     style={{
-                      flexDirection: "row",
-                      flexWrap: "wrap",
-                      justifyContent: "flex-end",
-                      gap: 8,
+                      color: theme.colors.foregroundMuted,
+                      fontSize: 12,
+                      padding: 10,
                     }}
                   >
-                    <ActionButton
-                      theme={theme}
-                      label={t.cancelBtn}
-                      onPress={closePicker}
-                    />
-                    <ActionButton
-                      theme={theme}
-                      danger
-                      label={t.confirmChange}
-                      onPress={() => apply(picker.next)}
-                    />
-                  </View>
-                </>
-              ) : picker.view === "model" ? (
-                <>
-                  <TextInput
-                    value={query}
-                    onChangeText={setQuery}
-                    placeholder={t.searchModelPlaceholder}
-                    placeholderTextColor={theme.colors.foregroundMuted}
-                    style={{
-                      color: theme.colors.foreground,
-                      fontSize: 13,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      marginBottom: 4,
-                      fontFamily: MONO_FONT,
-                      borderRadius: 7,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface0,
-                    }}
-                  />
-                  {filteredGroups.length === 0 ? (
-                    <Text
-                      style={{
-                        color: theme.colors.foregroundMuted,
-                        fontSize: 12,
-                        padding: 10,
-                      }}
-                    >
-                      {query.trim() ? t.noMatchingModels : t.noReadyModels}
-                    </Text>
-                  ) : (
-                    filteredGroups.map(({ provider, models }) => (
-                      <View key={provider.provider}>
-                        <GroupLabel theme={theme} text={provider.label} />
-                        {models.map((model) => (
-                          <OptionRow
-                            key={model.fullId}
-                            theme={theme}
-                            title={model.label || model.id}
-                            subtitle={model.fullId}
-                            selected={currentModel === model.fullId}
-                            onPress={() => selectModel(provider, model)}
-                          />
-                        ))}
-                      </View>
-                    ))
-                  )}
-                </>
-              ) : picker.view === "effort" ? (
-                [
-                  { id: AUTO_EFFORT, label: t.effortDefault },
-                  ...effortChoices,
-                ].map((choice) => (
-                  <OptionRow
-                    key={choice.id}
-                    theme={theme}
-                    title={choice.label}
-                    selected={currentEffort === choice.id}
-                    onPress={() =>
-                      apply({
-                        ...spec,
-                        thinking:
-                          choice.id === AUTO_EFFORT ? undefined : choice.id,
-                      })
-                    }
-                  />
-                ))
-              ) : (
-                [
-                  {
-                    id: AUTO_MODE,
-                    label: t.modeDefaultOption,
-                    description: defaultMode ?? t.unknownMode,
-                  },
-                  ...modeChoices,
-                ].map((choice) => (
-                  <OptionRow
-                    key={choice.id}
-                    theme={theme}
-                    title={choice.label}
-                    subtitle={choice.description ?? choice.id}
-                    selected={currentMode === choice.id}
-                    onPress={() => selectMode(choice.id)}
-                  />
-                ))
-              )}
-            </Modal.Content>
-          </Modal>
-        ) : null}
-      </SettingsRow>
+                    {query.trim() ? t.noMatchingModels : t.noReadyModels}
+                  </Text>
+                ) : (
+                  filteredGroups.map(({ provider, models }) => (
+                    <View key={provider.provider}>
+                      <GroupLabel theme={theme} text={provider.label} />
+                      {models.map((model) => (
+                        <OptionRow
+                          key={model.fullId}
+                          theme={theme}
+                          title={model.label || model.id}
+                          subtitle={model.fullId}
+                          selected={currentModel === model.fullId}
+                          onPress={() => selectModel(provider, model)}
+                        />
+                      ))}
+                    </View>
+                  ))
+                )}
+              </>
+            ) : picker.view === "effort" ? (
+              [
+                { id: AUTO_EFFORT, label: t.effortDefault },
+                ...effortChoices,
+              ].map((choice) => (
+                <OptionRow
+                  key={choice.id}
+                  theme={theme}
+                  title={choice.label}
+                  selected={currentEffort === choice.id}
+                  onPress={() =>
+                    apply({
+                      ...spec,
+                      thinking:
+                        choice.id === AUTO_EFFORT ? undefined : choice.id,
+                    })
+                  }
+                />
+              ))
+            ) : (
+              [
+                {
+                  id: AUTO_MODE,
+                  label: t.modeDefaultOption,
+                  description: defaultMode ?? t.unknownMode,
+                },
+                ...modeChoices,
+              ].map((choice) => (
+                <OptionRow
+                  key={choice.id}
+                  theme={theme}
+                  title={choice.label}
+                  subtitle={choice.description ?? choice.id}
+                  selected={currentMode === choice.id}
+                  onPress={() => selectMode(choice.id)}
+                />
+              ))
+            )}
+          </Modal.Content>
+        </Modal>
+      ) : null}
+    </SettingsRow>
+  );
+
+  return (
+    <View>
+      {leading ? (
+        <View style={{ flexDirection: "row", alignItems: "stretch" }}>
+          {leading}
+          <View style={{ flex: 1, minWidth: 0 }}>{rowContent}</View>
+        </View>
+      ) : (
+        rowContent
+      )}
 
       {onFallbacksChange && fallbacksOpen ? (
         <BackupDrawer theme={theme} compact={compact}>
@@ -1335,6 +1344,12 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [coordFallbacksOpen, setCoordFallbacksOpen] = useState(false);
+  const [draggingRow, setDraggingRow] = useState(false);
+
+  const handleDraggingChange = (dragging: boolean) => {
+    if (dragging) dismissTooltip();
+    setDraggingRow(dragging);
+  };
 
   useEffect(() => {
     let active = true;
@@ -1615,6 +1630,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
 
   const editor = (
     <ScrollView
+      scrollEnabled={Platform.OS === "web" || !draggingRow}
       onScroll={dismissTooltip}
       scrollEventThrottle={16}
       keyboardShouldPersistTaps="handled"
@@ -2121,52 +2137,75 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
               }
             >
               <SettingsCard>
-                {activePreset.codeReviewers.map((rev, idx) => (
-                  <RoleModelRow
-                    onHoverPicker={onHoverPicker}
-                    key={`code-rev-${idx}`}
-                    theme={theme}
-                    compact={compact}
-                    lang={lang}
-                    title={t.codeRevRoleTitle(idx)}
-                    hint={t.codeRevRoleHint}
-                    spec={rev}
-                    fallbacks={rev.fallbacks}
-                    providers={bundle.providers}
-                    onChange={(next) => {
-                      if (!next) return;
-                      updatePreset({
-                        codeReviewers: activePreset.codeReviewers.map((r, i) =>
-                          i === idx ? next : r,
-                        ),
-                      });
-                    }}
-                    onFallbacksChange={(nextFallbacks) =>
-                      updatePreset({
-                        codeReviewers: activePreset.codeReviewers.map((r, i) =>
-                          i === idx
-                            ? {
-                                ...r,
-                                ...(nextFallbacks.length > 0
-                                  ? { fallbacks: nextFallbacks }
-                                  : { fallbacks: undefined }),
-                              }
-                            : r,
-                        ),
-                      })
-                    }
-                    onRemove={
-                      activePreset.codeReviewers.length > 1
-                        ? () =>
-                            updatePreset({
-                              codeReviewers: activePreset.codeReviewers.filter(
-                                (_, i) => i !== idx,
-                              ),
-                            })
-                        : undefined
-                    }
-                  />
-                ))}
+                <ReorderableList
+                  theme={theme}
+                  compact={compact}
+                  items={activePreset.codeReviewers}
+                  disabled={!ready}
+                  itemLabel={(idx) => t.codeRevRoleTitle(idx)}
+                  reorderHandleLabel={t.reorderHandleLabel}
+                  reorderHandleHint={t.reorderHandleHint}
+                  moveUpLabel={t.moveUpLabel}
+                  moveDownLabel={t.moveDownLabel}
+                  onDraggingChange={handleDraggingChange}
+                  onReorder={(fromIndex, toIndex) =>
+                    updatePreset({
+                      codeReviewers: moveArrayItem(
+                        activePreset.codeReviewers,
+                        fromIndex,
+                        toIndex,
+                      ),
+                    })
+                  }
+                  renderItem={(rev, idx, meta) => (
+                    <RoleModelRow
+                      onHoverPicker={onHoverPicker}
+                      theme={theme}
+                      compact={compact}
+                      lang={lang}
+                      title={t.codeRevRoleTitle(meta.displayIndex)}
+                      hint={t.codeRevRoleHint}
+                      leading={meta.dragHandle}
+                      spec={rev}
+                      fallbacks={rev.fallbacks}
+                      providers={bundle.providers}
+                      onChange={(next) => {
+                        if (!next) return;
+                        updatePreset({
+                          codeReviewers: activePreset.codeReviewers.map(
+                            (r, i) => (i === idx ? next : r),
+                          ),
+                        });
+                      }}
+                      onFallbacksChange={(nextFallbacks) =>
+                        updatePreset({
+                          codeReviewers: activePreset.codeReviewers.map(
+                            (r, i) =>
+                              i === idx
+                                ? {
+                                    ...r,
+                                    ...(nextFallbacks.length > 0
+                                      ? { fallbacks: nextFallbacks }
+                                      : { fallbacks: undefined }),
+                                  }
+                                : r,
+                          ),
+                        })
+                      }
+                      onRemove={
+                        activePreset.codeReviewers.length > 1
+                          ? () =>
+                              updatePreset({
+                                codeReviewers:
+                                  activePreset.codeReviewers.filter(
+                                    (_, i) => i !== idx,
+                                  ),
+                              })
+                          : undefined
+                      }
+                    />
+                  )}
+                />
               </SettingsCard>
               {sameModelBlindspot ? (
                 <CalloutBanner theme={theme}>
@@ -2224,54 +2263,75 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                 />
                 {activePreset.separatePlanReviewers ? (
                   <>
-                    {activePreset.planReviewers.map((rev, idx) => (
-                      <RoleModelRow
-                        onHoverPicker={onHoverPicker}
-                        key={`plan-rev-${idx}`}
-                        theme={theme}
-                        compact={compact}
-                        lang={lang}
-                        title={t.planRevRoleTitle(idx)}
-                        hint={t.planRevRoleHint}
-                        spec={rev}
-                        fallbacks={rev.fallbacks}
-                        providers={bundle.providers}
-                        onChange={(next) => {
-                          if (!next) return;
-                          updatePreset({
-                            planReviewers: activePreset.planReviewers.map(
-                              (r, i) => (i === idx ? next : r),
-                            ),
-                          });
-                        }}
-                        onFallbacksChange={(nextFallbacks) =>
-                          updatePreset({
-                            planReviewers: activePreset.planReviewers.map(
-                              (r, i) =>
-                                i === idx
-                                  ? {
-                                      ...r,
-                                      ...(nextFallbacks.length > 0
-                                        ? { fallbacks: nextFallbacks }
-                                        : { fallbacks: undefined }),
-                                    }
-                                  : r,
-                            ),
-                          })
-                        }
-                        onRemove={
-                          activePreset.planReviewers.length > 1
-                            ? () =>
-                                updatePreset({
-                                  planReviewers:
-                                    activePreset.planReviewers.filter(
-                                      (_, i) => i !== idx,
-                                    ),
-                                })
-                            : undefined
-                        }
-                      />
-                    ))}
+                    <ReorderableList
+                      theme={theme}
+                      compact={compact}
+                      items={activePreset.planReviewers}
+                      disabled={!ready}
+                      itemLabel={(idx) => t.planRevRoleTitle(idx)}
+                      reorderHandleLabel={t.reorderHandleLabel}
+                      reorderHandleHint={t.reorderHandleHint}
+                      moveUpLabel={t.moveUpLabel}
+                      moveDownLabel={t.moveDownLabel}
+                      onDraggingChange={handleDraggingChange}
+                      onReorder={(fromIndex, toIndex) =>
+                        updatePreset({
+                          planReviewers: moveArrayItem(
+                            activePreset.planReviewers,
+                            fromIndex,
+                            toIndex,
+                          ),
+                        })
+                      }
+                      renderItem={(rev, idx, meta) => (
+                        <RoleModelRow
+                          onHoverPicker={onHoverPicker}
+                          theme={theme}
+                          compact={compact}
+                          lang={lang}
+                          title={t.planRevRoleTitle(meta.displayIndex)}
+                          hint={t.planRevRoleHint}
+                          leading={meta.dragHandle}
+                          spec={rev}
+                          fallbacks={rev.fallbacks}
+                          providers={bundle.providers}
+                          onChange={(next) => {
+                            if (!next) return;
+                            updatePreset({
+                              planReviewers: activePreset.planReviewers.map(
+                                (r, i) => (i === idx ? next : r),
+                              ),
+                            });
+                          }}
+                          onFallbacksChange={(nextFallbacks) =>
+                            updatePreset({
+                              planReviewers: activePreset.planReviewers.map(
+                                (r, i) =>
+                                  i === idx
+                                    ? {
+                                        ...r,
+                                        ...(nextFallbacks.length > 0
+                                          ? { fallbacks: nextFallbacks }
+                                          : { fallbacks: undefined }),
+                                      }
+                                    : r,
+                              ),
+                            })
+                          }
+                          onRemove={
+                            activePreset.planReviewers.length > 1
+                              ? () =>
+                                  updatePreset({
+                                    planReviewers:
+                                      activePreset.planReviewers.filter(
+                                        (_, i) => i !== idx,
+                                      ),
+                                  })
+                              : undefined
+                          }
+                        />
+                      )}
+                    />
                     <View
                       style={{
                         flexDirection: "row",

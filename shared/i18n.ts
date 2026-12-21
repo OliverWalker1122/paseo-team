@@ -108,6 +108,10 @@ export const UI_TEXT = {
     addCodeReviewerBtn: "Add reviewer",
     addPlanReviewerBtn: "Add plan reviewer",
     removeRoleBtn: "Remove",
+    reorderHandleLabel: (title: string) => `Drag to reorder ${title}`,
+    reorderHandleHint: "Drag up or down to change priority order",
+    moveUpLabel: "Move up",
+    moveDownLabel: "Move down",
     devRoleTitle: "Developer",
     devRoleHint: "Writes code and runs checks (supports parallel modules)",
     sameModelHint: (model: string) =>
@@ -409,6 +413,10 @@ export const UI_TEXT = {
     addCodeReviewerBtn: "添加审查员",
     addPlanReviewerBtn: "添加方案审查",
     removeRoleBtn: "移除",
+    reorderHandleLabel: (title: string) => `拖动调整「${title}」顺序`,
+    reorderHandleHint: "上下拖动以调整优先顺序",
+    moveUpLabel: "上移",
+    moveDownLabel: "下移",
     devRoleTitle: "开发者",
     devRoleHint: "写代码并跑检查（支持独立模块多路并行）",
     sameModelHint: (model: string) =>
