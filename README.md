@@ -8,9 +8,7 @@ English | [简体中文](./README.zh-CN.md)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg)](./package.json)
 [![Paseo](https://img.shields.io/badge/paseo-%3E%3D0.17.3-informational)](https://paseo.sh)
 
-Turn your [Paseo](https://paseo.sh) chat into a role-separated AI engineering team (Coordinator, Developer, DevOps, Expert, and independent cross-provider Reviewers) with structured review gates and live session tracking.
-
-Solves self-review blind spots, single-thread context bloat on long tasks, and mid-task stalls when one model hits its usage limit.
+Paseo Team lets your [Paseo](https://paseo.sh) chat coordinate work across separate sessions. Choose models by role, request independent reviews across providers and track progress in the team graph.
 
 ## Get started
 
@@ -42,23 +40,27 @@ The six roles have fixed responsibilities. The **Coordinator** defines acceptanc
 
 The protocol guides the Coordinator by risk. Explicit requests take priority. These are model instructions, so check the actual assignments in the chat.
 
-| Level  | Typical work                                          | Suggested workflow                                                                              |
-| ------ | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| None   | Small copy edits, operational checks or waived review | Developer or DevOps alone                                                                       |
-| Light  | Local fix with a clear boundary                       | One Code Reviewer                                                                               |
-| Medium | Routine work across files                             | Start with one reviewer. Seek a second provider's opinion for blockers or sensitive boundaries. |
-| Heavy  | Shared storage, concurrency or unclear causes         | Expert first, plan review as needed, then two or more parallel Code Reviewers where available   |
+| Typical work                         | Suggested workflow                                                      |
+| ------------------------------------ | ----------------------------------------------------------------------- |
+| Small, low-risk or operational tasks | Developer or DevOps alone                                               |
+| Standard changes                     | Developer and one or two Code Reviewers across providers when available |
+| Complex designs or unclear causes    | Expert first, with plan review as needed                                |
 
 For disjoint file sets, request `2 parallel developers`. Give each a separate write scope and targeted checks. Keep coupled edits sequential, reusing a Developer within the same phase while opening a fresh session for independent phases or DevOps handoffs to avoid context bloat. For a new session, the Coordinator can pass `workspaceId` to `paseo_team_dispatch` to select another active workspace in the same Paseo project or Git repository, including a background workspace. Reusing `agentId` keeps the session in its original workspace.
 
-In round one, each reviewer independently examines the full assigned scope and reports `APPROVE`, `REQUEST_CHANGES` or `BLOCKED`. Reviewers separate `blocking:` findings from `advice:`. For a local fix, round two reuses the relevant reviewer and checks accepted blockers and new regressions. If serious issues remain, the protocol calls for one Expert rethink, then a user decision if the revised approach still fails to converge.
+While a Developer is active in a workspace, dispatch blocks new read-only Expert or Reviewer sessions there by default unless the request uses the same `group` or sets `allowConcurrent: true`.
+
+The protocol calls for blind plan and code reviews in both rounds. The Coordinator shares the original request, exclusions, review target and necessary facts without suggesting likely findings. Each reviewer checks the full scope in round one, separates `blocking:` findings from `advice:` and ends with a verdict and blocking count, such as `Verdict: APPROVE | Blocking: 0`. Other verdicts are `REQUEST_CHANGES` and `BLOCKED`.
+
+In round two, reviewers who raised blockers check the accepted fixes and look for new defects in the revision. If serious issues remain, the Coordinator can ask an Expert to rethink the approach once or present the trade-offs to you. The guide calls for your approval before narrowing the requested scope or replacing a shared design with a local workaround.
 
 ### Presets and role instructions
 
 - New configurations include **Standard** and **Fast**. Model suggestions fill only empty or `auto` required seats after confirmation; **DevOps** is optional and falls back to the Developer's model, settings and backups when unset, while still launching in an isolated session with DevOps instructions (reading repo deployment runbooks/configs itself and staying read-only to report a plan if none exist without explicit steps). You can assign DevOps its own model, reasoning effort, permission mode, instructions and backups, or reset it to follow Developer in one click. Suggestions use ready providers with concrete model IDs, check configured effort and mode, and avoid dangerous automatic defaults. An unavailable or incompatible seat can require manual selection.
 - Suggestions first try to separate each primary from its backup providers, then prefer a different model ID if necessary. Reviewers favor providers different from the Developer and Expert. With limited choices the same provider may be reused. Different models on one provider can share quota.
 - Use **Instructions** (stored in `coordinatorFocus` / seat `focus` for Schema 5 compatibility) to add multiline role-specific instructions up to 2,000 UTF-16 units after trimming. Members follow them alongside their role guide without overriding core role or safety/permission boundaries, and reviewers still keep full first-round scope, severity thresholds and verdict format. A new assignment includes the seat's instructions; follow-ups are sent verbatim; backup handoff can carry the primary seat's instructions.
-- Plan review shares code review seats, instructions and backups until you turn on **Separate plan reviewers**. Switching back to shared seats saves the shared settings. You can restore the separate seats during the same edit session.
+- Drag the handles in **Setup** to reorder Code Reviewers. Plan review shares their order, instructions and backups until you enable **Separate plan reviewers**. You can then reorder Plan Reviewers independently. Switching back saves the shared settings. You can restore the separate seats during the same edit session.
+- Dispatch can flag a reviewer using the same model as the Developer or Expert across presets. Passing `preset` to `paseo_team_dispatch` affects only that assignment. Use `/paseo-team use <preset>` to save a choice for the chat. Reused sessions keep their existing model.
 - Model changes save automatically. A manual switch that could relax permissions or lose an explicit effort setting shows a comparison for confirmation. Check the actual provider mode before starting. Provider defaults vary.
 
 ### Commands and live status
@@ -78,9 +80,13 @@ Include phrases such as `use preset Fast`, `use expert`, `no expert`, `plan revi
 
 All LLM-facing prompts, role guides, kickoff headers, tool responses and bridged reports use unified pure English while instructing the Coordinator to always reply in the user's language; Setup, the team graph, notices and inline directives remain bilingual in English and Simplified Chinese (with read-only support for legacy Chinese kickoff bubbles). For a given provider, the full team guide starts with a stable English protocol followed by the active preset, Coordinator instructions, task constraints and roster. This arrangement supports prefix KV cache reuse where available. Actual cache hits and costs depend on the provider. The kickoff sends the goal and current team context without repeating the full protocol. A Coordinator missing it can request it from `paseo_team_roster`.
 
-The plugin reads whole turns for member results, rejoins adjacent fragments with matching turn and message IDs, and can group parallel reports. Long replies are summarized with detected blockers, verification excerpts and a local report path when saving succeeds. A parsed verdict is evidence for the Coordinator to assess. Missing fragments or unusual formatting can affect the result.
+Under **Setup → Coordinator**, set **Auto-compact context** to **Off** or choose a token threshold. The default is 300,000 tokens on Antigravity only. To include Codex and Claude, set **Auto-compact applies to** to **All providers with /compact**. The plugin checks for native compaction before sending and defers to the provider if the configured threshold reaches 85% of the known context window.
 
-With the 0.17.3 SDK, messages sent on behalf of an agent use `sourceAgentId` and `activeTurnBehavior: "queue"` when supported. A busy member cannot accept rework through dispatch. Merged reports without an agent source and Fresh checklist requests wait for a busy Coordinator's turn to end. If the SDK explicitly reports that the host lacks provenance support, plain sends also wait for idle. Delivery retries are bounded. Check the target conversation after timeouts before resending.
+After detecting compaction, the plugin can refresh the active preset, task constraints, tools and member list on session reload. If reload fails, the next member result, batch or notice can carry the refresh. It lists up to 12 open sessions, prioritizing active ones. Check the team graph before repeating work after a provider restart notice.
+
+The plugin reads whole turns, rejoins adjacent fragments with matching turn and message IDs and can group parallel reports. Parallel batches wait up to 30 minutes by default. Single and grouped results alert the Coordinator when a member reports at least 65% context usage. Consider a fresh session for unrelated work. Long replies are summarized with detected blockers, verification excerpts and a local report path when saving succeeds. Missing fragments or unusual formatting can affect the result.
+
+Callbacks with a `sourceAgentId` normally use `queue`. For Antigravity Coordinators they use `steer` to wake a deferred turn and fall back to `queue` if the host lacks steering support. The guide tells the Coordinator to end the turn after dispatch without polling or setting timers. Busy members cannot accept rework. Merged reports without an agent source, Fresh checklist requests and plain sends on hosts without source support wait for idle. Delivery retries are bounded. Check the target conversation after timeouts before resending.
 
 ## Recovery and Fresh
 
@@ -91,6 +97,8 @@ A Coordinator handoff keeps existing member sessions and redirects reports towar
 ## Permissions and data
 
 The plugin reads session activity, timelines, model catalogs and usage. It can create sessions, send prompts and automatically allow team dispatch, roster access, selected queries and responses to a team's pending questions. Role guides do not sandbox tools or files. Prefer restricted modes, especially for review. Check both primary and backup permissions. A Coordinator switch may inherit unattended access such as `full-access` or `bypassPermissions`.
+
+With auto-compact enabled, the plugin can send `/compact` to an idle Coordinator. Detected compaction can trigger a session reload and add a notice card to the timeline. Turning off auto-compact still allows reloads, notices and context refreshes after manual or provider-initiated compaction.
 
 Paseo can send prompts, code, tool results, reports and handoff context to your chosen providers, including backups. Pattern-based redaction can miss secrets. Keep sensitive material out of prompts and screenshots. Host history and provider retention policies apply separately.
 

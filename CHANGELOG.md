@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.4] - 2026-12-24
+
+### Added
+
+- Added Coordinator auto-compact with a configurable token threshold, defaulting to 300,000 tokens on Antigravity only. You can turn it off or extend it to all providers with `/compact`, including Codex and Claude. The plugin checks for native compaction before sending, yields when the threshold is at least 85% of the known context window and backs off after failed or ineffective attempts.
+- Added detection of Antigravity `/compact` turns and a timeline notice card. When Team detects automatic, manual or provider-initiated compaction, it can refresh the Coordinator's system prompt on reload and include updated context in the next result, parallel batch or notice.
+- Single and parallel result callbacks warn the Coordinator when a subagent reports at least 65% context usage.
+- Setup now supports drag-to-reorder for Code Reviewers and separate Plan Reviewers.
+- Dispatch can warn when a reviewer uses the author's model, even across presets, and explains when a preset override applies only to one dispatch and how to save it for the conversation.
+
+### Changed
+
+- The Coordinator guide calls for blind plan and code reviews in R1 and R2, withholding suspected issues and proposed conclusions. Plan reviewers weigh simplifications against user goals and workaround costs. The Coordinator should ask before narrowing scope or substituting a local workaround. Verdicts now include a blocking count.
+- Dispatch guards against starting new Experts or Reviewers while a Developer is running in the same workspace, with exceptions for a shared group or explicit `allowConcurrent`.
+- Antigravity callbacks with an agent source use `steer` to wake deferred Coordinator turns, falling back to `queue` on older hosts. The guide tells Coordinators to end the turn without polling or setting in-turn timers.
+- Dispatch skips `providers.listUsage()` for seats without backups. Otherwise it shares in-flight requests and caches successful results for 30 seconds per Paseo client.
+- Offline tests use temporary configuration directories isolated from `~/.config/paseo-team`.
+
+### Fixed
+
+- Kept the context refresh pending after a failed reload and guarded against treating provider restart notices as evidence that Team subagents stopped. Refresh notes exclude closed sessions and list up to 12 subagents, prioritizing active ones. Provider and session switches no longer count as compaction based on a token drop alone.
+- Reused subagents now join the current parallel group and clear stale scope and group information. Parallel batches wait up to 30 minutes by default and retain timeout or urgent delivery hints even for a single result.
+- Long report summaries preserve multi-line blocking findings and filter unrelated text from verification excerpts. Structured verdicts take precedence over ambiguous prose.
+- Successful turns with normal output clear stale provider quota cooldowns.
+
+### 中文摘要
+
+- 主控自动压缩默认仅对 Antigravity 启用，阈值为 30 万 tokens。可关闭或扩展到所有支持 `/compact` 的服务商，包括 Codex 和 Claude。发送前检查原生压缩状态，阈值达到已知窗口上限的 85% 时让位给原生压缩，失败或效果不足时延后重试。
+- 识别 Antigravity 的 `/compact` 回合并在时间线显示压缩提示卡。检测到压缩后，插件可在重载主控时刷新系统提示词，也可随下一次单条结果、并行报告或通知补充最新团队状态。重载失败后保留刷新请求，提醒主控勿凭服务商重启提示判断成员已停止。刷新名单排除已关闭会话，优先列出运行中的成员，最多 12 个。切换服务商或会话时避免把用量骤降误判为压缩。
+- 单条和并行回传会提示上下文用量达到 65% 的成员。配置页支持拖动调整代码审查员和独立方案审查员的顺序。派单时可跨预设检查审查员是否与作者使用同一模型，并提示如何为当前对话保存预设。
+- 方案和代码审查两轮均要求盲审，主控不预先给出疑点或结论。简化方案时要权衡用户目标与变通成本，缩减范围或改用局部变通方案前先征求用户意见。审查结论增加阻塞项数量，长报告摘要保留多行阻塞项并改进验证摘录。
+- 同一工作区有开发者运行时，默认限制新建专家或审查会话，同组或明确允许并发时除外。Antigravity 通过 `steer` 唤醒等待中的主控，指引要求派单后结束回合，禁止在回合内设置等待计时器。
+- 修复复用成员时的并行分组和范围同步。批次默认等待上限改为 30 分钟，单条提前或超时回传也保留原因。服务商恢复正常输出后，提前解除额度冷却。
+- 无备用模型的席位派单时跳过用量查询，其余查询按客户端合并并发请求并缓存成功结果 30 秒。离线测试改用临时配置目录，隔离真实用户配置。
+
 ## [0.7.3] - 2026-12-18
 
 ### Changed
@@ -131,6 +166,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
+[0.7.4]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OliverWalker1122/paseo-team/compare/v7.1.0...v0.7.1
