@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
 import type {
   PluginHookAgent,
   PluginTurnOutcome,
@@ -76,6 +76,7 @@ import {
   buildMergedBatchResultPrompt,
   buildPostCompactTeamRefreshNote,
   buildSubagentHandoffPrompt,
+  buildSubagentContextHint,
   withMemberFocus,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
   type HandoffSubagentBrief,
@@ -162,6 +163,8 @@ interface ObservedContextUsage {
 interface PendingDeliveryContextRefreshState {
   treeKey: string;
   fallbackNote: string;
+  systemNoteConsumed: boolean;
+  reloadSucceeded: boolean;
 }
 
 function readSnapshotSessionId(snapshot: {
@@ -567,7 +570,6 @@ export class CoordinatorFailoverManager {
     ObservedContextUsage
   >();
   private readonly lastHandledCompactionKey = new Map<string, string>();
-  private readonly postCompactSystemNotes = new Map<string, string>();
   private readonly pendingDeliveryContextRefreshes = new Map<
     string,
     PendingDeliveryContextRefreshState
@@ -645,11 +647,10 @@ export class CoordinatorFailoverManager {
    * `agent.open.before` when `handle.reload()` reopens the coordinator session.
    */
   consumePostCompactSystemNote(agentId: string): string | null {
-    const note = this.postCompactSystemNotes.get(agentId) ?? null;
-    if (note !== null) {
-      this.postCompactSystemNotes.delete(agentId);
-    }
-    return note;
+    const pending = this.pendingDeliveryContextRefreshes.get(agentId);
+    if (!pending || pending.systemNoteConsumed) return null;
+    pending.systemNoteConsumed = true;
+    return pending.fallbackNote;
   }
 
   getAllRecoveryStates(): ReadonlyMap<string, CoordinatorRecoveryStateDto> {
@@ -835,7 +836,6 @@ export class CoordinatorFailoverManager {
     this.autoCompactTrackers.delete(agentId);
     this.lastObservedContextUsage.delete(agentId);
     this.lastHandledCompactionKey.delete(agentId);
-    this.postCompactSystemNotes.delete(agentId);
     this.pendingDeliveryContextRefreshes.delete(agentId);
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (rec.freshRelay && rec.targetCoordinatorId === agentId)
@@ -930,11 +930,10 @@ export class CoordinatorFailoverManager {
     targetProvider?: string,
   ): Promise<void> {
     const handle = paseo.agents.ref(targetCoordinatorId);
+    const pending =
+      this.pendingDeliveryContextRefreshes.get(targetCoordinatorId);
     let refreshNote: string | null = null;
-    if (
-      this.pendingDeliveryContextRefreshes.has(targetCoordinatorId) &&
-      !prompt.startsWith("[Team Post-Compact Context Refresh]")
-    ) {
+    if (pending && !prompt.startsWith("[Team Post-Compact Context Refresh]")) {
       refreshNote = await this.resolvePendingDeliveryRefreshNoteLocked(
         paseo,
         targetCoordinatorId,
@@ -951,7 +950,12 @@ export class CoordinatorFailoverManager {
         behavior,
       )
     ) {
-      if (refreshNote) {
+      // A notification may finish after a newer compaction has armed its refresh.
+      if (
+        refreshNote &&
+        this.pendingDeliveryContextRefreshes.get(targetCoordinatorId) ===
+          pending
+      ) {
         this.pendingDeliveryContextRefreshes.delete(targetCoordinatorId);
       }
       return;
@@ -1585,7 +1589,14 @@ export class CoordinatorFailoverManager {
     }
 
     const liveMap = await fetchLiveAgentMap(paseo);
-    const preserved = this.collectPreservedSubagents(liveMap, agentId, treeKey);
+    // Only the refresh is bounded. Handoffs still include resumable closed sessions.
+    const preserved = this.collectPreservedSubagents(liveMap, agentId, treeKey)
+      .filter((rec) => rec.status !== "closed")
+      .sort(
+        (a, b) =>
+          Number(hasActiveTurn(a)) - Number(hasActiveTurn(b)) ||
+          a.updatedAt.localeCompare(b.updatedAt),
+      );
     const preservedSubagents: HandoffSubagentBrief[] = preserved.map((rec) => {
       const role =
         inferTeamRole({ labels: rec.labels, title: rec.title }) ?? "subagent";
@@ -1700,20 +1711,27 @@ export class CoordinatorFailoverManager {
         treeKey,
       });
 
-    this.postCompactSystemNotes.set(agentId, refreshNote);
-    this.pendingDeliveryContextRefreshes.set(agentId, {
+    const pending: PendingDeliveryContextRefreshState = {
       treeKey,
       fallbackNote: refreshNote,
-    });
+      systemNoteConsumed: false,
+      reloadSucceeded: false,
+    };
+    this.pendingDeliveryContextRefreshes.set(agentId, pending);
 
     const reloadFn = (handle as { reload?: () => Promise<unknown> }).reload;
     if (!hasActiveTurn(snapshot) && typeof reloadFn === "function") {
-      await reloadFn.call(handle).catch((err) => {
+      try {
+        await reloadFn.call(handle);
+        pending.reloadSucceeded = true;
+      } catch (err) {
+        // open.before may have consumed the note before the provider failed to resume.
+        pending.systemNoteConsumed = false;
         console.warn(
           `[paseo-team] post-compact reload failed on coordinator ${agentId}:`,
           err,
         );
-      });
+      }
     }
 
     if (typeof handle.timeline?.append === "function") {
@@ -2033,6 +2051,7 @@ export class CoordinatorFailoverManager {
     turnId: string | null,
     paseo: PaseoApi,
     treeKey: string,
+    getSnapshot: () => Promise<PaseoAgent | undefined>,
   ): Promise<void> {
     const parentId = extractParentAgentId(agent);
     if (!parentId || agent.background) return;
@@ -2156,10 +2175,7 @@ export class CoordinatorFailoverManager {
       this.isProviderInCooldown(childProvider) &&
       !isQuotaFailureMessage(rawReply)
     ) {
-      const childSnap = (await childHandle.refresh().catch(() => null))
-        ?.agent as
-        | { provider?: string; lastUsage?: { outputTokens?: number } }
-        | undefined;
+      const childSnap = await getSnapshot();
       if (!childSnap || childSnap.lastUsage?.outputTokens !== 0) {
         this.clearProviderCooldown(childSnap?.provider || childProvider);
       }
@@ -2191,6 +2207,13 @@ export class CoordinatorFailoverManager {
         coordinatorProvider: activeSnap.provider,
       });
     }
+
+    const usage = childRec
+      ? childRec.lastUsage
+      : (await getSnapshot())?.lastUsage;
+    const contextHint = buildSubagentContextHint(usage);
+    if (contextHint)
+      extraHint = extraHint ? `${extraHint}\n${contextHint}` : contextHint;
 
     const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
       parentId,
@@ -2349,12 +2372,20 @@ export class CoordinatorFailoverManager {
     //    callback bridge so a failed subagent being replaced never leaks a
     //    spurious error to the coordinator.
     if (extractParentAgentId(agent)) {
+      // Share one lazy read across failover, cooldown recovery and result hints.
+      let snapshot: Promise<PaseoAgent | undefined> | undefined;
+      const getSnapshot = () =>
+        (snapshot ??= Promise.resolve()
+          .then(() => paseo.agents.ref(agent.id).refresh())
+          .then((result) => result?.agent)
+          .catch(() => undefined));
       const handledByFailover = await this.maybeHandleSubagentFailover(
         agent,
         outcome,
         turnId,
         paseo,
         treeKey,
+        getSnapshot,
       );
       if (handledByFailover) return;
       await this.maybeBridgeSubagentCompletion(
@@ -2363,6 +2394,7 @@ export class CoordinatorFailoverManager {
         turnId,
         paseo,
         treeKey,
+        getSnapshot,
       );
       return;
     }
@@ -2587,10 +2619,12 @@ export class CoordinatorFailoverManager {
             sessionId: currentSessionId,
           });
         }
-        // A completed non-compact turn with real output proves both that the
-        // coordinator already ran post-compact and that its provider is healthy.
         if (snapshot.lastUsage?.outputTokens !== 0) {
-          this.pendingDeliveryContextRefreshes.delete(agent.id);
+          // A follow-up can complete even when reload failed after open.before.
+          const pending = this.pendingDeliveryContextRefreshes.get(agent.id);
+          if (pending?.reloadSucceeded && pending.systemNoteConsumed) {
+            this.pendingDeliveryContextRefreshes.delete(agent.id);
+          }
           if (this.isProviderInCooldown(snapshot.provider)) {
             this.clearProviderCooldown(snapshot.provider);
           }
@@ -2724,6 +2758,7 @@ export class CoordinatorFailoverManager {
     turnId: string | null,
     paseo: PaseoApi,
     treeKey: string,
+    getSnapshot: () => Promise<PaseoAgent | undefined>,
   ): Promise<boolean> {
     const hookParentId = extractParentAgentId(agent);
     if (!hookParentId || agent.background) return false;
@@ -2733,19 +2768,7 @@ export class CoordinatorFailoverManager {
     if (failoverCfg.strategy === "off") return false;
 
     const handle = paseo.agents.ref(agent.id);
-    const snapshot = (await handle.refresh().catch(() => null))?.agent as
-      | (AgentSnapshotLike & {
-          workspaceId?: string | null;
-          parentAgentId?: string | null;
-          cwd?: string;
-          model?: string | null;
-          title?: string | null;
-          archivedAt?: string | null;
-          labels?: Record<string, string>;
-          metadata?: Record<string, unknown>;
-          background?: boolean;
-        })
-      | undefined;
+    const snapshot = await getSnapshot();
     if (
       !snapshot ||
       snapshot.status === "closed" ||
@@ -4697,7 +4720,6 @@ export class CoordinatorFailoverManager {
     this.providerCompactSupport.clear();
     this.lastObservedContextUsage.clear();
     this.lastHandledCompactionKey.clear();
-    this.postCompactSystemNotes.clear();
     this.pendingDeliveryContextRefreshes.clear();
     this.handedOffTo.clear();
     this.pendingBridgeChildren.clear();

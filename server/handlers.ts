@@ -1,4 +1,8 @@
-import type { PaseoAgentHandle, PaseoApi } from "@getpaseo/client";
+import type {
+  PaseoAgentHandle,
+  PaseoApi,
+  PaseoProviderUsageResult,
+} from "@getpaseo/client";
 import {
   defineAgentTool,
   type AgentToolDefinition,
@@ -67,7 +71,7 @@ import {
   buildKickoffPrompt,
   withMemberFocus,
 } from "./prompts.ts";
-import { isFallbackProviderEligible } from "./quota.ts";
+import { type AgentSnapshotLike, isFallbackProviderEligible } from "./quota.ts";
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
 /**
@@ -1262,7 +1266,9 @@ export function createRosterTool(options?: {
         .string()
         .min(1)
         .optional()
-        .describe("Optional preset name override."),
+        .describe(
+          "Switch the conversation preset and persist it across compactions.",
+        ),
       rawArgs: z
         .string()
         .min(1)
@@ -1355,7 +1361,32 @@ export function createRosterTool(options?: {
   });
 }
 
+function reviewerOverlapNote(
+  authors: LiveAgentRecord[],
+  reviewerModel: string | null,
+  workspaceId: string | null | undefined,
+  cwd: string,
+): string {
+  if (!reviewerModel) return "";
+  const sameWorkspace = (rec: LiveAgentRecord) =>
+    workspaceId && rec.workspaceId
+      ? workspaceId === rec.workspaceId
+      : Boolean(cwd && cwd === rec.cwd);
+  const author = authors.sort(
+    (a, b) =>
+      Number(sameWorkspace(b)) - Number(sameWorkspace(a)) ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.createdAt.localeCompare(a.createdAt),
+  )[0];
+  if (!author?.model || reviewerModel !== `${author.provider}/${author.model}`)
+    return "";
+  return `\nSame-model review: this reviewer and ${inferTeamRole(author)} \`${author.id}\` both use \`${reviewerModel}\`. Check whether a cross-model reviewer slot is preferred.`;
+}
+
+const DISPATCH_USAGE_TTL_MS = 30_000;
+
 export interface TeamDispatchToolOptions {
+  now?: () => number;
   getProviderCooldowns?: () => ReadonlyMap<string, number>;
   runInCoordinatorLock?: <T>(
     paseo: PaseoApi,
@@ -1388,6 +1419,35 @@ export interface TeamDispatchToolOptions {
 export function createTeamDispatchTool(
   options?: TeamDispatchToolOptions,
 ): AgentToolDefinition {
+  const now = options?.now ?? Date.now;
+  const usageByClient = new WeakMap<
+    PaseoApi,
+    {
+      cached?: { value: PaseoProviderUsageResult; expiresAt: number };
+      inFlight?: Promise<PaseoProviderUsageResult | null>;
+    }
+  >();
+  function readUsage(paseo: PaseoApi) {
+    if (typeof paseo.providers?.listUsage !== "function") return null;
+    let slot = usageByClient.get(paseo);
+    if (!slot) {
+      slot = {};
+      usageByClient.set(paseo, slot);
+    }
+    if (slot.cached && now() < slot.cached.expiresAt) return slot.cached.value;
+    return (slot.inFlight ??= Promise.resolve()
+      .then(() => paseo.providers.listUsage())
+      .then((value) => {
+        if (value)
+          slot.cached = { value, expiresAt: now() + DISPATCH_USAGE_TTL_MS };
+        return value;
+      })
+      .catch(() => null)
+      .finally(() => {
+        slot.inFlight = undefined;
+      }));
+  }
+
   return defineAgentTool({
     name: "paseo_team_dispatch",
     title: "Dispatch Paseo Team Member",
@@ -1455,7 +1515,7 @@ export function createTeamDispatchTool(
         .string()
         .min(1)
         .optional()
-        .describe("Optional preset name override."),
+        .describe("One-off preset for this dispatch only."),
       allowConcurrent: z
         .boolean()
         .optional()
@@ -1550,6 +1610,58 @@ export function createTeamDispatchTool(
             };
           }
 
+          const savedPreset = savedTaskDirectives(liveCallerMeta)?.teamOverride;
+          const explicitPreset = args.preset?.trim();
+          const rosterTool = formatPaseoToolName(
+            "paseo_team_roster",
+            caller.provider,
+          );
+          const presetNote = (config: PaseoTeamConfig) => {
+            if (!explicitPreset || !Object.hasOwn(config.teams, explicitPreset))
+              return "";
+            const current =
+              savedPreset && config.teams[savedPreset]
+                ? savedPreset
+                : resolveEffectiveTeam(config, cwd).teamName;
+            return current === explicitPreset
+              ? ""
+              : `\nThis preset override applies only to this dispatch. Call \`${rosterTool}({ preset: ${JSON.stringify(explicitPreset)} })\` to switch the conversation preset.`;
+          };
+
+          // Use one list request for lineage, reviewer independence and the developer guard.
+          const authorRole =
+            args.role === "code-reviewer"
+              ? "developer"
+              : args.role === "plan-reviewer"
+                ? "expert"
+                : null;
+          const loadTeam = async () => {
+            const liveMap = await fetchLiveAgentMap(paseo);
+            const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+            const ids = collectGroupCoordinatorIds(liveMap, caller.id, {
+              groupId:
+                typeof rawGroup === "string" ? rawGroup.trim() : undefined,
+            });
+            const members = [...liveMap.values()].filter(
+              (rec) =>
+                rec.id !== caller.id &&
+                !rec.background &&
+                !rec.archivedAt &&
+                !rec.handoffTo &&
+                rec.isTeamSubagent &&
+                rec.parentAgentId &&
+                ids.has(rec.parentAgentId),
+            );
+            const authors = authorRole
+              ? members.filter(
+                  (rec) =>
+                    canLinkTeamWorkspaces(rec, callerWs) &&
+                    inferTeamRole(rec) === authorRole,
+                )
+              : [];
+            return { ids, members, authors };
+          };
+
           // 1. Reuse existing subagent session (rework / follow-up / next step)
           if (args.agentId?.trim()) {
             const rawTargetId = args.agentId.trim();
@@ -1584,19 +1696,13 @@ export function createTeamDispatchTool(
             let targetRef = paseo.agents.ref(targetId);
             let target = await loadTarget(targetRef);
 
-            // Direct children need no list request. Resolve the lineage only for
-            // prefix lookup or a child of an earlier coordinator.
-            const liveMap =
-              !target.usable || target.record?.parentAgentId !== caller.id
-                ? await fetchLiveAgentMap(paseo)
+            const team =
+              authorRole ||
+              !target.usable ||
+              target.record?.parentAgentId !== caller.id
+                ? await loadTeam()
                 : null;
-            const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
-            const groupCoordIds = liveMap
-              ? collectGroupCoordinatorIds(liveMap, caller.id, {
-                  groupId:
-                    typeof rawGroup === "string" ? rawGroup.trim() : undefined,
-                })
-              : new Set([caller.id]);
+            const groupCoordIds = team?.ids ?? new Set([caller.id]);
             const belongsToTeam = (rec: LiveAgentRecord) =>
               rec.id !== caller.id &&
               !rec.background &&
@@ -1606,13 +1712,11 @@ export function createTeamDispatchTool(
               canLinkTeamWorkspaces(rec, callerWs);
 
             let reusableCandidates: LiveAgentRecord[] = [];
-            if (!target.usable && liveMap) {
-              reusableCandidates = [...liveMap.values()].filter(
+            if (!target.usable && team) {
+              reusableCandidates = team.members.filter(
                 (rec) =>
-                  belongsToTeam(rec) &&
-                  !rec.archivedAt &&
-                  (rec.status !== "closed" || rec.resumableClosed === true) &&
-                  !rec.handoffTo,
+                  canLinkTeamWorkspaces(rec, callerWs) &&
+                  (rec.status !== "closed" || rec.resumableClosed === true),
               );
 
               // Resolve a unique 6+ char prefix inside the same team tree safely.
@@ -1731,6 +1835,20 @@ export function createTeamDispatchTool(
               await targetRef.setMetadata(reuseMetaPatch).catch(() => {});
             }
 
+            let notes = reviewerOverlapNote(
+              team?.authors ?? [],
+              record.model ? `${record.provider}/${record.model}` : null,
+              record.workspaceId,
+              record.cwd,
+            );
+            if (explicitPreset) {
+              notes += "\nA reused subagent keeps its existing model.";
+              try {
+                notes += presetNote(loadConfig().config);
+              } catch {
+                // An unavailable preset must not prevent follow-up on an existing session.
+              }
+            }
             const resumedFromClosed = usableSnap.status === "closed";
             // Preserve the follow-up scope verbatim, especially for R2.
             try {
@@ -1750,7 +1868,7 @@ export function createTeamDispatchTool(
               };
             }
             return {
-              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.`,
+              text: `${resumedFromClosed ? "Resumed and sent" : "Sent"} follow-up task to ${args.role} subagent \`${targetId}\`. Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}`,
               structuredContent: {
                 agentId: targetId,
                 role: args.role,
@@ -1797,41 +1915,17 @@ export function createTeamDispatchTool(
 
           // Guard against premature review or expert dispatch while a Developer
           // in the same team and workspace is still running its active turn.
-          if (
-            (args.role === "code-reviewer" ||
-              args.role === "plan-reviewer" ||
-              args.role === "expert") &&
-            args.allowConcurrent !== true
-          ) {
-            const liveMap = await fetchLiveAgentMap(paseo);
-            const rawGroup = liveCallerMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
-            const groupCoordIds = collectGroupCoordinatorIds(
-              liveMap,
-              caller.id,
-              {
-                groupId:
-                  typeof rawGroup === "string" ? rawGroup.trim() : undefined,
-              },
-            );
+          const guardDeveloper =
+            (authorRole !== null || args.role === "expert") &&
+            !args.allowConcurrent;
+          const { members, authors } =
+            authorRole || guardDeveloper
+              ? await loadTeam()
+              : { members: [], authors: [] };
+          if (guardDeveloper) {
             const requestedGroup = args.group?.trim();
-            const runningDevelopers = [...liveMap.values()].filter((rec) => {
-              if (
-                rec.id === caller.id ||
-                rec.background ||
-                rec.archivedAt ||
-                rec.handoffTo ||
-                !rec.isTeamSubagent ||
-                !rec.parentAgentId ||
-                !groupCoordIds.has(rec.parentAgentId)
-              ) {
-                return false;
-              }
-              if (
-                inferTeamRole({ labels: rec.labels, title: rec.title }) !==
-                "developer"
-              ) {
-                return false;
-              }
+            const runningDevelopers = members.filter((rec) => {
+              if (inferTeamRole(rec) !== "developer") return false;
               if (!hasActiveTurn(rec)) return false;
               if (requestedGroup && rec.groupId?.trim() === requestedGroup) {
                 return false;
@@ -1856,14 +1950,10 @@ export function createTeamDispatchTool(
           }
 
           const { providers } = await readProviderCatalog(paseo, cwd);
-          const eff = resolveEffectiveTeam(loadAndUpgradeConfig().config, cwd, {
-            teamOverride:
-              args.preset ?? savedTaskDirectives(liveCallerMeta)?.teamOverride,
+          const { config } = loadAndUpgradeConfig();
+          const eff = resolveEffectiveTeam(config, cwd, {
+            teamOverride: explicitPreset || savedPreset,
           });
-          const rosterTool = formatPaseoToolName(
-            "paseo_team_roster",
-            caller.provider,
-          );
           const unset = unsetRoles(eff.preset, "en");
           if (unset.length > 0) {
             return {
@@ -1889,11 +1979,9 @@ export function createTeamDispatchTool(
             : undefined;
           const spec = memberSpec(eff.preset, args.role, slotIndex ?? 0);
 
-          let usageResponse: unknown = null;
-          if (typeof paseo.providers?.listUsage === "function") {
-            usageResponse = await paseo.providers.listUsage().catch(() => null);
-          }
-
+          const usageResponse = spec.fallbacks?.length
+            ? await readUsage(paseo)
+            : null;
           const launch = resolveRoleLaunchSpec({
             role: args.role,
             spec,
@@ -1943,7 +2031,7 @@ export function createTeamDispatchTool(
             metadata: {
               [TEAM_SUBAGENT_METADATA_KEY]: true,
               [TEAM_DISPATCHED_METADATA_KEY]: true,
-              ...(args.preset
+              ...(explicitPreset
                 ? {
                     [TEAM_DIRECTIVES_METADATA_KEY]: {
                       teamOverride: eff.teamName,
@@ -1954,6 +2042,14 @@ export function createTeamDispatchTool(
             prompt: withMemberFocus(args.prompt, spec.focus, args.role),
           };
 
+          const notes =
+            presetNote(config) +
+            reviewerOverlapNote(
+              authors,
+              launch.providerArg,
+              targetWorkspaceId,
+              targetWorkspaceDir,
+            );
           const createdHandle = workspace
             ? await workspace.agents.create(createPayload)
             : await paseo.agents.create({
@@ -1962,7 +2058,7 @@ export function createTeamDispatchTool(
               });
 
           return {
-            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}`,
             structuredContent: {
               agentId: createdHandle.id,
               workspaceId: targetWorkspaceId,
@@ -2618,6 +2714,7 @@ export function inferTeamRole(options: {
 }
 
 export interface LiveAgentRecord {
+  lastUsage?: AgentSnapshotLike["lastUsage"];
   id: string;
   workspaceId: string | null;
   parentAgentId: string | null;
@@ -2707,6 +2804,9 @@ export function toLiveAgentRecord(
     title,
     cwd: typeof a.cwd === "string" ? a.cwd : "",
     status,
+    ...(a.lastUsage && typeof a.lastUsage === "object"
+      ? { lastUsage: a.lastUsage as AgentSnapshotLike["lastUsage"] }
+      : {}),
     provider: typeof a.provider === "string" ? a.provider : "agent",
     model: typeof a.model === "string" ? a.model : null,
     thinkingOptionId:

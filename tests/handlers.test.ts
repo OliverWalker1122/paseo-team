@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { AgentToolContext } from "@getpaseo/plugin/server";
 import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { z } from "zod";
 import { saveConfig } from "../server/config-store.ts";
@@ -1372,6 +1373,9 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
       },
     },
     agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
       ref(agentId: string) {
         return {
           id: agentId,
@@ -1467,7 +1471,12 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
   );
 
   const revRes = await tool.execute(
-    { role: "code-reviewer", slot: 1, prompt: "独立全量审查" },
+    {
+      role: "code-reviewer",
+      slot: 1,
+      prompt: "独立全量审查",
+      allowConcurrent: true,
+    },
     {
       agent: {
         id: "coord-1",
@@ -1547,6 +1556,11 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     );
     assert.notEqual(result.isError, true);
     assert.equal(sentPrompts.at(-1)!.text, followUp);
+    assert.doesNotMatch(
+      result.text!,
+      /paseo_team_roster|only to this dispatch/,
+    );
+    if (preset) assert.match(result.text!, /keeps its existing model/);
   }
 
   // 3. Rejects nested subagent calls AND rejects superseded coordinators after handoff
@@ -3312,7 +3326,12 @@ test("startTeamTask preserves conversation teamOverride, resets task-scoped flag
     accept: () => acceptSend,
   });
   const paseo = Object.assign({}, makeMockPaseo().paseo, {
-    agents: sdk.agents,
+    agents: {
+      ...sdk.agents,
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+    },
   });
 
   // 1. Pin conversation to Fast, then start a plain `/paseo-team fix login bug`
@@ -4781,4 +4800,276 @@ test("createTeamDispatchTool reuse updates activeGroup/activeScope metadata and 
   );
   assert.notEqual(res3.isError, true);
   assert.equal(metadataPatches.length, patchCountBefore);
+});
+
+function dispatchHarness(
+  t: test.TestContext,
+  listUsage: () => Promise<unknown>,
+) {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "paseo-dispatch-"));
+  const prev = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = cwd;
+  t.after(() => {
+    if (prev === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prev;
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    projects: {},
+    teams: {
+      Default: readyPreset,
+      Switch: {
+        ...readyPreset,
+        developer: {
+          model: "claude/claude-opus-5-5",
+          fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+        },
+        codeReviewers: [
+          {
+            model: "claude/claude-opus-5-5",
+            fallbacks: [{ model: "codex/gpt-6.2-astra" }],
+          },
+        ],
+      },
+    },
+  });
+  const agent = {
+    id: "coord",
+    parentAgentId: null,
+    title: "Coordinator",
+    background: false,
+    workspaceId: "main",
+    cwd,
+    provider: "codex",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  const mock = makeMockPaseo([agent]);
+  const sent: SentMessage[] = [];
+  const sdk = offlineClient(sent, { agents: mock.byId });
+  const created: string[] = [];
+  let lists = 0;
+  const agents = {
+    ...sdk.agents,
+    async list() {
+      lists++;
+      return { entries: [...mock.byId.values()].map((agent) => ({ agent })) };
+    },
+    async create({ config }: { config: { provider: string } }) {
+      created.push(config.provider);
+      return { id: `created-${created.length}` };
+    },
+  };
+  const contextFor = (readUsage: typeof listUsage): AgentToolContext => ({
+    agent,
+    signal: new AbortController().signal,
+    paseo: {
+      agents,
+      providers: {
+        snapshot: async () => ({ entries: [] }),
+        listUsage: readUsage,
+      },
+    } as unknown as AgentToolContext["paseo"],
+  });
+  return {
+    ctx: contextFor(listUsage),
+    contextFor,
+    agents: mock.byId,
+    sent,
+    created,
+    lists: () => lists,
+  };
+}
+
+const exhaustedClaude = {
+  providers: [
+    {
+      providerId: "claude",
+      status: "available",
+      windows: [{ id: "5h", usedPct: 100 }],
+    },
+    {
+      providerId: "codex",
+      status: "available",
+      windows: [{ id: "5h", usedPct: 10 }],
+    },
+  ],
+};
+
+test("dispatch notes compare persisted presets and actual reviewer models across teams, workspaces and reuse", async (t) => {
+  const h = dispatchHarness(t, async () => exhaustedClaude);
+  const tool = createTeamDispatchTool();
+  const author = {
+    id: "dev",
+    workspaceId: "main",
+    parentAgentId: "coord",
+    status: "idle",
+    provider: "codex",
+    model: "gpt-6.2-astra",
+    labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+  h.agents.set("dev", author);
+  const newer = {
+    ...author,
+    provider: "claude",
+    model: "claude-opus-5-5",
+    updatedAt: "2026-02-01T00:00:00Z",
+  };
+  h.agents.set("remote", { ...newer, id: "remote", workspaceId: "other" });
+  h.agents.set("foreign", {
+    ...newer,
+    id: "foreign",
+    parentAgentId: "other-coord",
+  });
+  h.agents.set("archived", {
+    ...newer,
+    id: "archived",
+    archivedAt: newer.updatedAt,
+  });
+  const review = (preset?: string) =>
+    tool.execute({ role: "code-reviewer", prompt: "Review", preset }, h.ctx);
+  const first = await review("Switch");
+  assert.equal(h.lists(), 1);
+  assert.deepEqual(h.created, ["codex/gpt-6.2-astra"]);
+  assert.match(
+    first.text!,
+    /only to this dispatch.*mcp__paseo__paseo_team_roster\(\{ preset: "Switch" \}\)/,
+  );
+  assert.match(
+    first.text!,
+    /Same-model review:.*developer `dev`.*codex\/gpt-6.2-astra.*cross-model reviewer slot/,
+  );
+  assert.deepEqual(h.agents.get("coord")!.metadata, {
+    [TEAM_ENABLED_METADATA_KEY]: true,
+  });
+
+  const saved = {
+    [TEAM_ENABLED_METADATA_KEY]: true,
+    [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride: "Switch" },
+  };
+  h.agents.get("coord")!.metadata = saved;
+  h.agents.set("recent", { ...newer, id: "recent" });
+  const same = await review("Switch");
+  assert.ok(!same.isError);
+  assert.doesNotMatch(same.text!, /only to this dispatch|Same-model/);
+  const reset = await review("Default");
+  assert.match(reset.text!, /only to this dispatch/);
+  assert.match(reset.text!, /Same-model review:.*developer `recent`/);
+  h.agents.set("expert", {
+    ...author,
+    id: "expert",
+    workspaceId: "other",
+    labels: { [TEAM_ROLE_LABEL_KEY]: "expert" },
+  });
+  h.agents.set("plan", {
+    ...author,
+    id: "plan",
+    labels: { [TEAM_ROLE_LABEL_KEY]: "plan-reviewer" },
+  });
+  const reuse = await tool.execute(
+    { role: "plan-reviewer", agentId: "plan", preset: "Default", prompt: "R2" },
+    h.ctx,
+  );
+  assert.match(reuse.text!, /Same-model review:.*expert `expert`/);
+  assert.match(reuse.text!, /keeps its existing model/);
+  assert.match(
+    reuse.text!,
+    /only to this dispatch.*paseo_team_roster.*"Default"/,
+  );
+  assert.equal(h.sent[0].text, "R2");
+  assert.deepEqual(h.agents.get("coord")!.metadata, saved);
+  h.agents.get("expert")!.provider = "different";
+  const otherProvider = await tool.execute(
+    { role: "plan-reviewer", agentId: "plan", prompt: "Again" },
+    h.ctx,
+  );
+  assert.ok(!otherProvider.isError);
+  assert.doesNotMatch(
+    otherProvider.text!,
+    /Same-model|only to this dispatch|keeps its existing model/,
+  );
+  const samePreset = await tool.execute(
+    {
+      role: "plan-reviewer",
+      agentId: "plan",
+      preset: "Switch",
+      prompt: "Follow up",
+    },
+    h.ctx,
+  );
+  assert.match(samePreset.text!, /keeps its existing model/);
+  assert.doesNotMatch(
+    samePreset.text!,
+    /paseo_team_roster|only to this dispatch/,
+  );
+});
+
+test("dispatch skips usage without backups and shares in-flight and successful reads for 30s per tool", async (t) => {
+  let calls = 0;
+  let time = 0;
+  const h = dispatchHarness(t, async () => {
+    calls++;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (calls === 2) throw new Error("usage unavailable");
+    return exhaustedClaude;
+  });
+  const newTool = () => createTeamDispatchTool({ now: () => time });
+  const tool = newTool();
+  const run = async (role: string, preset: string, dispatch = tool) => {
+    const result = await dispatch.execute(
+      { role, preset, prompt: "Check" },
+      h.ctx,
+    );
+    assert.ok(!result.isError, result.text);
+  };
+  await run("developer", "Default");
+  await run("expert", "Switch");
+  assert.equal(calls, 0);
+  await Promise.all([run("developer", "Switch"), run("devops", "Switch")]);
+  assert.equal(calls, 1);
+  assert.deepEqual(h.created.slice(-2), [
+    "codex/gpt-6.2-astra",
+    "codex/gpt-6.2-astra",
+  ]);
+  time = 29_999;
+  await run("developer", "Switch");
+  assert.equal(calls, 1);
+  time++;
+  await run("developer", "Switch");
+  assert.equal(calls, 2);
+  assert.equal(h.created.at(-1), "claude/claude-opus-5-5");
+  await run("developer", "Switch");
+  assert.equal(calls, 3, "failed lookups are not cached");
+  assert.equal(h.created.at(-1), "codex/gpt-6.2-astra");
+  await run("developer", "Switch", newTool());
+  assert.equal(calls, 4);
+});
+
+test("one dispatch tool isolates in-flight and cached usage by Paseo client", async (t) => {
+  let firstCalls = 0;
+  let secondCalls = 0;
+  const h = dispatchHarness(t, async () => {
+    firstCalls++;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    return exhaustedClaude;
+  });
+  const other = h.contextFor(async () => {
+    secondCalls++;
+    return { providers: [] };
+  });
+  const tool = createTeamDispatchTool({ now: () => 0 });
+  const run = async (ctx: AgentToolContext) => {
+    const result = await tool.execute(
+      { role: "developer", preset: "Switch", prompt: "Check" },
+      ctx,
+    );
+    assert.ok(!result.isError, result.text);
+    return (result.structuredContent as { provider: string }).provider;
+  };
+  const expected = ["codex/gpt-6.2-astra", "claude/claude-opus-5-5"];
+  assert.deepEqual(await Promise.all([run(h.ctx), run(other)]), expected);
+  assert.deepEqual([await run(h.ctx), await run(other)], expected);
+  assert.deepEqual([firstCalls, secondCalls], [1, 1]);
 });

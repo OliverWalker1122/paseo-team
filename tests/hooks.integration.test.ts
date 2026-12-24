@@ -73,7 +73,7 @@ const samplePreset = {
 
 function createServerHarness(
   t: test.TestContext,
-  opts?: { permissionNotifyDelayMs?: number },
+  opts?: { permissionNotifyDelayMs?: number; reload?: () => Promise<void> },
 ) {
   const baseDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-v7-int-"));
   const prevCfg = process.env.XDG_CONFIG_HOME;
@@ -216,6 +216,7 @@ function createServerHarness(
       },
       ref(agentId: string) {
         return {
+          reload: opts?.reload,
           async refresh() {
             const agent = agentDirectory.get(agentId);
             return agent ? { agent } : null;
@@ -2092,6 +2093,16 @@ test("post-compaction coordinator reload re-injects Team protocol, tool signatur
     },
   });
 
+  for (let i = 0; i < 15; i++) {
+    const id = `old-${i}`;
+    h.agentDirectory.set(id, {
+      ...h.agentDirectory.get("dev-live-1"),
+      id,
+      updatedAt: new Date(i * 1000).toISOString(),
+      status: i === 0 ? "running" : i === 14 ? "closed" : "idle",
+    });
+  }
+
   // 1. Coordinator exceeds 300k -> plugin sends `/compact`
   await h.invokeHook("agent.turn.after", {
     agent: {
@@ -2159,4 +2170,137 @@ test("post-compaction coordinator reload re-injects Team protocol, tool signatur
   assert.ok(refresh, "Expected post-compact refresh block on session reopen");
   assert.match(refresh, /`dev-live-1`.*workspaceId=`wks_wt_9`/);
   assert.match(refresh, /mcp_paseo_paseo_team_dispatch/);
+  assert.equal(refresh.match(/\| status=/g)?.length, 12);
+  assert.match(refresh, /3 additional subagents omitted/);
+  assert.match(refresh, /`old-0`.*status=running/);
+  assert.match(refresh, /`old-13`/);
+  assert.doesNotMatch(refresh, /`old-(1|2|3|14)`|status=closed/);
 });
+
+for (const scenario of [
+  "failure",
+  "failure after open",
+  "no open",
+  "injected",
+  "zero output",
+] as const) {
+  test(`post-compact callback after a coordinator follow-up with ${scenario}`, async (t) => {
+    let reloads = 0;
+    let injected = false;
+    const h = createServerHarness(t, {
+      async reload() {
+        reloads++;
+        if (scenario !== "no open" && scenario !== "failure")
+          injected = await open();
+        if (scenario.startsWith("failure"))
+          throw new Error("ACP session does not expose model configuration");
+      },
+    });
+    saveConfig({
+      schemaVersion: 5,
+      default: "Standard",
+      projects: {},
+      teams: { Standard: samplePreset },
+      coordinatorAutoCompactTokens: 300_000,
+    });
+    const coord = {
+      id: "coord",
+      workspaceId: "ws",
+      cwd: h.workspaceDir,
+      parentAgentId: null,
+      provider: "antigravity",
+      title: "Coordinator",
+      background: false,
+      status: "idle",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      lastUsage: {
+        outputTokens: 90,
+        contextWindowUsedTokens: 320_000,
+        contextWindowMaxTokens: 1_048_576,
+      },
+    };
+    const child = {
+      ...coord,
+      id: "ops",
+      title: "DevOps",
+      parentAgentId: coord.id,
+      labels: { [TEAM_ROLE_LABEL_KEY]: "devops" },
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+      lastUsage: {
+        contextWindowUsedTokens: 65000,
+        contextWindowMaxTokens: 100000,
+      },
+    };
+    h.agentDirectory.set(coord.id, coord);
+    h.agentDirectory.set(child.id, child);
+    const open = async (
+      reason: "refresh" | "resume" = "refresh",
+    ): Promise<boolean> => {
+      const result = (await h.invokeHook("agent.open.before", {
+        request: {
+          ...coord,
+          agentId: coord.id,
+          purpose: "interactive",
+          reason,
+          labels: {},
+          appendSystemPrompt: [],
+          tools: [],
+        },
+      })) as { appendSystemPrompt: string[] };
+      return result.appendSystemPrompt.some((p) =>
+        p.startsWith("[Team Post-Compact Context Refresh]"),
+      );
+    };
+    const finish = (
+      { lastUsage: _usage, ...agent }: typeof coord | typeof child,
+      turnId: string,
+    ) =>
+      h.invokeHook("agent.turn.after", {
+        agent,
+        turnId,
+        outcome: { kind: "completed" },
+      });
+    await finish(coord, "long");
+    assert.equal(h.sentMessages[0]?.text, "/compact");
+    coord.lastUsage.outputTokens = 0;
+    await finish(coord, "compact");
+    assert.equal(reloads, 1);
+    assert.equal(injected, scenario !== "failure" && scenario !== "no open");
+    if (scenario === "failure after open") {
+      assert.equal(
+        await open("resume"),
+        true,
+        "the follow-up session needs the note consumed by the failed launch",
+      );
+      assert.equal(
+        await open("resume"),
+        false,
+        "the restored note is one-shot",
+      );
+    }
+    coord.lastUsage.contextWindowUsedTokens = 10_000;
+    coord.lastUsage.outputTokens = scenario === "zero output" ? 0 : 50;
+    await finish(coord, "user-follow-up");
+    await finish(child, "first");
+    const callback = h.sentMessages[1].text;
+    assert.match(callback, /\[Team Subagent Result\]/);
+    assert.match(
+      callback,
+      /High context usage: 65% .*fresh session.*periodic check/,
+    );
+    assert.equal(
+      callback.startsWith("[Team Post-Compact Context Refresh]"),
+      scenario !== "injected",
+    );
+    assert.equal(
+      await open(),
+      false,
+      "successful callback retires both channels",
+    );
+    await finish(child, "second");
+    assert.match(h.sentMessages[2].text, /^\[Team Subagent Result\]/);
+  });
+}

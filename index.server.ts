@@ -1005,16 +1005,17 @@ export default function contribute(
           }
         }
 
-        // The SDK scopes appended instructions to this open.
-        const postCompactNote = teamEnabled
-          ? failover.consumePostCompactSystemNote(request.agentId)
-          : null;
         const prompts = [...existingPrompts];
         let promptChanged = false;
         if (!prompts.includes(guide)) {
           prompts.push(guide);
           promptChanged = true;
         }
+        // Consume only when assembling the enabled coordinator's open prompt.
+        // Reload success is tracked separately because this hook runs before it resolves.
+        const postCompactNote = teamEnabled
+          ? failover.consumePostCompactSystemNote(request.agentId)
+          : null;
         if (postCompactNote && !prompts.includes(postCompactNote)) {
           prompts.push(postCompactNote);
           promptChanged = true;

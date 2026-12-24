@@ -366,6 +366,8 @@ function createFailoverEnv(
 
   const agents = new Map<string, Record<string, unknown>>();
   const timelines = new Map<string, Array<Record<string, unknown>>>();
+  const refreshRequests: string[] = [];
+  const snapshotOnly = new Map<string, Record<string, unknown>>();
   const timelineRequests: Array<{
     agentId: string;
     options?: Record<string, unknown>;
@@ -527,7 +529,8 @@ function createFailoverEnv(
       ref(agentId: string) {
         return {
           async refresh() {
-            const agent = agents.get(agentId);
+            refreshRequests.push(agentId);
+            const agent = agents.get(agentId) ?? snapshotOnly.get(agentId);
             return agent ? { agent } : null;
           },
           async setMetadata(patch: Record<string, unknown>) {
@@ -569,6 +572,8 @@ function createFailoverEnv(
     cwd,
     agents,
     timelines,
+    snapshotOnly,
+    refreshRequests,
     timelineRequests,
     appendedItems,
     coordinatorStarts,
@@ -653,6 +658,12 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
     labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
     createdAt: "2026-11-28T09:42:00.000Z",
     updatedAt: "2026-11-28T09:55:00.000Z",
+  });
+  env.agents.set("closed-dev", {
+    ...env.agents.get("dev-1"),
+    id: "closed-dev",
+    status: "closed",
+    persistence: { sessionId: "resume-dev" },
   });
   env.agents.set("rev-1", {
     id: "rev-1",
@@ -779,6 +790,7 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
   assert.equal(env.createdAgents[0].options.prompt, undefined);
   const handoffPrompt = String(env.coordinatorStarts.get("backup-coord-1"));
   assert.match(handoffPrompt, /dev-1/);
+  assert.match(handoffPrompt, /closed-dev/);
   assert.doesNotMatch(handoffPrompt, /workspaceId=/);
   assert.match(
     handoffPrompt,
@@ -2268,6 +2280,10 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
     workspaceId: "wks_1",
     parentAgentId: "coord-off",
     cwd: env.cwd,
+    lastUsage: {
+      contextWindowUsedTokens: 75_000,
+      contextWindowMaxTokens: 100_000,
+    },
     provider: "claude",
     model: "claude-opus-5-5",
     title: "Plan Reviewer #1",
@@ -2314,6 +2330,7 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
   );
   assert.match(env.sentMessages[0].text, /slot=3 · `codex\/gpt-6\.2-astra`/);
   assert.doesNotMatch(env.sentMessages[0].text, /slot=1/);
+  assert.match(env.sentMessages[0].text, /High context usage: 75%/);
 });
 
 test("formatSubagentDeliverySummary never truncates blocking items and persists long replies to disk", (t) => {
@@ -3085,6 +3102,14 @@ test("SDK stream restores adjacent verdict chunks, then defers one merged report
       },
     });
   }
+  env.agents.get("a")!.lastUsage = {
+    contextWindowUsedTokens: 186000,
+    contextWindowMaxTokens: 258000,
+  };
+  env.agents.get("b")!.lastUsage = {
+    contextWindowUsedTokens: 64999,
+    contextWindowMaxTokens: 100000,
+  };
   const chunk = (text: string, turnId = a.turnId, messageId = "same") => ({
     turnId,
     item: { type: "assistant_message", messageId, text },
@@ -3120,7 +3145,12 @@ test("SDK stream restores adjacent verdict chunks, then defers one merged report
   assert.equal(env.sentMessages.length, 1);
   const { text, options } = env.sentMessages[0];
   assert.match(text, /Parallel Results/);
-  assert.match(text, /REQUEST_CHANGES\nblocking: a.ts:1 broken/);
+  assert.match(
+    text,
+    /REQUEST_CHANGES\nblocking: a.ts:1 broken\nHigh context usage: 72% \(186k\/258k tokens\)/,
+  );
+  assert.equal(text.match(/High context usage/g)?.length, 1);
+  assert.doesNotMatch(text.split("### 2.")[1], /High context usage/);
   assert.match(text, /APPROVE\nverified/);
   assert.doesNotMatch(
     text,
@@ -3136,7 +3166,18 @@ test("legacy host keeps busy single replies and notifications, then delivers wit
   t.after(() => manager.dispose());
   const coord = reviewTurn("coord", "work");
   const child = reviewTurn("a", "review-a");
-  env.agents.set("coord", { ...coord.agent, status: "running" });
+  env.agents.set("coord", { ...coord.agent, status: "idle" });
+  env.timelines.set("coord", [
+    { turnId: "compact", item: { type: "user_message", text: "/compact" } },
+  ]);
+  await manager.onTurnEnded(reviewTurn("coord", "compact"), env.paseo);
+  env.agents.get("coord")!.status = "running";
+  env.timelines.set("coord", [
+    {
+      turnId: "work",
+      item: { type: "assistant_message", text: "Continuing." },
+    },
+  ]);
   env.agents.set("a", { ...child.agent, status: "idle" });
   env.timelines.set("a", [
     { item: { type: "assistant_message", text: "stale" } },
@@ -3148,7 +3189,11 @@ test("legacy host keeps busy single replies and notifications, then delivers wit
   env.agents.get("coord")!.status = "idle";
   await manager.onTurnEnded(coord, env.paseo);
   assert.equal(env.sentMessages.length, 2);
-  assert.match(env.sentMessages[0].text, /APPROVE/);
+  assert.match(
+    env.sentMessages[0].text,
+    /^\[Team Post-Compact Context Refresh\][\s\S]*APPROVE/,
+  );
+  assert.equal(manager.consumePostCompactSystemNote("coord"), null);
   assert.doesNotMatch(env.sentMessages[0].text, /stale/);
   assert.equal(env.sentMessages[1].text, "waiting");
   for (const { options } of env.sentMessages) {
@@ -4471,7 +4516,7 @@ test("CoordinatorFailoverManager handles Antigravity /compact CHECKPOINT usage w
   );
 });
 
-test("post-compact context refresh injects fresh subagent state into parallel batches and notifyCoordinator, and clears after normal coordinator turns", async (t) => {
+test("post-compact context refresh injects fresh subagent state into parallel batches and notifyCoordinator, and survives normal turns without reload", async (t) => {
   const env = createFailoverEnv(t);
   let nowMs = Date.parse("2026-12-20T10:00:00.000Z");
   const manager = new CoordinatorFailoverManager({
@@ -4736,7 +4781,8 @@ test("post-compact context refresh injects fresh subagent state into parallel ba
     /^\[Team Post-Compact Context Refresh\][\s\S]*\[Team Subagent Question\]/,
   );
 
-  // 3. Normal non-compact coordinator turn clears pending delivery refresh so later deliveries stay clean
+  assert.equal(manager.consumePostCompactSystemNote("coord-par"), null);
+  // 3. Without reload support a normal coordinator turn cannot confirm injection.
   env.timelines.set("coord-par", [
     { turnId: "t-c3", item: { type: "user_message", text: "/compact" } },
   ]);
@@ -4810,10 +4856,11 @@ test("post-compact context refresh injects fresh subagent state into parallel ba
     env.paseo,
   );
   assert.equal(env.sentMessages.length, 4);
-  assert.doesNotMatch(
+  assert.match(
     env.sentMessages[3].text,
-    /\[Team Post-Compact Context Refresh\]/,
+    /^\[Team Post-Compact Context Refresh\][\s\S]*Late report\./,
   );
+  assert.equal(manager.consumePostCompactSystemNote("coord-par"), null);
 });
 
 test("provider switch and provider_switch timeline entries do not falsely trigger compaction detection", async (t) => {
@@ -5543,4 +5590,78 @@ test("bridged subagent results use steer for Antigravity coordinators and queue 
   assert.equal(env.sentMessages[1].agentId, "coord-claude");
   assert.equal(env.sentMessages[1].options.sourceAgentId, "dev-claude");
   assert.equal(env.sentMessages[1].options.activeTurnBehavior, "queue");
+});
+
+test("result hints only request a shared snapshot for missing list entries", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  env.agents.set("coord", {
+    ...reviewTurn("coord", "work").agent,
+    status: "idle",
+  });
+  const usage = {
+    contextWindowUsedTokens: 70000,
+    contextWindowMaxTokens: 100000,
+  };
+  const child = reviewTurn("member", "first");
+  env.agents.set("member", {
+    ...child.agent,
+    status: "idle",
+    lastUsage: usage,
+  });
+  const reads = () =>
+    env.refreshRequests.filter((id) => id === "member").length;
+  const finish = async (turnId: string) => {
+    env.timelines.set("member", [
+      {
+        turnId,
+        item: {
+          type: "assistant_message",
+          text: "Verdict: APPROVE | Blocking: 0",
+        },
+      },
+    ]);
+    await manager.onTurnEnded({ ...child, turnId }, env.paseo);
+    const text = env.sentMessages.at(-1)!.text;
+    assert.match(text, /Verdict: APPROVE \| Blocking: 0/);
+    return text;
+  };
+  assert.match(await finish("listed"), /High context usage: 70%/);
+  assert.equal(reads(), 0);
+  delete env.agents.get("member")!.lastUsage;
+  assert.doesNotMatch(
+    await finish("listed-without-usage"),
+    /High context usage/,
+  );
+  assert.equal(reads(), 0);
+  env.agents.delete("member");
+  assert.doesNotMatch(await finish("missing"), /High context usage/);
+  assert.equal(reads(), 1);
+  saveConfig({
+    schemaVersion: 5,
+    default: "Test",
+    projects: {},
+    teams: {
+      Test: {
+        developer: { model: "codex/dev" },
+        expert: { model: "claude/expert" },
+        codeReviewers: [{ model: "codex/review" }],
+        planReviewers: [{ model: "codex/review" }],
+      },
+    },
+    coordinatorFailover: { strategy: "handoff", fallbacks: [] },
+  });
+  env.snapshotOnly.set("member", {
+    ...child.agent,
+    status: "idle",
+    lastUsage: usage,
+  });
+  assert.match(await finish("failover"), /High context usage: 70%/);
+  assert.equal(
+    reads(),
+    2,
+    "failover and callback share one refresh when the list omits the subagent",
+  );
+  assert.equal(env.sentMessages.length, 4);
 });

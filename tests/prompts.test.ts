@@ -21,6 +21,7 @@ import {
   buildPostCompactTeamRefreshNote,
   buildReviewerPrompt,
   buildSubagentHandoffPrompt,
+  buildSubagentContextHint,
   buildSupersededCoordinatorNotice,
   COORDINATOR_ROSTER_HINT,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
@@ -846,6 +847,18 @@ test("coordinator protocol embeds static minimal tool signatures and reviewers u
   });
   assert.match(refreshNote, /\[Team Post-Compact Context Refresh\]/);
   assert.match(refreshNote, /mcp_paseo_paseo_team_dispatch/);
+  assert.match(
+    refreshNote,
+    /Paseo daemon-managed sessions.*compaction, reload.*All your subagents and background tasks have been stopped due to server restart.*do not affect them/i,
+  );
+  assert.match(
+    refreshNote,
+    /Do not assume they stopped or blindly re-dispatch/,
+  );
+  assert.match(
+    agyProtocol,
+    /mcp_paseo_paseo_team_roster\(\{ preset: "\.\.\." \}\).*persists across compactions.*mcp_paseo_paseo_team_dispatch.*one dispatch only/,
+  );
   assert.match(refreshNote, /Active Preset: `Standard`/);
   assert.match(refreshNote, /`dev-48d0fb33`.*workspaceId=`wks_wt1`/);
   assert.doesNotMatch(refreshNote, CJK_PATTERN);
@@ -991,4 +1004,43 @@ test("coordinator protocol and post-compact refresh forbid in-turn timers and st
     codexRefresh,
     /without polling or setting in-turn timers \(use `mcp__paseo__create_heartbeat` for periodic checks\)/,
   );
+});
+
+test("subagent context warnings use exact thresholds before rounding and ignore invalid usage", () => {
+  const hint = (used: number, max: number) =>
+    buildSubagentContextHint({
+      contextWindowUsedTokens: used,
+      contextWindowMaxTokens: max,
+    });
+  assert.equal(buildSubagentContextHint(undefined), undefined);
+  assert.equal(buildSubagentContextHint({ outputTokens: 4 }), undefined);
+  for (const [used, max] of [
+    [64999, 100000],
+    [1, 0],
+    [1, -2],
+    [Infinity, 100],
+    [12, NaN],
+  ]) {
+    assert.equal(hint(used, max), undefined);
+  }
+  const warning = hint(650, 1000)!;
+  assert.match(warning, /65% \(650\/1000 tokens\).*fresh session.*agentId/);
+  assert.doesNotMatch(warning, /Verdict:|blocking:|\n/i);
+  assert.doesNotMatch(warning, CJK_PATTERN);
+});
+
+test("post-compact omission count agrees with the number of omitted subagents", () => {
+  const note = (length: number) =>
+    buildPostCompactTeamRefreshNote({
+      preservedSubagents: Array.from({ length }, (_, i) => ({
+        agentId: String(i),
+        role: "developer",
+        modelBadge: "codex/dev",
+        status: "idle",
+        title: "Developer",
+      })),
+    });
+  assert.doesNotMatch(note(12), /additional subagent/);
+  assert.match(note(13), /1 additional subagent omitted\./);
+  assert.match(note(14), /2 additional subagents omitted\./);
 });

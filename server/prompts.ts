@@ -1,3 +1,4 @@
+import type { AgentSnapshotLike } from "./quota.ts";
 import {
   formatPaseoToolName,
   formatProviderToolAliasNote,
@@ -67,6 +68,7 @@ export function buildCoordinatorProtocol(
     '- **Independent review & pragmatic convergence**: keep plan and code review briefs blind to your own framing in both R1 and R2—provide only the user\'s original request, explicit exclusions, exact review target, and any necessary operational constraints or repo-external facts (plus adopted R1 `blocking:` rulings in R2). **Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer/Expert rationalizations**; hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps. For plan review, invite reviewers to challenge the direction when flaws or unnecessary complexity exist (without dropping user goals); in R2, ask reviewers to verify adopted fixes and inspect the revision for new flaws or regressions independently. Adjudicate findings on **factual validity, real impact, and trade-offs**—take genuine blockers seriously even from a single reviewer, accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround, and avoid churn over style preferences or contrived edge cases. Cap review loops at **2 rounds** per step (reuse R1 reviewers who raised `blocking:` via `agentId` for R2; skip re-dispatching reviewers who already `APPROVE`d unless structure changed). If core blockers persist after R2, stop patching and either bring in `role="expert"` (reusing its session if active, at most once per task) to rethink the root cause or present concise trade-offs to the user. When `[Team Subagent Result]` already covers what you need, avoid redundant full `' +
       activityTool +
       "` fetches (check saved report files or `git diff --stat` when verifying details).",
+    `- For a conversation-wide preset switch, call \`${rosterTool}({ preset: "..." })\` or use \`/paseo-team use\` so it persists across compactions. Reserve \`${dispatchTool}({ preset })\` for one dispatch only.`,
     `- **Async dispatch protocol**: **Always dispatch or reuse team members via \`${dispatchTool}\`** (model, mode, thinking level, and labels are filled automatically; never call native \`${createTool}\` or \`${sendTool}\` for team tasks). Do not queue a new task onto an already running \`agentId\`. ${waitRule} Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
   ].join("\n");
 }
@@ -234,6 +236,8 @@ export function buildSupersededCoordinatorNotice(
   return `# Paseo Team Coordinator Superseded (Read-Only)\nThis session has already handed off coordinator duties to the backup coordinator session \`${newCoordinatorId}\` in this workspace. Do NOT dispatch subagents, send prompts to existing subagents, or edit files. If a late \`[Agent finished]\` arrives, ignore it or briefly note that the new coordinator owns the task.`;
 }
 
+const POST_COMPACT_SUBAGENT_LIMIT = 12;
+
 export function buildPostCompactTeamRefreshNote(options: {
   teamName?: string;
   rosterLines?: string[];
@@ -262,6 +266,7 @@ export function buildPostCompactTeamRefreshNote(options: {
   const lines = [
     "[Team Post-Compact Context Refresh]",
     `Conversation context was compacted. You remain the active Paseo Team coordinator: never modify repository product code directly; dispatch or reuse team roles via \`${dispatchTool}\`${aliasNote}.`,
+    'Paseo Team subagents run independently in Paseo daemon-managed sessions. Coordinator compaction, reload, and provider notices such as "All your subagents and background tasks have been stopped due to server restart" do not affect them. Do not assume they stopped or blindly re-dispatch them.',
     `- Tool signatures: \`${dispatchTool}({ role, prompt, agentId?, workspaceId?, slot?, scope?, group?, title?, preset?, allowConcurrent? })\`, \`${rosterTool}({ section?: "all"|"protocol"|"roster", rawArgs?, preset? })\`, \`${answerTool}({ agentId, requestId, answers?, behavior?, message? })\`.`,
     waitLine,
   ];
@@ -284,12 +289,20 @@ export function buildPostCompactTeamRefreshNote(options: {
     lines.push(
       "- Existing team subagents (reuse via `agentId` for same-phase rework/follow-up; keep their workspace):",
     );
-    for (const s of options.preservedSubagents) {
+    const listed = options.preservedSubagents.slice(
+      -POST_COMPACT_SUBAGENT_LIMIT,
+    );
+    for (const s of listed) {
       const scopePart = s.scopeLabel ? ` | scope=${s.scopeLabel}` : "";
       lines.push(
         `  - \`${s.agentId}\` | ${s.role} | ${s.modelBadge} | status=${s.status}${scopePart}${handoffWorkspace(s)} | ${s.title}`,
       );
     }
+    const omitted = options.preservedSubagents.length - listed.length;
+    if (omitted > 0)
+      lines.push(
+        `  - ${omitted} additional ${omitted === 1 ? "subagent" : "subagents"} omitted.`,
+      );
   }
   return lines.join("\n");
 }
@@ -496,6 +509,25 @@ export function buildCoordinatorHandoffPrompt(options: {
     "",
     "Review the current state and seamlessly continue the next step (or briefly acknowledge and end your turn if waiting on in-flight subagents).",
   ].join("\n");
+}
+
+export function buildSubagentContextHint(
+  usage: AgentSnapshotLike["lastUsage"],
+): string | undefined {
+  const used = usage?.contextWindowUsedTokens;
+  const max = usage?.contextWindowMaxTokens;
+  if (
+    typeof used !== "number" ||
+    !Number.isFinite(used) ||
+    typeof max !== "number" ||
+    !Number.isFinite(max) ||
+    max <= 0 ||
+    used / max < 0.65
+  )
+    return;
+  const tokens = (n: number) =>
+    n >= 10_000 ? `${Math.round(n / 1000)}k` : String(n);
+  return `High context usage: ${Math.round((100 * used) / max)}% (${tokens(used)}/${tokens(max)} tokens). Start a fresh session instead of reusing this agentId for the next unrelated phase or periodic check.`;
 }
 
 export function buildBridgedSubagentResultPrompt(options: {
