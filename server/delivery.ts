@@ -14,7 +14,7 @@ import { resolveConfigDir } from "./config-store.ts";
 import { redactSensitiveText } from "./redaction.ts";
 
 export const INLINE_FULL_REPLY_MAX_CHARS = 14_000;
-export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 9_000;
+export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 12_000;
 const THIN_MANIFEST_ABSTRACT_MAX_CHARS = 360;
 const THIN_MANIFEST_BLOCKING_ITEM_MAX_CHARS = 200;
 const THIN_MANIFEST_BLOCKING_TOTAL_MAX_CHARS = 900;
@@ -290,7 +290,7 @@ const HEADING_BLOCKING_ITEM_RE =
   /^#{1,6}\s+(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(\S.*)$/i;
 const SECTION_HEADING_RE = /^(#{1,4})\s+(.+)$/;
 const BLOCKING_SECTION_EXCLUDE_RE =
-  /(?:non[-_\s]?blocking|非阻断|非阻塞|advice|建议|复核结果|销项|verdict|裁决|摘要|summary|check)/i;
+  /(?:non[-_\s]?blocking|非阻断|非阻塞|advice|建议|复核结果|销项|verdict|裁决|摘要|summary|check|修复明细|修复清单|修复情况|修复汇总|修复记录|收口明细|已修复|已解决|已收口|已闭环|(?:^|[^\u4e00-\u9fff])blocking\s*(?:修复|收口|核验|验证|闭环)|(?:fixed|resolved|closed|addressed|verified)\s+blocking)/i;
 const BLOCKING_SECTION_MATCH_RE =
   /(?:\bblocking\b|^(?:[一二三四五六七八九十\d]+[、.)]\s*)?(?:阻断(?:性)?(?:项|问题)|阻塞(?:性)?(?:项|问题)|必须修改|必须修复)(?:\s*[（(].*[）)])?\s*[:：]?$)/i;
 const VERIFICATION_SECTION_MATCH_RE =
@@ -1251,17 +1251,19 @@ function formatCompactTocLines(entries: MarkdownTocEntry[]): string[] {
 
 /**
  * Bimodal delivery formatting:
- * - Replies <= threshold (14,000 chars single / 9,000 chars parallel member)
+ * - Replies <= threshold (14,000 chars single / 12,000 chars parallel member)
  *   are delivered 100% verbatim inline with zero disk spill.
  * - Longer replies save the full redacted text to `reports/reply-*.md` and
- *   return a compact Thin Manifest (~1.5k–2k chars): Verdict + blocking count,
- *   concise blocking index with line anchors, exact-line-numbered Markdown TOC,
- *   short opening summary, verification highlights, and saved report path.
+ *   return a compact Thin Manifest (~1.5k–2k chars): Verdict + blocking count
+ *   (reviewer roles only), concise blocking index with line anchors,
+ *   exact-line-numbered Markdown TOC, short opening summary, verification
+ *   highlights, and saved report path.
  */
 export function formatSubagentDeliverySummary(options: {
   agentId: string;
   turnKey: string;
   rawText: string;
+  role?: string;
   lang?: UiLanguage;
   configDir?: string;
   nowMs?: number;
@@ -1270,14 +1272,31 @@ export function formatSubagentDeliverySummary(options: {
   const normalized = redactSensitiveText(options.rawText)
     .replace(/\r\n/g, "\n")
     .trim();
-  const { verdict, explicitBlockingCount } =
-    detectReplyVerdictMetadata(normalized);
-  const blockingLines = extractBlockingLines(normalized);
-  const blockingBlocks = extractBlockingBlocks(normalized);
-  const hasBlockingItems =
-    explicitBlockingCount !== null
+  const isReviewerRole =
+    !options.role ||
+    options.role === "code-reviewer" ||
+    options.role === "plan-reviewer";
+  const detected = detectReplyVerdictMetadata(normalized);
+  // Only reviewer roles produce review verdicts and blocking lists; non-reviewer
+  // roles (developer/devops/expert) often summarize *fixed* blocking items, so
+  // only preserve an explicit `BLOCKED` status for urgent-flush signaling.
+  const verdict = isReviewerRole
+    ? detected.verdict
+    : detected.verdict === "BLOCKED"
+      ? "BLOCKED"
+      : null;
+  const explicitBlockingCount = isReviewerRole
+    ? detected.explicitBlockingCount
+    : null;
+  const blockingLines = isReviewerRole ? extractBlockingLines(normalized) : [];
+  const blockingBlocks = isReviewerRole
+    ? extractBlockingBlocks(normalized)
+    : [];
+  const hasBlockingItems = isReviewerRole
+    ? explicitBlockingCount !== null
       ? explicitBlockingCount > 0
-      : blockingLines.length > 0 || blockingBlocks.length > 0;
+      : blockingLines.length > 0 || blockingBlocks.length > 0
+    : false;
   const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;
 
   if (normalized.length <= maxInline) {

@@ -182,6 +182,7 @@ interface PendingDeliveryContextRefreshState {
   fallbackRosterSnapshot?: RosterSnapshot;
   systemNoteConsumed: boolean;
   reloadSucceeded: boolean;
+  reloadSkippedBusy?: boolean;
 }
 
 interface TurnRosterState {
@@ -649,6 +650,10 @@ export class CoordinatorFailoverManager {
   private readonly pendingAutoCompacts = new Map<
     string,
     PendingAutoCompactState
+  >();
+  private readonly pendingCompactTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
   >();
   private readonly autoCompactTrackers = new Map<
     string,
@@ -1471,7 +1476,7 @@ export class CoordinatorFailoverManager {
   onAgentClosedOrArchived(agentId: string, paseo?: PaseoApi): void {
     this.clearWaitTimer(agentId, true);
     this.pendingFreshRelays.delete(agentId);
-    this.pendingAutoCompacts.delete(agentId);
+    this.clearPendingAutoCompact(agentId);
     this.autoCompactTrackers.delete(agentId);
     this.lastObservedContextUsage.delete(agentId);
     this.lastHandledCompactionKey.delete(agentId);
@@ -1687,6 +1692,43 @@ export class CoordinatorFailoverManager {
     this.deliveryRetryTimers.set(deliveryId, timer);
   }
 
+  private clearPendingAutoCompact(agentId: string): void {
+    this.pendingAutoCompacts.delete(agentId);
+    const timer = this.pendingCompactTimers.get(agentId);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingCompactTimers.delete(agentId);
+    }
+  }
+
+  private isCoordinatorCompacting(coordId: string): boolean {
+    const pending = this.pendingAutoCompacts.get(coordId);
+    if (!pending) return false;
+    if (this.now() - pending.startedAt > AUTO_COMPACT_PENDING_TTL_MS) {
+      this.clearPendingAutoCompact(coordId);
+      return false;
+    }
+    return true;
+  }
+
+  private armPendingAutoCompactTimeout(
+    agentId: string,
+    pending: PendingAutoCompactState,
+    paseo: PaseoApi,
+  ): void {
+    const existing = this.pendingCompactTimers.get(agentId);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.pendingCompactTimers.delete(agentId);
+      if (this.disposed) return;
+      if (this.pendingAutoCompacts.get(agentId) !== pending) return;
+      this.pendingAutoCompacts.delete(agentId);
+      void this.flushPendingDeliveries(paseo, agentId).catch(() => {});
+    }, AUTO_COMPACT_PENDING_TTL_MS + 1_000);
+    if (typeof timer.unref === "function") timer.unref();
+    this.pendingCompactTimers.set(agentId, timer);
+  }
+
   async notifyCoordinator(
     paseo: PaseoApi,
     targetCoordinatorId: string,
@@ -1695,6 +1737,21 @@ export class CoordinatorFailoverManager {
     messageId: string,
     targetProvider?: string,
   ): Promise<void> {
+    if (this.isCoordinatorCompacting(targetCoordinatorId)) {
+      // Never steer/queue notices into an active compaction turn: hold in the
+      // outbox until `/compact` completes reload and flushes pending deliveries.
+      this.outbox.upsertPendingDelivery({
+        deliveryId: messageId,
+        messageId,
+        targetCoordinatorId,
+        sourceAgentId,
+        prompt,
+        treeKey: targetCoordinatorId,
+        attempts: 0,
+        createdAt: new Date(this.now()).toISOString(),
+      });
+      return;
+    }
     const handle = paseo.agents.ref(targetCoordinatorId);
     const pending =
       this.pendingDeliveryContextRefreshes.get(targetCoordinatorId);
@@ -1848,6 +1905,19 @@ export class CoordinatorFailoverManager {
       ) {
         this.outbox.removePendingDelivery(rec.deliveryId);
         this.clearDeliveryRetryTimer(rec.deliveryId);
+        return;
+      }
+
+      if (activeCoordId !== rec.targetCoordinatorId) {
+        rec.targetCoordinatorId = activeCoordId;
+        this.outbox.upsertPendingDelivery(rec);
+      }
+
+      if (this.isCoordinatorCompacting(activeCoordId)) {
+        // Compaction barrier: never steer or queue callbacks into an in-flight
+        // `/compact` turn (which would race with post-compact `handle.reload()`
+        // and bypass `[Team Post-Compact Context Refresh]`). `/compact`'s
+        // `onTurnEnded` flushes this record immediately after reload completes.
         return;
       }
 
@@ -2035,10 +2105,6 @@ export class CoordinatorFailoverManager {
         }
       }
 
-      if (activeCoordId !== rec.targetCoordinatorId) {
-        rec.targetCoordinatorId = activeCoordId;
-        this.outbox.upsertPendingDelivery(rec);
-      }
       const shouldPrependRefresh =
         !rec.freshRelay &&
         !rec.prompt.startsWith("[Team Post-Compact Context Refresh]") &&
@@ -3013,20 +3079,27 @@ export class CoordinatorFailoverManager {
     this.pendingDeliveryContextRefreshes.set(agentId, pending);
 
     const reloadFn = (handle as { reload?: () => Promise<unknown> }).reload;
-    if (!hasActiveTurn(snapshot) && typeof reloadFn === "function") {
-      try {
-        await reloadFn.call(handle);
-        pending.reloadSucceeded = true;
-        if (rosterSnapshot) {
-          this.recordSeenRoster(agentId, rosterSnapshot);
+    if (typeof reloadFn === "function") {
+      if (hasActiveTurn(snapshot)) {
+        // Coordinator already started a new turn before compaction cleanup ran
+        // (e.g., manual `/compact` or human interruption). Defer reload to the
+        // first idle turn boundary so `appendSystemPrompt` is still refreshed.
+        pending.reloadSkippedBusy = true;
+      } else {
+        try {
+          await reloadFn.call(handle);
+          pending.reloadSucceeded = true;
+          if (rosterSnapshot) {
+            this.recordSeenRoster(agentId, rosterSnapshot);
+          }
+        } catch (err) {
+          // open.before may have consumed the note before the provider failed to resume.
+          pending.systemNoteConsumed = false;
+          console.warn(
+            `[paseo-team] post-compact reload failed on coordinator ${agentId}:`,
+            err,
+          );
         }
-      } catch (err) {
-        // open.before may have consumed the note before the provider failed to resume.
-        pending.systemNoteConsumed = false;
-        console.warn(
-          `[paseo-team] post-compact reload failed on coordinator ${agentId}:`,
-          err,
-        );
       }
     }
 
@@ -3243,9 +3316,10 @@ export class CoordinatorFailoverManager {
       await handle.send("/compact", {
         messageId: `${AUTO_COMPACT_MESSAGE_ID_PREFIX}${agentId}:${nowMs}`,
       });
+      this.armPendingAutoCompactTimeout(agentId, pending, paseo);
       return true;
     } catch (err) {
-      this.pendingAutoCompacts.delete(agentId);
+      this.clearPendingAutoCompact(agentId);
       this.autoCompactTrackers.set(agentId, {
         awaitingPostCompactTurn: false,
         lastCompactAt: nowMs,
@@ -3491,6 +3565,7 @@ export class CoordinatorFailoverManager {
           agentId: childAgentId,
           turnKey,
           rawText: rawReply ?? "",
+          role,
           configDir: this.configDir,
           nowMs: this.now(),
           inlineMaxChars: effectiveInlineMaxChars,
@@ -4099,44 +4174,49 @@ export class CoordinatorFailoverManager {
 
     const pendingCompact = this.pendingAutoCompacts.get(agent.id);
     if (pendingCompact) {
-      this.pendingAutoCompacts.delete(agent.id);
       const nowMs = this.now();
-      if (nowMs - pendingCompact.startedAt <= AUTO_COMPACT_PENDING_TTL_MS) {
-        if (outcome.kind === "completed") {
-          this.lastObservedContextUsage.delete(agent.id);
+      try {
+        if (nowMs - pendingCompact.startedAt <= AUTO_COMPACT_PENDING_TTL_MS) {
+          if (outcome.kind === "completed") {
+            this.lastObservedContextUsage.delete(agent.id);
+            this.autoCompactTrackers.set(agent.id, {
+              awaitingPostCompactTurn: true,
+              lastCompactAt: nowMs,
+            });
+            const meterRefreshPending = isCompactionMeterRefreshPending({
+              provider: snapshot.provider,
+              usedTokens: snapshot.lastUsage?.contextWindowUsedTokens,
+              preCompactTokens: pendingCompact.preCompactTokens,
+              sharpDrop: false,
+            });
+            await this.reinforceTeamContextAfterCompactionLocked({
+              agentId: agent.id,
+              handle,
+              snapshot,
+              paseo,
+              treeKey,
+              trigger: "auto",
+              preCompactTokens: pendingCompact.preCompactTokens,
+              thresholdTokens: pendingCompact.thresholdTokens,
+              meterRefreshPending,
+              compactionId:
+                turnId ?? `auto:${agent.id}:${pendingCompact.startedAt}`,
+            });
+            return;
+          }
           this.autoCompactTrackers.set(agent.id, {
-            awaitingPostCompactTurn: true,
+            awaitingPostCompactTurn: false,
             lastCompactAt: nowMs,
+            backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
+            minRetryTokens:
+              pendingCompact.preCompactTokens +
+              AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
           });
-          const meterRefreshPending = isCompactionMeterRefreshPending({
-            provider: snapshot.provider,
-            usedTokens: snapshot.lastUsage?.contextWindowUsedTokens,
-            preCompactTokens: pendingCompact.preCompactTokens,
-            sharpDrop: false,
-          });
-          await this.reinforceTeamContextAfterCompactionLocked({
-            agentId: agent.id,
-            handle,
-            snapshot,
-            paseo,
-            treeKey,
-            trigger: "auto",
-            preCompactTokens: pendingCompact.preCompactTokens,
-            thresholdTokens: pendingCompact.thresholdTokens,
-            meterRefreshPending,
-            compactionId:
-              turnId ?? `auto:${agent.id}:${pendingCompact.startedAt}`,
-          });
-          return;
         }
-        this.autoCompactTrackers.set(agent.id, {
-          awaitingPostCompactTurn: false,
-          lastCompactAt: nowMs,
-          backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
-          minRetryTokens:
-            pendingCompact.preCompactTokens +
-            AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
-        });
+      } finally {
+        // Release compaction barrier only after post-compact reload & refresh
+        // setup finish so concurrent `notifyCoordinator` calls cannot slip in.
+        this.clearPendingAutoCompact(agent.id);
       }
     }
 
@@ -4277,15 +4357,54 @@ export class CoordinatorFailoverManager {
             sessionId: currentSessionId,
           });
         }
-        if (snapshot.lastUsage?.outputTokens !== 0) {
+        const pending = this.pendingDeliveryContextRefreshes.get(agent.id);
+        if (
+          pending?.reloadSkippedBusy &&
+          !pending.reloadSucceeded &&
+          !hasActiveTurn(snapshot)
+        ) {
+          pending.reloadSkippedBusy = false;
+          const reloadFn = (handle as { reload?: () => Promise<unknown> })
+            .reload;
+          if (typeof reloadFn === "function") {
+            try {
+              const refreshedCtx =
+                await this.buildPostCompactRefreshContextLocked({
+                  agentId: agent.id,
+                  snapshot,
+                  paseo,
+                  treeKey,
+                });
+              pending.fallbackNote = refreshedCtx.refreshNote;
+              if (refreshedCtx.rosterSnapshot) {
+                pending.fallbackRosterSnapshot = refreshedCtx.rosterSnapshot;
+              }
+              await reloadFn.call(handle);
+              pending.reloadSucceeded = true;
+              if (refreshedCtx.rosterSnapshot) {
+                this.recordSeenRoster(agent.id, refreshedCtx.rosterSnapshot);
+              }
+            } catch (err) {
+              pending.systemNoteConsumed = false;
+              console.warn(
+                `[paseo-team] deferred post-compact reload failed on coordinator ${agent.id}:`,
+                err,
+              );
+            }
+          }
+        } else if (
+          snapshot.lastUsage?.outputTokens !== 0 &&
+          pending?.reloadSucceeded &&
+          pending.systemNoteConsumed
+        ) {
           // A follow-up can complete even when reload failed after open.before.
-          const pending = this.pendingDeliveryContextRefreshes.get(agent.id);
-          if (pending?.reloadSucceeded && pending.systemNoteConsumed) {
-            this.pendingDeliveryContextRefreshes.delete(agent.id);
-          }
-          if (this.isProviderInCooldown(snapshot.provider)) {
-            this.clearProviderCooldown(snapshot.provider);
-          }
+          this.pendingDeliveryContextRefreshes.delete(agent.id);
+        }
+        if (
+          snapshot.lastUsage?.outputTokens !== 0 &&
+          this.isProviderInCooldown(snapshot.provider)
+        ) {
+          this.clearProviderCooldown(snapshot.provider);
         }
       }
 
@@ -6407,6 +6526,8 @@ export class CoordinatorFailoverManager {
     this.recoverySnapshots.clear();
     this.inFlightHandoffs.clear();
     this.pendingFreshRelays.clear();
+    for (const timer of this.pendingCompactTimers.values()) clearTimeout(timer);
+    this.pendingCompactTimers.clear();
     this.pendingAutoCompacts.clear();
     this.autoCompactTrackers.clear();
     this.providerCompactSupport.clear();

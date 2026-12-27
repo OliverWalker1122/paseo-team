@@ -2344,7 +2344,7 @@ test("formatSubagentDeliverySummary delivers <=14k verbatim inline and emits com
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
   assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 14_000);
-  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 9_000);
+  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 12_000);
 
   // 1. Mid-sized report (~11k chars, <= 14,000) goes 100% verbatim inline with zero disk spill
   const midReply = [
@@ -7096,18 +7096,18 @@ test("parallel batch delivery uses 9,000-char member threshold while standalone 
     labels: {},
   });
 
-  // 10,500-char reply: <= 14,000 (standalone inline), > 9,000 (parallel Thin Manifest)
+  // ~12,800-char reply: <= 14,000 (standalone inline), > 12,000 (parallel Thin Manifest)
   const mediumBody = [
     "# 详细审查报告",
     "",
     "核心结论：整体逻辑正确。",
     "",
     "## 一、代码分析",
-    "分析说明。".repeat(2_080),
+    "分析说明。".repeat(2_550),
     "",
     "Verdict: APPROVE | Blocking: 0",
   ].join("\n");
-  assert.ok(mediumBody.length > 9_000 && mediumBody.length < 14_000);
+  assert.ok(mediumBody.length > 12_000 && mediumBody.length < 14_000);
 
   // 1. Standalone reviewer -> full verbatim inline (NO Report Manifest!)
   env.agents.set("rev-solo", {
@@ -8682,4 +8682,448 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     syncRacePaseo,
   );
   assert.equal(env.sentMessages.length, 6, "sync final check aborted stale T0");
+});
+
+test("compaction barrier defers single-subagent callbacks and notices during /compact until post-compact reload finishes, then flushes with refresh prefix", async (t) => {
+  const env = createFailoverEnv(t);
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    projects: {},
+    teams: {
+      Default: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        devops: { model: "antigravity/gemini-4-neon" },
+        expert: { model: "antigravity/gemini-4-carbon" },
+        codeReviewers: [{ model: "claude/claude-opus-5-6" }],
+        planReviewers: [{ model: "claude/claude-opus-5-6" }],
+      },
+    },
+    coordinatorAutoCompactTokens: 300_000,
+    coordinatorAutoCompactScope: "antigravity",
+  });
+
+  const basePaseo = env.paseo as unknown as {
+    agents: { ref: (id: string) => Record<string, unknown> };
+  };
+  const origRef = basePaseo.agents.ref.bind(basePaseo.agents);
+  const reloadedIds: string[] = [];
+  const compactPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const base = origRef(id);
+        return {
+          ...base,
+          async reload() {
+            reloadedIds.push(id);
+            return null;
+          },
+        };
+      },
+    },
+  } as never;
+
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-bar", {
+    id: "coord-bar",
+    workspaceId: "wks_bar",
+    parentAgentId: null,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    cwd: env.cwd,
+    title: "Coordinator Barrier",
+    status: "idle",
+    activeTurn: null,
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    lastUsage: {
+      outputTokens: 300,
+      contextWindowUsedTokens: 350_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+  env.agents.set("ops-bar", {
+    id: "ops-bar",
+    workspaceId: "wks_bar",
+    parentAgentId: "coord-bar",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    cwd: env.cwd,
+    title: "Prod Inspection",
+    status: "running",
+    activeTurn: { turnId: "ops-t1" },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-bar",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+
+  // 1. Coordinator exceeds threshold -> plugin triggers `/compact`
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-bar",
+        workspaceId: "wks_bar",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Barrier",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "coord-long",
+      outcome: { kind: "completed" },
+    },
+    compactPaseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.equal(env.sentMessages[0].text, "/compact");
+
+  // Simulate `/compact` currently running on the Antigravity coordinator
+  env.agents.get("coord-bar")!.status = "running";
+  env.agents.get("coord-bar")!.activeTurn = { turnId: "compact-t1" };
+
+  // 2. While `/compact` is running, single devops subagent completes AND a notice arrives
+  env.agents.get("ops-bar")!.status = "idle";
+  env.agents.get("ops-bar")!.activeTurn = null;
+  env.timelines.set("ops-bar", [
+    {
+      turnId: "ops-t1",
+      item: { type: "assistant_message", text: "OPS_RESULT_DURING_COMPACT" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "ops-bar",
+        workspaceId: "wks_bar",
+        parentAgentId: "coord-bar",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Prod Inspection",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "ops-t1",
+      outcome: { kind: "completed" },
+    },
+    compactPaseo,
+  );
+  await manager.notifyCoordinator(
+    compactPaseo,
+    "coord-bar",
+    "ops-bar",
+    "[Team Subagent Notice] Secondary alert during compact",
+    "paseo-team:notice:bar-1",
+    "antigravity",
+  );
+
+  // Neither callback nor notice may steer into the active `/compact` turn
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "callbacks and notices must wait behind compaction barrier",
+  );
+  assert.deepEqual(reloadedIds, []);
+
+  // 3. `/compact` completes -> coordinator reloads cleanly, then both deferred deliveries flush
+  env.agents.get("coord-bar")!.status = "idle";
+  env.agents.get("coord-bar")!.activeTurn = null;
+  env.agents.get("coord-bar")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 350_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-bar",
+        workspaceId: "wks_bar",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Barrier",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "compact-t1",
+      outcome: { kind: "completed" },
+    },
+    compactPaseo,
+  );
+
+  assert.deepEqual(reloadedIds, ["coord-bar"]);
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(
+    env.sentMessages[1].text,
+    /^\[Team Post-Compact Context Refresh\][\s\S]*OPS_RESULT_DURING_COMPACT/,
+  );
+  assert.doesNotMatch(
+    env.sentMessages[2].text,
+    /^\[Team Post-Compact Context Refresh\]/,
+  );
+  assert.match(env.sentMessages[2].text, /Secondary alert during compact/);
+});
+
+test("deferred post-compact reload runs on next idle turn when compaction ended while coordinator was busy", async (t) => {
+  const env = createFailoverEnv(t);
+  saveConfig({
+    schemaVersion: 5,
+    default: "Default",
+    projects: {},
+    teams: {
+      Default: {
+        developer: { model: "antigravity/gemini-4-neon" },
+        devops: { model: "antigravity/gemini-4-neon" },
+        expert: { model: "antigravity/gemini-4-carbon" },
+        codeReviewers: [{ model: "claude/claude-opus-5-6" }],
+        planReviewers: [{ model: "claude/claude-opus-5-6" }],
+      },
+    },
+    coordinatorAutoCompactTokens: 300_000,
+    coordinatorAutoCompactScope: "antigravity",
+  });
+
+  const basePaseo = env.paseo as unknown as {
+    agents: { ref: (id: string) => Record<string, unknown> };
+  };
+  const origRef = basePaseo.agents.ref.bind(basePaseo.agents);
+  let reloads = 0;
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  const busyReloadPaseo = {
+    ...basePaseo,
+    agents: {
+      ...basePaseo.agents,
+      ref(id: string) {
+        const base = origRef(id);
+        return {
+          ...base,
+          async reload() {
+            reloads += 1;
+            manager.consumePostCompactSystemNote(id);
+            return null;
+          },
+        };
+      },
+    },
+  } as never;
+
+  env.agents.set("coord-busy", {
+    id: "coord-busy",
+    workspaceId: "wks_busy",
+    parentAgentId: null,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    cwd: env.cwd,
+    title: "Coordinator Busy",
+    status: "idle",
+    activeTurn: null,
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+    lastUsage: {
+      outputTokens: 300,
+      contextWindowUsedTokens: 360_000,
+      contextWindowMaxTokens: 1_048_576,
+    },
+  });
+
+  // Trigger `/compact`
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-busy",
+        workspaceId: "wks_busy",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Busy",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "busy-long",
+      outcome: { kind: "completed" },
+    },
+    busyReloadPaseo,
+  );
+  assert.equal(env.sentMessages[0]?.text, "/compact");
+
+  // Simulate human message already active when `/compact` turn.ended runs -> reload skipped as busy
+  env.agents.get("coord-busy")!.status = "running";
+  env.agents.get("coord-busy")!.activeTurn = { turnId: "human-interrupt" };
+  env.agents.get("coord-busy")!.lastUsage = {
+    outputTokens: 0,
+    contextWindowUsedTokens: 360_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-busy",
+        workspaceId: "wks_busy",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Busy",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "busy-compact",
+      outcome: { kind: "completed" },
+    },
+    busyReloadPaseo,
+  );
+  assert.equal(reloads, 0, "reload is skipped while human turn is active");
+
+  // Interrupting human turn finishes and coordinator is now idle -> deferred reload runs once
+  env.agents.get("coord-busy")!.status = "idle";
+  env.agents.get("coord-busy")!.activeTurn = null;
+  env.agents.get("coord-busy")!.lastUsage = {
+    outputTokens: 200,
+    contextWindowUsedTokens: 55_000,
+    contextWindowMaxTokens: 1_048_576,
+  };
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-busy",
+        workspaceId: "wks_busy",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Busy",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "human-interrupt",
+      outcome: { kind: "completed" },
+    },
+    busyReloadPaseo,
+  );
+  assert.equal(reloads, 1, "deferred reload recovers on first idle turn");
+
+  // Subsequent normal turn does not re-trigger reload
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-busy",
+        workspaceId: "wks_busy",
+        parentAgentId: null,
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Coordinator Busy",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "normal-after-reload",
+      outcome: { kind: "completed" },
+    },
+    busyReloadPaseo,
+  );
+  assert.equal(reloads, 1);
+});
+
+test("formatSubagentDeliverySummary suppresses [Verdict] and [Blocking Index] for non-reviewer roles and excludes blocking-fix recap headings", (t) => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-role-manifest-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const filler = "实现细节说明与回归验证记录。".repeat(1_100); // > 14,000 chars
+  const devFixReply = [
+    "已完成双盲 Code Review R1 的全部 **4 项 Blocking** 修复，全部离线门禁全绿。",
+    "",
+    "### 一、4 项 Blocking 修复明细",
+    "",
+    "#### 1. Blocking 修复",
+    "- **[Opus B1]** 修复队名折叠问题 (`src/monitor.js:42`)",
+    "- **[Astra B1]** 补齐缺失字段硬拒 (`src/resolvers.js:88`)",
+    "- **[Astra B2]** 强绑定球员 UUID (`src/non-sports.js:120`)",
+    "- **[Astra B3]** 透传 49c 护栏 (`src/hedge.js:55`)",
+    "",
+    "### 二、验证结果",
+    "测试：npm test 全部通过 701/701",
+    filler,
+  ].join("\n");
+
+  const devRes = formatSubagentDeliverySummary({
+    agentId: "dev-fix-1",
+    turnKey: "t-dev-1",
+    role: "developer",
+    rawText: devFixReply,
+    configDir: tmp,
+  });
+  assert.equal(devRes.verdict, null);
+  assert.equal(devRes.hasBlockingItems, false);
+  assert.ok(devRes.reportPath);
+  assert.match(devRes.summary, /\[Report Manifest\]/);
+  assert.match(devRes.summary, /\[Sections \(TOC\)\]/);
+  assert.doesNotMatch(devRes.summary, /\[Verdict\]/);
+  assert.doesNotMatch(devRes.summary, /\[Blocking Index/);
+
+  // Explicit BLOCKED from developer still surfaces verdict for urgent flush without fake Blocking Index
+  const devBlocked = formatSubagentDeliverySummary({
+    agentId: "dev-blocked-1",
+    turnKey: "t-dev-blocked",
+    role: "developer",
+    rawText: `缺少必要接口凭据，无法继续。\n${filler}\nVerdict: BLOCKED`,
+    configDir: tmp,
+  });
+  assert.equal(devBlocked.verdict, "BLOCKED");
+  assert.equal(devBlocked.hasBlockingItems, false);
+  assert.match(devBlocked.summary, /\[Verdict\]\nVerdict: BLOCKED/);
+  assert.doesNotMatch(devBlocked.summary, /\[Blocking Index/);
+
+  // Reviewer R2 recapping fixed R1 blocking items under "Blocking 修复明细" must not emit false blockers
+  const r2ApproveReply = [
+    "### 一、R1 Blocking 修复明细",
+    "- B1 队名折叠已修复并验证通过",
+    "- B2 球员 UUID 校验已闭合",
+    "",
+    "### 二、新增变更独立复审",
+    "未发现新增缺陷。",
+    filler,
+    "",
+    "Verdict: APPROVE | Blocking: 0",
+  ].join("\n");
+  const r2Res = formatSubagentDeliverySummary({
+    agentId: "rev-r2-1",
+    turnKey: "t-r2-1",
+    role: "code-reviewer",
+    rawText: r2ApproveReply,
+    configDir: tmp,
+  });
+  assert.equal(r2Res.verdict, "APPROVE");
+  assert.equal(r2Res.hasBlockingItems, false);
+  assert.doesNotMatch(r2Res.summary, /\[Blocking Index/);
+
+  // Genuine reviewer `## 必须修复` section is still extracted
+  const r1BlockReply = [
+    "## 必须修复",
+    "### 1. 空指针竞态",
+    "文件：`src/worker.ts:74` — 并发关闭时未加锁导致崩溃。",
+    filler,
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 1",
+  ].join("\n");
+  const r1Res = formatSubagentDeliverySummary({
+    agentId: "rev-r1-1",
+    turnKey: "t-r1-1",
+    role: "code-reviewer",
+    rawText: r1BlockReply,
+    configDir: tmp,
+  });
+  assert.equal(r1Res.verdict, "REQUEST_CHANGES");
+  assert.equal(r1Res.hasBlockingItems, true);
+  assert.match(r1Res.summary, /\[Blocking Index \(1\)\]/);
 });

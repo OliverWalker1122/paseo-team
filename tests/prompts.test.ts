@@ -1385,3 +1385,51 @@ test("Domain B2: Channel 2 permission redaction scrubs every CLI, split-args, he
   const sample = "command: docker login -u me -p [REDACTED]";
   assert.equal(redactPermissionSummary(sample), sample);
 });
+
+test("two-tier buildSubagentContextHint resolves R2 reuse conflict and post-compact refresh covers user force cancellation", () => {
+  assert.equal(
+    buildSubagentContextHint({
+      contextWindowUsedTokens: 160_000,
+      contextWindowMaxTokens: 258_400,
+    }),
+    undefined,
+  );
+
+  // Tier 1 (65%–74%): fresh session for unrelated phase / periodic check
+  const tier1 = buildSubagentContextHint({
+    contextWindowUsedTokens: 175_000,
+    contextWindowMaxTokens: 258_400,
+  });
+  assert.ok(tier1);
+  assert.match(
+    tier1,
+    /High context usage: 68% \(175k\/258k tokens\)\. Start a fresh session instead of reusing this agentId for the next unrelated phase or periodic check\./,
+  );
+
+  // Tier 2 (>=75%): explicit override forbidding even same-phase R2 reuse
+  const tier2 = buildSubagentContextHint({
+    contextWindowUsedTokens: 199_000,
+    contextWindowMaxTokens: 258_400,
+  });
+  assert.ok(tier2);
+  assert.match(
+    tier2,
+    /High context usage: 77% \(199k\/258k tokens\)\. Do NOT reuse this agentId—even for same-phase R2 re-reviews/,
+  );
+
+  // Coordinator protocol aligns with high-context override for R2 reuse
+  const protocol = buildCoordinatorProtocol({ provider: "antigravity" });
+  assert.match(
+    protocol,
+    /reuse R1 reviewers who raised `blocking:` via `agentId` for R2 unless a high-context warning instructs you not to reuse/,
+  );
+
+  // Post-compact refresh covers both server restart and user force cancellation notices
+  const refresh = buildPostCompactTeamRefreshNote({
+    provider: "antigravity",
+    teamName: "gemini",
+    preservedSubagents: [],
+  });
+  assert.match(refresh, /stopped due to server restart/);
+  assert.match(refresh, /due to user force cancellation/);
+});
