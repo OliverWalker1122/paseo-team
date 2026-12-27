@@ -3179,7 +3179,21 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
   let releaseCoordRefresh!: () => void;
   let coordRefreshGate: Promise<void> | null = null;
   let coordRefreshStarted!: () => void;
-  let coordRefreshStartedPromise: Promise<void> | null = null;
+  // The production watch uses an unref'ed timer. Keep the test alive until
+  // the watch reaches refresh, and fail explicitly if it never does.
+  function waitForCoordRefresh() {
+    return new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(
+        () =>
+          reject(new Error("Permission watch never refreshed the coordinator")),
+        2000,
+      );
+      coordRefreshStarted = () => {
+        clearTimeout(deadline);
+        resolve();
+      };
+    });
+  }
 
   const baseRef = h.paseo.agents.ref.bind(h.paseo.agents);
   h.paseo.agents.ref = ((id: string) => {
@@ -3226,9 +3240,7 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
   coordRefreshGate = new Promise<void>((r) => {
     releaseCoordRefresh = r;
   });
-  coordRefreshStartedPromise = new Promise<void>((r) => {
-    coordRefreshStarted = r;
-  });
+  const alphaStarted = waitForCoordRefresh();
   await h.invokeHook("agent.permission.before", {
     agent: {
       id: subAlpha.id,
@@ -3246,7 +3258,7 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
       input: { command: "rm -rf /tmp/x" },
     },
   });
-  await coordRefreshStartedPromise;
+  await alphaStarted;
   // Cancel watch via agent.permission.after while timer async body is mid-await!
   // Release coordRefreshGate right after invoking so permission.after's own
   // resolveTreeKey(coord.refresh) completes cleanly without deadlocking.
@@ -3305,9 +3317,7 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
   coordRefreshGate = new Promise<void>((r) => {
     releaseCoordRefresh = r;
   });
-  coordRefreshStartedPromise = new Promise<void>((r) => {
-    coordRefreshStarted = r;
-  });
+  const betaStarted = waitForCoordRefresh();
   await h.invokeHook("agent.permission.before", {
     agent: {
       id: subBeta.id,
@@ -3325,7 +3335,7 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
       input: { command: "echo A" },
     },
   });
-  await coordRefreshStartedPromise;
+  await betaStarted;
   // Swap pending permission to req-beta-B before releasing coord refresh (no permission.after yet!)
   subBeta.pendingPermissions = [
     {
