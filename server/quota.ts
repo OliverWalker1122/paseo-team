@@ -897,32 +897,4 @@ export function computeResetDelayMs(options: {
   return Math.max(10, resetMs - nowMs + graceMs + jitter);
 }
 
-const REDACTION_PATTERNS: readonly [RegExp, string][] = [
-  [
-    /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/g,
-    "[REDACTED]",
-  ],
-  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]"],
-  [
-    /\b(Authorization\s*:\s*(?:Basic|Token|Bearer)?\s*)[^\s\r\n]{8,}/gi,
-    "$1[REDACTED]",
-  ],
-  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "[REDACTED]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, "[REDACTED]"],
-  [/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]"],
-  [/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED]"],
-  [
-    /\b([A-Z0-9_]*(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY|PASSWORD)\s*=\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s\r\n]+)/g,
-    "$1[REDACTED]",
-  ],
-];
-
-/** Scrubs common credential patterns before cross-provider handoff transmission. */
-export function redactSensitiveText(text: string): string {
-  let out = text;
-  for (const [pattern, replacement] of REDACTION_PATTERNS) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
-}
+export { redactSensitiveText } from "./redaction.ts";

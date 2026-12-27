@@ -49,22 +49,37 @@ import {
   DeliveryOutboxStore,
   formatSubagentDeliverySummary,
   type FreshRelayRequest,
+  PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
+  type PendingDeliveryContext,
+  type PendingDeliveryMemberEntry,
   type PendingDeliveryRecord,
+  type StoredRosterSnapshot,
 } from "./delivery.ts";
 import {
   collectGroupCoordinatorIds,
   coordinatorCallbackBehavior,
   fetchLiveAgentMap,
+  fetchLiveAgentMapOrNull,
   hasActiveTurn,
+  hasPendingPostTurnInteraction,
   hasSameTreeParent,
   inferTeamRole,
+  isPostTurnInteractivePermission,
   isResumableClosedAgent,
+  isTurnActivelyExecuting,
   type LiveAgentRecord,
   memberSpec,
+  resolveConversationDirectives,
+  resolveCurrentRosterSnapshot,
   resolveTeamGuideForCwd,
+  type RosterSnapshot,
+  type RosterSyncPort,
+  type TurnRosterObservationSnapshot,
   savedTaskDirectives,
   readProviderCatalog,
   sendFromAgent,
+  toLiveAgentRecord,
+  toStoredRosterSnapshot,
 } from "./handlers.ts";
 import {
   buildBridgedSubagentResultPrompt,
@@ -77,6 +92,7 @@ import {
   buildPostCompactTeamRefreshNote,
   buildSubagentHandoffPrompt,
   buildSubagentContextHint,
+  buildTeamRosterUpdatedNotice,
   withMemberFocus,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
   type HandoffSubagentBrief,
@@ -163,8 +179,80 @@ interface ObservedContextUsage {
 interface PendingDeliveryContextRefreshState {
   treeKey: string;
   fallbackNote: string;
+  fallbackRosterSnapshot?: RosterSnapshot;
   systemNoteConsumed: boolean;
   reloadSucceeded: boolean;
+}
+
+interface TurnRosterState {
+  surfaced?: {
+    generation: number;
+    snapshot: RosterSnapshot;
+    comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
+    acknowledgedSlots: Set<string>;
+  };
+  queuedSnapshot?: RosterSnapshot;
+  lastNotifiedHash?: string;
+}
+
+type SubagentQuiescenceState =
+  "unknown" | "executing" | "awaiting_interaction" | "quiescent";
+
+function extractSnapshotActiveTurnId(
+  snap: { activeTurn?: unknown } | null | undefined,
+): string | null {
+  if (!snap?.activeTurn || typeof snap.activeTurn !== "object") return null;
+  const active = snap.activeTurn as Record<string, unknown>;
+  const raw = active.turnId ?? active.id;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+function extractLatestTimelineTurnId(
+  page: TimelinePageLike | null | undefined,
+): string | null {
+  if (!page || !Array.isArray(page.entries)) return null;
+  for (let i = page.entries.length - 1; i >= 0; i -= 1) {
+    const entry = page.entries[i];
+    const tid =
+      typeof entry?.turnId === "string" && entry.turnId.trim()
+        ? entry.turnId.trim()
+        : null;
+    if (tid) return tid;
+  }
+  return null;
+}
+
+function classifySubagentQuiescence(
+  snap:
+    | {
+        rawStatus?: string;
+        status?: string;
+        activeTurn?: unknown;
+        hasPendingInteraction?: boolean;
+        hasPendingQuestion?: boolean;
+        pendingInteractiveIds?: readonly string[];
+        pendingPermissions?: unknown[];
+      }
+    | null
+    | undefined,
+): SubagentQuiescenceState {
+  if (!snap) return "unknown";
+  if (isTurnActivelyExecuting(snap)) return "executing";
+  if (hasPendingPostTurnInteraction(snap)) return "awaiting_interaction";
+  return "quiescent";
+}
+
+async function refreshAgentSafe(
+  paseo: PaseoApi,
+  agentId: string,
+): Promise<{ ok: true; agent: PaseoAgent | null } | { ok: false }> {
+  try {
+    const res = await paseo.agents.ref(agentId).refresh();
+    if (res === undefined) return { ok: false };
+    return { ok: true, agent: res?.agent ?? null };
+  } catch {
+    return { ok: false };
+  }
 }
 
 function readSnapshotSessionId(snapshot: {
@@ -214,6 +302,7 @@ export interface FailoverManagerOptions {
   parallelWaitTimeoutMs?: number;
   deliveryRetryBaseMs?: number;
   inlineReplyMaxChars?: number;
+  parallelInlineReplyMaxChars?: number;
   configDir?: string;
   onStateChange?: () => void;
 }
@@ -546,6 +635,7 @@ export class CoordinatorFailoverManager {
   private readonly parallelWaitTimeoutMs: number;
   private readonly deliveryRetryBaseMs: number;
   private readonly inlineReplyMaxChars?: number;
+  private readonly parallelInlineReplyMaxChars?: number;
   private readonly configDir?: string;
   private readonly onStateChange?: () => void;
 
@@ -578,6 +668,11 @@ export class CoordinatorFailoverManager {
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
   private readonly handledNotices = new Map<string, string>();
+  private readonly agentLatestTurnEndArrival = new Map<
+    string,
+    { seq: number; turnId: string | null }
+  >();
+  private readonly turnRosterStates = new Map<string, TurnRosterState>();
   private readonly treeLocks = new Map<string, Promise<void>>();
   private readonly batchFlushTimers = new Map<
     string,
@@ -602,6 +697,7 @@ export class CoordinatorFailoverManager {
     this.deliveryRetryBaseMs =
       options.deliveryRetryBaseMs ?? DEFAULT_DELIVERY_RETRY_BASE_MS;
     this.inlineReplyMaxChars = options.inlineReplyMaxChars;
+    this.parallelInlineReplyMaxChars = options.parallelInlineReplyMaxChars;
     this.configDir = options.configDir;
     this.onStateChange = options.onStateChange;
     this.outbox = new DeliveryOutboxStore({
@@ -610,7 +706,8 @@ export class CoordinatorFailoverManager {
     });
     this.recoverOutbox =
       this.outbox.listPendingDeliveries().length > 0 ||
-      this.outbox.listBufferedBatches().length > 0;
+      this.outbox.listBufferedBatches().length > 0 ||
+      this.outbox.listDeferredTurns().length > 0;
   }
 
   private emitStateChange(): void {
@@ -817,7 +914,549 @@ export class CoordinatorFailoverManager {
     }
   }
 
-  onTurnStarted(agentId: string): void {
+  getLastSeenRoster(coordinatorId: string): StoredRosterSnapshot | undefined {
+    return this.outbox.getLastSeenRoster(coordinatorId);
+  }
+
+  recordSeenRoster(coordinatorId: string, snapshot: RosterSnapshot): void {
+    if (!coordinatorId.trim()) return;
+    this.outbox.setLastSeenRoster(
+      coordinatorId,
+      toStoredRosterSnapshot(snapshot, new Date(this.now()).toISOString()),
+    );
+    this.turnRosterStates.delete(coordinatorId);
+  }
+
+  stageQueuedRoster(coordinatorId: string, snapshot: RosterSnapshot): void {
+    if (!coordinatorId.trim()) return;
+    const state = this.turnRosterStates.get(coordinatorId) ?? {};
+    state.queuedSnapshot = snapshot;
+    state.lastNotifiedHash = snapshot.hash;
+    this.turnRosterStates.set(coordinatorId, state);
+  }
+
+  captureEntryObservation(
+    coordinatorId: string,
+  ): TurnRosterObservationSnapshot {
+    const baseline = this.outbox.getLastSeenRoster(coordinatorId);
+    const state = this.turnRosterStates.get(coordinatorId);
+    return {
+      ...(baseline ? { baseline } : {}),
+      ...(state?.surfaced
+        ? {
+            surfaced: {
+              generation: state.surfaced.generation,
+              snapshot: state.surfaced.snapshot,
+              ...(state.surfaced.comparedAgainst
+                ? { comparedAgainst: state.surfaced.comparedAgainst }
+                : {}),
+              acknowledgedSlots: new Set(state.surfaced.acknowledgedSlots),
+            },
+          }
+        : {}),
+      ...(state?.lastNotifiedHash
+        ? { lastNotifiedHash: state.lastNotifiedHash }
+        : {}),
+    };
+  }
+
+  recordTurnRosterSurfaced(
+    coordinatorId: string,
+    snapshot: RosterSnapshot,
+    rejectedSlotKey?: string,
+  ): void {
+    if (!coordinatorId.trim()) return;
+    const state = this.turnRosterStates.get(coordinatorId) ?? {};
+    if (!state.surfaced || state.surfaced.snapshot.hash !== snapshot.hash) {
+      const baseline = this.outbox.getLastSeenRoster(coordinatorId);
+      state.surfaced = {
+        generation: (state.surfaced?.generation ?? 0) + 1,
+        snapshot,
+        comparedAgainst: state.surfaced?.snapshot ?? baseline,
+        acknowledgedSlots: new Set(rejectedSlotKey ? [rejectedSlotKey] : []),
+      };
+    } else if (rejectedSlotKey) {
+      state.surfaced.acknowledgedSlots.add(rejectedSlotKey);
+    }
+    state.lastNotifiedHash = snapshot.hash;
+    this.turnRosterStates.set(coordinatorId, state);
+  }
+
+  promotePendingRoster(coordinatorId: string): void {
+    const state = this.turnRosterStates.get(coordinatorId);
+    const target = state?.surfaced?.snapshot ?? state?.queuedSnapshot;
+    if (target) {
+      this.recordSeenRoster(coordinatorId, target);
+    } else {
+      this.turnRosterStates.delete(coordinatorId);
+    }
+  }
+
+  getRosterSyncPort(): RosterSyncPort {
+    return {
+      captureEntryObservation: (agentId) =>
+        this.captureEntryObservation(agentId),
+      recordTurnRosterSurfaced: (agentId, snapshot, rejectedSlotKey) =>
+        this.recordTurnRosterSurfaced(agentId, snapshot, rejectedSlotKey),
+      commitSeenRoster: (agentId, snapshot) =>
+        this.recordSeenRoster(agentId, snapshot),
+    };
+  }
+
+  private resolveRosterUpdatedPrefixLocked(
+    coordinatorId: string,
+    liveSnap?: {
+      cwd?: string | null;
+      title?: string | null;
+      metadata?: Record<string, unknown> | null;
+    } | null,
+  ): { notice: string; snapshot: RosterSnapshot } | null {
+    const baseline = this.getLastSeenRoster(coordinatorId);
+    if (!baseline) return null;
+    const state = this.turnRosterStates.get(coordinatorId);
+    const effectiveKnown =
+      state?.surfaced?.snapshot ?? state?.queuedSnapshot ?? baseline;
+    const cwd = typeof liveSnap?.cwd === "string" ? liveSnap.cwd.trim() : "";
+    if (!cwd) return null;
+    const current = resolveCurrentRosterSnapshot(
+      cwd,
+      liveSnap?.metadata,
+      [],
+      liveSnap?.title,
+    );
+    if (!current || current.hash === effectiveKnown.hash) return null;
+    return {
+      notice: buildTeamRosterUpdatedNotice({
+        previousTeamName: effectiveKnown.teamName,
+        teamName: current.teamName,
+        rosterLines: current.rosterLines,
+      }),
+      snapshot: current,
+    };
+  }
+
+  /**
+   * Registers a post-turn interactive permission card (`question` or `plan`)
+   * bound to the subagent's current persisted turn epoch.
+   */
+  trackInteractivePermission(options: {
+    agentId: string;
+    requestId: string;
+    kind: "question" | "plan";
+  }): void {
+    if (this.disposed || !options.agentId.trim() || !options.requestId.trim()) {
+      return;
+    }
+    this.outbox.trackInteractiveRequest({
+      agentId: options.agentId.trim(),
+      requestId: options.requestId.trim(),
+      kind: options.kind,
+    });
+  }
+
+  private collectSnapshotInteractiveRequests(
+    agentId: string,
+    snap:
+      | {
+          pendingPermissions?: unknown[];
+          pendingInteractiveIds?: readonly string[];
+        }
+      | null
+      | undefined,
+    boundEpoch?: number,
+  ): string[] {
+    if (!snap) return [];
+    const ids: string[] = [];
+    if (Array.isArray(snap.pendingPermissions)) {
+      for (const p of snap.pendingPermissions) {
+        if (!isPostTurnInteractivePermission(p)) continue;
+        const rec = p as Record<string, unknown>;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        const kind = rec.kind === "plan" ? "plan" : "question";
+        if (id) {
+          ids.push(id);
+          this.outbox.trackInteractiveRequest({
+            agentId,
+            requestId: id,
+            kind,
+            ...(boundEpoch !== undefined ? { boundEpoch } : {}),
+          });
+        }
+      }
+      return ids;
+    }
+    if (Array.isArray(snap.pendingInteractiveIds)) {
+      for (const rawId of snap.pendingInteractiveIds) {
+        const id = rawId.trim();
+        if (!id) continue;
+        ids.push(id);
+        this.outbox.trackInteractiveRequest({
+          agentId,
+          requestId: id,
+          kind: "question",
+          ...(boundEpoch !== undefined ? { boundEpoch } : {}),
+        });
+      }
+    }
+    return ids;
+  }
+
+  private isTurnSuperseded(
+    agentId: string,
+    turnEpoch: number,
+    turnId?: string | null,
+    endArrivalSeq?: number,
+  ): boolean {
+    if (this.outbox.isTurnEpochSuperseded(agentId, turnEpoch, turnId)) {
+      return true;
+    }
+    if (endArrivalSeq !== undefined) {
+      const trimmedTurnId = typeof turnId === "string" ? turnId.trim() : "";
+      const latestEnd = this.agentLatestTurnEndArrival.get(agentId);
+      if (
+        latestEnd &&
+        latestEnd.seq > endArrivalSeq &&
+        (!trimmedTurnId || latestEnd.turnId !== trimmedTurnId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private evictSubagentTurnsUpToEpoch(
+    childAgentId: string,
+    maxEpoch: number,
+    paseoForTimer?: PaseoApi,
+  ): void {
+    const res = this.outbox.evictSubagentTurnsUpToEpoch(childAgentId, maxEpoch);
+    for (const entry of res.affectedBatches) {
+      if (entry.emptied) {
+        this.clearBatchFlushTimer(entry.batchKey);
+      } else if (paseoForTimer) {
+        this.armBatchFlushTimer(entry.batchKey, paseoForTimer);
+      }
+    }
+    for (const deliveryId of res.removedDeliveryIds) {
+      this.clearDeliveryRetryTimer(deliveryId);
+    }
+  }
+
+  private async reconcileBufferedBatchesForTreeLocked(
+    paseo: PaseoApi,
+    treeKeys: Iterable<string>,
+    existingLiveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<void> {
+    const candidateBatches: BufferedBatchState[] = [];
+    const seenBatchKeys = new Set<string>();
+    for (const tk of treeKeys) {
+      for (const batch of this.outbox.listBufferedBatchesForTree(tk)) {
+        if (seenBatchKeys.has(batch.batchKey)) continue;
+        seenBatchKeys.add(batch.batchKey);
+        candidateBatches.push(batch);
+      }
+    }
+    if (candidateBatches.length === 0) return;
+
+    const liveMap = existingLiveMap
+      ? new Map(existingLiveMap)
+      : await fetchLiveAgentMapOrNull(paseo);
+    if (!liveMap) {
+      for (const batch of candidateBatches) {
+        this.armBatchFlushTimer(batch.batchKey, paseo);
+      }
+      return;
+    }
+    for (const batch of candidateBatches) {
+      const current = this.outbox.getBufferedBatch(batch.batchKey);
+      if (!current || current.items.length === 0) continue;
+      const activeCoordId = await this.resolveCurrentCoordinatorId(
+        paseo,
+        current.parentId,
+        liveMap,
+      );
+      const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
+        parentId: current.parentId,
+      });
+      const bufferedIds = new Set(current.items.map((i) => i.childAgentId));
+      const healthyPeers = this.findHealthyParallelPeers({
+        liveMap,
+        groupCoordIds,
+        excludeAgentIds: bufferedIds,
+        role: current.role,
+        groupId: current.groupId,
+      });
+      if (healthyPeers.length === 0) {
+        await this.flushBufferedBatchLocked(
+          paseo,
+          current.batchKey,
+          "complete",
+          liveMap,
+        );
+      } else {
+        this.armBatchFlushTimer(current.batchKey, paseo);
+      }
+    }
+  }
+
+  private async handlePermissionResolvedLocked(options: {
+    paseo: PaseoApi;
+    subagentId: string;
+    requestId: string;
+    coordinatorId?: string;
+    treeKey?: string;
+    behavior: "allow" | "deny";
+    fromAnswerTool?: boolean;
+    subagentSnapshot?: {
+      rawStatus?: string;
+      status?: string;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      pendingPermissions?: unknown[];
+    } | null;
+  }): Promise<{ hasPendingTurnReport: boolean }> {
+    if (this.disposed) return { hasPendingTurnReport: false };
+
+    const { subagentId, requestId } = options;
+    const tracked = requestId
+      ? this.outbox.getInteractiveRequest(subagentId, requestId)
+      : undefined;
+    const deferred = this.outbox.getDeferredTurn(subagentId);
+    const matchesDeferred = Boolean(
+      deferred &&
+      ((requestId && deferred.pendingRequestIds.includes(requestId)) ||
+        (options.fromAnswerTool && deferred.pendingRequestIds.length === 0)),
+    );
+    const isInteractiveResolution = Boolean(
+      tracked || matchesDeferred || options.fromAnswerTool,
+    );
+
+    if (options.behavior === "allow") {
+      // Invariant A-3: ignore non-interactive tool approvals (`kind: "tool"`);
+      // never evict completed turns for unrelated tool permission resolutions.
+      if (!isInteractiveResolution) {
+        return {
+          hasPendingTurnReport:
+            this.outbox.hasSubagentQueuedOrBuffered(subagentId),
+        };
+      }
+      const boundEpoch =
+        tracked?.boundEpoch ??
+        (matchesDeferred ? deferred!.turnEpoch : undefined) ??
+        this.outbox.getTurnEpoch(subagentId);
+      if (requestId) {
+        this.outbox.removeInteractiveRequest(subagentId, requestId);
+      }
+      this.outbox.markTurnEpochInvalidated(subagentId, boundEpoch);
+      this.evictSubagentTurnsUpToEpoch(subagentId, boundEpoch, options.paseo);
+      return { hasPendingTurnReport: false };
+    }
+
+    // `behavior === "deny"`
+    if (requestId) {
+      this.outbox.removeInteractiveRequest(subagentId, requestId);
+      this.outbox.removeDeferredRequestId(subagentId, requestId);
+    }
+
+    if (!isInteractiveResolution) {
+      return {
+        hasPendingTurnReport:
+          this.outbox.hasSubagentQueuedOrBuffered(subagentId),
+      };
+    }
+
+    let liveSnap: {
+      rawStatus?: string;
+      status?: string;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      pendingPermissions?: unknown[];
+    } | null = options.subagentSnapshot ?? null;
+    if (!liveSnap) {
+      const refreshed = await refreshAgentSafe(options.paseo, subagentId);
+      if (!refreshed.ok) {
+        // Fail-Closed: leave deferred turn intact for later retry / recovery.
+        return {
+          hasPendingTurnReport: Boolean(
+            this.outbox.getDeferredTurn(subagentId) ||
+            this.outbox.hasSubagentQueuedOrBuffered(subagentId),
+          ),
+        };
+      }
+      liveSnap = refreshed.agent;
+    }
+
+    const quiescence = liveSnap
+      ? classifySubagentQuiescence(liveSnap)
+      : "quiescent";
+    if (quiescence === "executing") {
+      const activeTid = extractSnapshotActiveTurnId(liveSnap);
+      if (activeTid) {
+        this.outbox.observeActiveTurn(subagentId, activeTid);
+      }
+      const boundEpoch =
+        tracked?.boundEpoch ??
+        (matchesDeferred ? deferred!.turnEpoch : undefined) ??
+        this.outbox.getTurnEpoch(subagentId);
+      this.evictSubagentTurnsUpToEpoch(subagentId, boundEpoch, options.paseo);
+      return { hasPendingTurnReport: false };
+    }
+
+    if (quiescence === "awaiting_interaction") {
+      // Another question/plan card is still pending on this subagent; keep waiting.
+      return {
+        hasPendingTurnReport: Boolean(
+          this.outbox.getDeferredTurn(subagentId) ||
+          this.outbox.hasSubagentQueuedOrBuffered(subagentId),
+        ),
+      };
+    }
+
+    let promotedThisCall = false;
+    const latestDeferred = this.outbox.getDeferredTurn(subagentId);
+    if (latestDeferred) {
+      this.outbox.takeDeferredTurn(subagentId);
+      if (
+        !liveSnap?.archivedAt &&
+        liveSnap?.status !== "closed" &&
+        !this.isTurnSuperseded(
+          subagentId,
+          latestDeferred.turnEpoch,
+          latestDeferred.turnId,
+        )
+      ) {
+        promotedThisCall = true;
+        await this.deliverOrBufferSubagentTurnLocked({
+          paseo: options.paseo,
+          childAgentId: latestDeferred.childAgentId,
+          parentId: latestDeferred.parentId,
+          treeKey: latestDeferred.treeKey,
+          role: latestDeferred.item.role,
+          displayTitle: latestDeferred.item.title,
+          groupLabel: latestDeferred.groupId,
+          batchKey: latestDeferred.batchKey,
+          isPluginDispatched: latestDeferred.isPluginDispatched,
+          turnId: latestDeferred.turnId,
+          turnKey: latestDeferred.item.deliveryItemKey.slice(
+            latestDeferred.childAgentId.length + 1,
+          ),
+          itemDeliveryKey: latestDeferred.item.deliveryItemKey,
+          outcomeKind: latestDeferred.item.outcomeKind,
+          turnEpoch: latestDeferred.turnEpoch,
+          preformattedItem: latestDeferred.item,
+        });
+        return {
+          hasPendingTurnReport:
+            promotedThisCall ||
+            this.outbox.hasSubagentQueuedOrBuffered(subagentId) ||
+            this.outbox.hasDelivered(latestDeferred.item.deliveryItemKey),
+        };
+      }
+    }
+
+    const treeKeys = new Set<string>();
+    if (options.treeKey) treeKeys.add(options.treeKey);
+    if (options.coordinatorId) {
+      const coordSnap = (
+        await options.paseo.agents
+          .ref(options.coordinatorId)
+          .refresh()
+          .catch(() => null)
+      )?.agent;
+      const coordMeta = asMetadataRecord(coordSnap?.metadata);
+      const coordGroup = coordMeta[TEAM_HANDOFF_GROUP_METADATA_KEY];
+      treeKeys.add(
+        typeof coordGroup === "string" && coordGroup.trim()
+          ? coordGroup.trim()
+          : options.coordinatorId,
+      );
+    }
+    for (const batch of this.outbox.listBufferedBatches()) {
+      if (batch.items.some((i) => i.childAgentId === subagentId)) {
+        treeKeys.add(batch.treeKey);
+      }
+    }
+    if (treeKeys.size > 0) {
+      await this.reconcileBufferedBatchesForTreeLocked(options.paseo, treeKeys);
+    }
+
+    return {
+      hasPendingTurnReport:
+        promotedThisCall || this.outbox.hasSubagentQueuedOrBuffered(subagentId),
+    };
+  }
+
+  /**
+   * Unified handler for `agent.permission.after` (covers UI approvals/denials
+   * and native `respond_to_permission` closures idempotently alongside
+   * `paseo_team_answer`).
+   */
+  async onPermissionResolved(
+    event: {
+      agent: PluginHookAgent;
+      requestId: string;
+      resolution?: { behavior?: string } | null;
+    },
+    paseo: PaseoApi,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const { agent, requestId, resolution } = event;
+    if (agent.background) return;
+    if (!extractParentAgentId(agent)) return;
+
+    const treeKey = await this.resolveTreeKey(agent, paseo);
+    await this.withTreeLock(treeKey, async () => {
+      await this.handlePermissionResolvedLocked({
+        paseo,
+        subagentId: agent.id,
+        requestId: typeof requestId === "string" ? requestId.trim() : "",
+        treeKey,
+        behavior: resolution?.behavior === "allow" ? "allow" : "deny",
+      });
+    });
+  }
+
+  /**
+   * Synchronizes deferred turns, buffered batches, and pending deliveries right
+   * after `paseo_team_answer` closes a subagent's formal question card (already
+   * running inside the coordinator's per-tree lock).
+   */
+  async onSubagentQuestionResolvedLocked(options: {
+    paseo: PaseoApi;
+    coordinatorId: string;
+    subagentId: string;
+    requestId?: string;
+    behavior: "allow" | "deny";
+    subagentSnapshot?: {
+      rawStatus?: string;
+      status?: string;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      pendingPermissions?: unknown[];
+    } | null;
+  }): Promise<{ hasPendingTurnReport: boolean }> {
+    return this.handlePermissionResolvedLocked({
+      paseo: options.paseo,
+      coordinatorId: options.coordinatorId,
+      subagentId: options.subagentId,
+      requestId: options.requestId?.trim() ?? "",
+      behavior: options.behavior,
+      fromAnswerTool: true,
+      subagentSnapshot: options.subagentSnapshot,
+    });
+  }
+
+  onTurnStarted(agentId: string, turnId?: string | null): void {
+    const prevEpoch = this.outbox.getTurnEpoch(agentId);
+    const fence = this.outbox.recordTurnStarted(agentId, turnId);
+    // Starting a strictly newer turn supersedes all older deferred/buffered/pending turns.
+    if (fence.epoch > prevEpoch && prevEpoch >= 0) {
+      const deferred = this.outbox.getDeferredTurn(agentId);
+      if (deferred && deferred.turnEpoch < fence.epoch) {
+        this.outbox.deleteDeferredTurn(agentId);
+      }
+    }
+    this.promotePendingRoster(agentId);
     const state = this.waitStates.get(agentId);
     if (state) {
       state.activityVersion += 1;
@@ -837,6 +1476,12 @@ export class CoordinatorFailoverManager {
     this.lastObservedContextUsage.delete(agentId);
     this.lastHandledCompactionKey.delete(agentId);
     this.pendingDeliveryContextRefreshes.delete(agentId);
+    this.agentLatestTurnEndArrival.delete(agentId);
+    this.turnRosterStates.delete(agentId);
+    this.outbox.deleteDeferredTurn(agentId);
+    this.outbox.clearInteractiveRequestsForAgent(agentId);
+    this.outbox.deleteTurnFence(agentId);
+    this.outbox.deleteLastSeenRoster(agentId);
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (rec.freshRelay && rec.targetCoordinatorId === agentId)
         this.outbox.removePendingDelivery(rec.deliveryId);
@@ -848,14 +1493,135 @@ export class CoordinatorFailoverManager {
   }
 
   /**
-   * Flushes any pending outbox deliveries or orphaned parallel-batch buffers
-   * persisted before a plugin reload. Safe to call repeatedly.
+   * Cross-restart self-healing for persisted `deferredTurns`: if a subagent's
+   * interactive card (`question` / `plan`) disappeared while the plugin/daemon
+   * was offline and no newer turn executed, promote the deferred Turn report so
+   * it is never permanently orphaned.
+   */
+  async reconcileDeferredTurns(paseo: PaseoApi): Promise<void> {
+    if (this.disposed) return;
+    const deferredList = this.outbox.listDeferredTurns();
+    if (deferredList.length === 0) return;
+
+    const liveMap = await fetchLiveAgentMapOrNull(paseo);
+    if (!liveMap) return;
+
+    for (const entry of deferredList) {
+      if (this.disposed) return;
+      await this.withTreeLock(entry.treeKey, async () => {
+        if (this.disposed) return;
+        const current = this.outbox.getDeferredTurn(entry.childAgentId);
+        if (!current) return;
+
+        if (
+          this.isTurnSuperseded(
+            current.childAgentId,
+            current.turnEpoch,
+            current.turnId,
+          )
+        ) {
+          this.outbox.deleteDeferredTurn(current.childAgentId);
+          return;
+        }
+
+        let snap: LiveAgentRecord | PaseoAgent | null =
+          liveMap.get(current.childAgentId) ?? null;
+        if (!snap) {
+          const refreshed = await refreshAgentSafe(paseo, current.childAgentId);
+          if (!refreshed.ok) return; // Fail-Closed
+          snap = refreshed.agent;
+        }
+        if (!snap || snap.archivedAt || snap.status === "closed") {
+          this.outbox.deleteDeferredTurn(current.childAgentId);
+          return;
+        }
+
+        const quiescence = classifySubagentQuiescence(snap);
+        if (quiescence === "awaiting_interaction") {
+          this.collectSnapshotInteractiveRequests(
+            current.childAgentId,
+            snap,
+            current.turnEpoch,
+          );
+          return;
+        }
+        if (quiescence === "executing") {
+          const activeTid = extractSnapshotActiveTurnId(snap);
+          if (activeTid) {
+            this.outbox.observeActiveTurn(current.childAgentId, activeTid);
+          }
+          this.evictSubagentTurnsUpToEpoch(
+            current.childAgentId,
+            current.turnEpoch,
+            paseo,
+          );
+          return;
+        }
+
+        // Quiescent and card is gone: check tail timeline to ensure no newer turn
+        // ran while offline before promoting the deferred Turn report.
+        if (current.turnId) {
+          const page = (await paseo.agents
+            .ref(current.childAgentId)
+            .timeline?.refetch?.({
+              direction: "tail",
+              limit: 4,
+              wholeTurns: true,
+            })
+            .catch(() => null)) as TimelinePageLike | null;
+          const tailTurnId = extractLatestTimelineTurnId(page);
+          if (tailTurnId && tailTurnId !== current.turnId) {
+            this.outbox.observeActiveTurn(current.childAgentId, tailTurnId);
+            this.evictSubagentTurnsUpToEpoch(
+              current.childAgentId,
+              current.turnEpoch,
+              paseo,
+            );
+            return;
+          }
+        }
+
+        for (const reqId of current.pendingRequestIds) {
+          this.outbox.removeInteractiveRequest(current.childAgentId, reqId);
+        }
+        this.outbox.takeDeferredTurn(current.childAgentId);
+        await this.deliverOrBufferSubagentTurnLocked({
+          paseo,
+          childAgentId: current.childAgentId,
+          parentId: current.parentId,
+          treeKey: current.treeKey,
+          role: current.item.role,
+          displayTitle: current.item.title,
+          groupLabel: current.groupId,
+          batchKey: current.batchKey,
+          isPluginDispatched: current.isPluginDispatched,
+          turnId: current.turnId,
+          turnKey: current.item.deliveryItemKey.slice(
+            current.childAgentId.length + 1,
+          ),
+          itemDeliveryKey: current.item.deliveryItemKey,
+          outcomeKind: current.item.outcomeKind,
+          turnEpoch: current.turnEpoch,
+          preformattedItem: current.item,
+          existingLiveMap: liveMap,
+        });
+      });
+    }
+  }
+
+  /**
+   * Flushes any pending outbox deliveries, orphaned parallel-batch buffers,
+   * or deferred interactive turns persisted before a plugin reload. Safe to
+   * call repeatedly.
    */
   async flushPendingDeliveries(
     paseo: PaseoApi,
     targetId?: string,
   ): Promise<void> {
     if (this.disposed) return;
+    if (!targetId) {
+      await this.reconcileDeferredTurns(paseo);
+    }
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (
         targetId &&
@@ -933,13 +1699,42 @@ export class CoordinatorFailoverManager {
     const pending =
       this.pendingDeliveryContextRefreshes.get(targetCoordinatorId);
     let refreshNote: string | null = null;
+    let syncedRosterSnapshot: RosterSnapshot | undefined;
+    let coordSnap: PaseoAgent | undefined;
     if (pending && !prompt.startsWith("[Team Post-Compact Context Refresh]")) {
-      refreshNote = await this.resolvePendingDeliveryRefreshNoteLocked(
-        paseo,
-        targetCoordinatorId,
-      );
+      coordSnap = (await handle.refresh().catch(() => null))?.agent;
+      const resolvedRefresh =
+        await this.resolvePendingDeliveryRefreshNoteLocked(
+          paseo,
+          targetCoordinatorId,
+          coordSnap,
+        );
+      refreshNote = resolvedRefresh?.note ?? null;
+      syncedRosterSnapshot = resolvedRefresh?.rosterSnapshot;
     }
-    const promptToSend = refreshNote ? `${refreshNote}\n\n${prompt}` : prompt;
+
+    let rosterPrefix: string | null = null;
+    if (
+      !refreshNote &&
+      !prompt.startsWith("[Team Post-Compact Context Refresh]") &&
+      !prompt.startsWith("[Team Roster Updated]") &&
+      this.getLastSeenRoster(targetCoordinatorId)
+    ) {
+      if (!coordSnap) {
+        coordSnap = (await handle.refresh().catch(() => null))?.agent;
+      }
+      const rosterSync = this.resolveRosterUpdatedPrefixLocked(
+        targetCoordinatorId,
+        coordSnap,
+      );
+      if (rosterSync) {
+        rosterPrefix = rosterSync.notice;
+        syncedRosterSnapshot = rosterSync.snapshot;
+      }
+    }
+
+    const prefix = refreshNote ?? rosterPrefix;
+    const promptToSend = prefix ? `${prefix}\n\n${prompt}` : prompt;
     const behavior = coordinatorCallbackBehavior(targetProvider);
     if (
       await sendFromAgent(
@@ -958,6 +1753,15 @@ export class CoordinatorFailoverManager {
       ) {
         this.pendingDeliveryContextRefreshes.delete(targetCoordinatorId);
       }
+      if (syncedRosterSnapshot) {
+        // When coordinator is mid-turn (queued delivery), stage the update
+        // until the turn ends so the still-running turn keeps its baseline.
+        if (coordSnap && hasActiveTurn(coordSnap)) {
+          this.stageQueuedRoster(targetCoordinatorId, syncedRosterSnapshot);
+        } else {
+          this.recordSeenRoster(targetCoordinatorId, syncedRosterSnapshot);
+        }
+      }
       return;
     }
     // Legacy host with a busy coordinator. Preserve the notice until turn.after.
@@ -973,11 +1777,56 @@ export class CoordinatorFailoverManager {
     });
   }
 
+  private buildPromptForMembers(options: {
+    members: PendingDeliveryMemberEntry[];
+    remainingInFlightIds: string[];
+    flushReason?: "complete" | "urgent" | "timeout";
+    coordinatorProvider?: string | null;
+  }): string {
+    if (options.members.length === 1) {
+      const m = options.members[0];
+      return buildBridgedSubagentResultPrompt({
+        childAgentId: m.childAgentId,
+        role: m.role,
+        title: m.title,
+        outcomeKind: m.outcomeKind,
+        summary: m.summary,
+        remainingInFlightIds: options.remainingInFlightIds,
+        ...(options.flushReason ? { flushReason: options.flushReason } : {}),
+        ...(m.extraHint ? { extraHint: m.extraHint } : {}),
+        coordinatorProvider: options.coordinatorProvider,
+      });
+    }
+    return buildMergedBatchResultPrompt({
+      members: options.members.map((m) => ({
+        childAgentId: m.childAgentId,
+        role: m.role,
+        title: m.title,
+        outcomeKind: m.outcomeKind,
+        summary: m.summary,
+        verdict: m.verdict,
+        hasBlockingItems: m.hasBlockingItems,
+        ...(m.extraHint ? { extraHint: m.extraHint } : {}),
+      })),
+      remainingInFlightIds: options.remainingInFlightIds,
+      ...(options.flushReason ? { flushReason: options.flushReason } : {}),
+      coordinatorProvider: options.coordinatorProvider,
+    });
+  }
+
   private async attemptPendingDeliveryLocked(
     paseo: PaseoApi,
     rec: PendingDeliveryRecord,
+    options?: {
+      sharedSnapshots?: ReadonlyMap<
+        string,
+        () => Promise<{ ok: true; agent: PaseoAgent | null } | { ok: false }>
+      >;
+      reentryDepth?: number;
+    },
   ): Promise<void> {
     if (this.disposed) return;
+    const reentryDepth = options?.reentryDepth ?? 0;
     if (this.outbox.hasDelivered(rec.deliveryId)) {
       this.outbox.removePendingDelivery(rec.deliveryId);
       this.clearDeliveryRetryTimer(rec.deliveryId);
@@ -1001,6 +1850,191 @@ export class CoordinatorFailoverManager {
         this.clearDeliveryRetryTimer(rec.deliveryId);
         return;
       }
+
+      // Invariant A-5 (Authoritative Fail-Closed Pre-Send Gate):
+      // Always verify live quiescence against a fresh host listing, demote
+      // newly-interactive members losslessly to deferredTurns, and rebuild
+      // remainingInFlightIds + prompt unconditionally from current live state.
+      const ctx = rec.deliveryContext;
+      let validMembers: PendingDeliveryMemberEntry[] | null = null;
+      if (ctx && ctx.members.length > 0) {
+        const freshLiveMap = await fetchLiveAgentMapOrNull(paseo);
+        if (!freshLiveMap) {
+          throw new Error("transient agents.list failure during pre-send gate");
+        }
+
+        const kept: PendingDeliveryMemberEntry[] = [];
+        let membersChanged = false;
+
+        for (const member of ctx.members) {
+          if (
+            this.isTurnSuperseded(
+              member.childAgentId,
+              member.turnEpoch,
+              member.turnId,
+            )
+          ) {
+            membersChanged = true;
+            continue;
+          }
+
+          let stateToCheck: LiveAgentRecord | PaseoAgent | null =
+            freshLiveMap.get(member.childAgentId) ?? null;
+          if (!stateToCheck) {
+            const sharedGetter = options?.sharedSnapshots?.get(
+              member.childAgentId,
+            );
+            const refreshed =
+              sharedGetter && rec.attempts === 0 && reentryDepth === 0
+                ? await sharedGetter()
+                : await refreshAgentSafe(paseo, member.childAgentId);
+            if (!refreshed.ok) {
+              throw new Error(
+                `transient refresh failure for subagent ${member.childAgentId}`,
+              );
+            }
+            stateToCheck = refreshed.agent;
+            if (stateToCheck) {
+              const converted = toLiveAgentRecord(stateToCheck);
+              if (converted) freshLiveMap.set(converted.id, converted);
+            }
+          }
+
+          if (stateToCheck) {
+            const activeTid = extractSnapshotActiveTurnId(stateToCheck);
+            if (isTurnActivelyExecuting(stateToCheck) && activeTid) {
+              this.outbox.observeActiveTurn(member.childAgentId, activeTid);
+            }
+            const quiescence = classifySubagentQuiescence(stateToCheck);
+            if (quiescence === "executing") {
+              membersChanged = true;
+              continue;
+            }
+            if (quiescence === "awaiting_interaction") {
+              const reqIds = this.collectSnapshotInteractiveRequests(
+                member.childAgentId,
+                stateToCheck,
+                member.turnEpoch,
+              );
+              this.outbox.demotePendingMemberToDeferredTurn({
+                ctx,
+                treeKey: rec.treeKey,
+                member,
+                pendingRequestIds: reqIds,
+              });
+              membersChanged = true;
+              continue;
+            }
+            // Confirmed quiescent against fresh host snapshot: prune any stale
+            // tracked interactive requests bound to this or earlier epochs.
+            for (const trackedReq of this.outbox.listInteractiveRequestsForAgent(
+              member.childAgentId,
+            )) {
+              if (trackedReq.boundEpoch <= member.turnEpoch) {
+                this.outbox.removeInteractiveRequest(
+                  member.childAgentId,
+                  trackedReq.requestId,
+                );
+              }
+            }
+          }
+
+          kept.push(member);
+        }
+
+        if (kept.length === 0) {
+          this.outbox.removePendingDelivery(rec.deliveryId);
+          this.clearDeliveryRetryTimer(rec.deliveryId);
+          return;
+        }
+
+        const groupCoordIds = collectGroupCoordinatorIds(
+          freshLiveMap,
+          activeCoordId,
+          { parentId: ctx.parentId },
+        );
+
+        // If a member was evicted/demoted on a routine complete batch and
+        // peers remain in-flight (including a newly demoted interactive peer),
+        // return remaining valid members to bufferedBatches instead of flushing early.
+        if (
+          membersChanged &&
+          ctx.batchKey &&
+          ctx.flushReason === "complete" &&
+          kept.every(
+            (m) => m.outcomeKind === "completed" && m.verdict !== "BLOCKED",
+          )
+        ) {
+          const keptIds = new Set(kept.map((m) => m.childAgentId));
+          const healthyPeers = this.findHealthyParallelPeers({
+            liveMap: freshLiveMap,
+            groupCoordIds,
+            excludeAgentIds: keptIds,
+            role: ctx.role ?? kept[0].role,
+            groupId: ctx.groupId,
+          });
+          if (healthyPeers.length > 0) {
+            for (const m of kept) {
+              this.outbox.addBufferedItem(
+                {
+                  batchKey: ctx.batchKey,
+                  treeKey: rec.treeKey,
+                  parentId: ctx.parentId,
+                  role: ctx.role ?? m.role,
+                  ...(ctx.groupId ? { groupId: ctx.groupId } : {}),
+                },
+                {
+                  deliveryItemKey: m.deliveryItemKey,
+                  childAgentId: m.childAgentId,
+                  role: m.role,
+                  title: m.title,
+                  outcomeKind: m.outcomeKind,
+                  summary: m.summary,
+                  ...(m.reportPath ? { reportPath: m.reportPath } : {}),
+                  verdict: m.verdict ?? null,
+                  hasBlockingItems: Boolean(m.hasBlockingItems),
+                  ...(m.extraHint ? { extraHint: m.extraHint } : {}),
+                  turnEpoch: m.turnEpoch,
+                  ...(m.turnId !== undefined ? { turnId: m.turnId } : {}),
+                  completedAt: rec.createdAt,
+                },
+              );
+            }
+            this.outbox.removePendingDelivery(rec.deliveryId);
+            this.clearDeliveryRetryTimer(rec.deliveryId);
+            this.armBatchFlushTimer(ctx.batchKey, paseo);
+            return;
+          }
+        }
+
+        const remainingInFlightIds = this.remainingInFlightIds(
+          freshLiveMap,
+          groupCoordIds,
+          new Set(kept.map((m) => m.childAgentId)),
+        );
+        const freshPrompt = this.buildPromptForMembers({
+          members: kept,
+          remainingInFlightIds,
+          flushReason: ctx.flushReason,
+          coordinatorProvider: live.provider,
+        });
+
+        validMembers = kept;
+        if (
+          membersChanged ||
+          ctx.needsPromptRebuild ||
+          freshPrompt !== rec.prompt
+        ) {
+          const { needsPromptRebuild: _cleared, ...restCtx } = ctx;
+          rec.deliveryContext = { ...restCtx, members: kept };
+          rec.itemDeliveryKeys = kept.map((m) => m.deliveryItemKey);
+          rec.sourceAgentId =
+            kept.length === 1 ? kept[0].childAgentId : undefined;
+          rec.prompt = freshPrompt;
+          this.outbox.upsertPendingDelivery(rec);
+        }
+      }
+
       if (activeCoordId !== rec.targetCoordinatorId) {
         rec.targetCoordinatorId = activeCoordId;
         this.outbox.upsertPendingDelivery(rec);
@@ -1009,17 +2043,71 @@ export class CoordinatorFailoverManager {
         !rec.freshRelay &&
         !rec.prompt.startsWith("[Team Post-Compact Context Refresh]") &&
         this.pendingDeliveryContextRefreshes.has(activeCoordId);
-      if (rec.sourceAgentId) {
-        const refreshNote = shouldPrependRefresh
-          ? await this.resolvePendingDeliveryRefreshNoteLocked(
+      const canPrependRosterUpdate =
+        !rec.freshRelay &&
+        !shouldPrependRefresh &&
+        !rec.prompt.startsWith("[Team Post-Compact Context Refresh]") &&
+        !rec.prompt.startsWith("[Team Roster Updated]");
+
+      const resolveDeliveryPrefix = async (): Promise<{
+        prefix: string | null;
+        consumedRefresh: boolean;
+        rosterSnapshot?: RosterSnapshot;
+      }> => {
+        if (shouldPrependRefresh) {
+          const resolvedRefresh =
+            await this.resolvePendingDeliveryRefreshNoteLocked(
               paseo,
               activeCoordId,
               live,
-            )
-          : null;
-        const promptToSend = refreshNote
-          ? `${refreshNote}\n\n${rec.prompt}`
-          : rec.prompt;
+            );
+          return {
+            prefix: resolvedRefresh?.note ?? null,
+            consumedRefresh: Boolean(resolvedRefresh?.note),
+            rosterSnapshot: resolvedRefresh?.rosterSnapshot,
+          };
+        }
+        if (canPrependRosterUpdate) {
+          const rosterSync = this.resolveRosterUpdatedPrefixLocked(
+            activeCoordId,
+            live,
+          );
+          if (rosterSync) {
+            return {
+              prefix: rosterSync.notice,
+              consumedRefresh: false,
+              rosterSnapshot: rosterSync.snapshot,
+            };
+          }
+        }
+        return { prefix: null, consumedRefresh: false };
+      };
+
+      const hasSyncInvalidation = (): boolean => {
+        if (!validMembers) return false;
+        return validMembers.some(
+          (m) =>
+            this.isTurnSuperseded(m.childAgentId, m.turnEpoch, m.turnId) ||
+            this.outbox
+              .listInteractiveRequestsForAgent(m.childAgentId)
+              .some((r) => r.boundEpoch >= m.turnEpoch),
+        );
+      };
+
+      const coordBusyDuringDelivery = hasActiveTurn(live);
+      if (rec.sourceAgentId) {
+        const { prefix, consumedRefresh, rosterSnapshot } =
+          await resolveDeliveryPrefix();
+        // Zero-await synchronous final check right before sending.
+        if (hasSyncInvalidation()) {
+          if (reentryDepth < 2) {
+            await this.attemptPendingDeliveryLocked(paseo, rec, {
+              reentryDepth: reentryDepth + 1,
+            });
+          }
+          return;
+        }
+        const promptToSend = prefix ? `${prefix}\n\n${rec.prompt}` : rec.prompt;
         const sent = await sendFromAgent(
           target,
           promptToSend,
@@ -1028,24 +2116,36 @@ export class CoordinatorFailoverManager {
           coordinatorCallbackBehavior(live.provider),
         );
         if (!sent) return;
-        if (refreshNote) {
+        if (consumedRefresh) {
           this.pendingDeliveryContextRefreshes.delete(activeCoordId);
         }
+        if (rosterSnapshot) {
+          if (coordBusyDuringDelivery) {
+            this.stageQueuedRoster(activeCoordId, rosterSnapshot);
+          } else {
+            this.recordSeenRoster(activeCoordId, rosterSnapshot);
+          }
+        }
       } else {
-        if (hasActiveTurn(live)) return;
-        const refreshNote = shouldPrependRefresh
-          ? await this.resolvePendingDeliveryRefreshNoteLocked(
-              paseo,
-              activeCoordId,
-              live,
-            )
-          : null;
-        const promptToSend = refreshNote
-          ? `${refreshNote}\n\n${rec.prompt}`
-          : rec.prompt;
+        if (coordBusyDuringDelivery) return;
+        const { prefix, consumedRefresh, rosterSnapshot } =
+          await resolveDeliveryPrefix();
+        // Zero-await synchronous final check right before sending.
+        if (hasSyncInvalidation()) {
+          if (reentryDepth < 2) {
+            await this.attemptPendingDeliveryLocked(paseo, rec, {
+              reentryDepth: reentryDepth + 1,
+            });
+          }
+          return;
+        }
+        const promptToSend = prefix ? `${prefix}\n\n${rec.prompt}` : rec.prompt;
         await target.send(promptToSend, { messageId: rec.messageId });
-        if (refreshNote) {
+        if (consumedRefresh) {
           this.pendingDeliveryContextRefreshes.delete(activeCoordId);
+        }
+        if (rosterSnapshot) {
+          this.recordSeenRoster(activeCoordId, rosterSnapshot);
         }
       }
       if (rec.freshRelay)
@@ -1123,6 +2223,7 @@ export class CoordinatorFailoverManager {
         options.excludeAgentIds.has(rec.id) ||
         rec.background ||
         rec.archivedAt ||
+        rec.status === "closed" ||
         rec.handoffTo
       ) {
         continue;
@@ -1134,8 +2235,14 @@ export class CoordinatorFailoverManager {
       ) {
         continue;
       }
-      if (rec.status !== "running" && rec.status !== "initializing") {
+      if (
+        !isTurnActivelyExecuting(rec) &&
+        !hasPendingPostTurnInteraction(rec)
+      ) {
         continue;
+      }
+      if (hasPendingPostTurnInteraction(rec)) {
+        this.collectSnapshotInteractiveRequests(rec.id, rec);
       }
       if (options.groupId) {
         if (rec.groupId === options.groupId) {
@@ -1159,13 +2266,75 @@ export class CoordinatorFailoverManager {
   ): Promise<void> {
     const batches = this.outbox.listBufferedBatches();
     if (batches.length === 0) return;
-    const liveMap = await fetchLiveAgentMap(paseo);
+    const liveMap = await fetchLiveAgentMapOrNull(paseo);
+    if (!liveMap) {
+      // Fail-Closed: re-arm flush timers instead of treating empty list as quiescent.
+      for (const batch of batches) {
+        this.armBatchFlushTimer(batch.batchKey, paseo);
+      }
+      return;
+    }
     for (const batch of batches) {
       if (this.disposed) return;
       await this.withTreeLock(batch.treeKey, async () => {
         if (this.disposed) return;
-        const current = this.outbox.getBufferedBatch(batch.batchKey);
+        let current = this.outbox.getBufferedBatch(batch.batchKey);
         if (!current || current.items.length === 0) return;
+
+        // Partition buffered entries: superseded/executing -> evict;
+        // newly awaiting_interaction -> losslessly demote to deferredTurns!
+        const keptItems: BufferedBatchResult[] = [];
+        let changed = false;
+        for (const item of current.items) {
+          if (
+            this.isTurnSuperseded(
+              item.childAgentId,
+              item.turnEpoch,
+              item.turnId,
+            )
+          ) {
+            changed = true;
+            continue;
+          }
+          const rec = liveMap.get(item.childAgentId);
+          if (rec) {
+            const activeTid = extractSnapshotActiveTurnId(rec);
+            if (isTurnActivelyExecuting(rec) && activeTid) {
+              this.outbox.observeActiveTurn(item.childAgentId, activeTid);
+            }
+            const quiescence = classifySubagentQuiescence(rec);
+            if (quiescence === "executing") {
+              changed = true;
+              continue;
+            }
+            if (quiescence === "awaiting_interaction") {
+              const reqIds = this.collectSnapshotInteractiveRequests(
+                item.childAgentId,
+                rec,
+                item.turnEpoch,
+              );
+              this.outbox.demoteBufferedItemToDeferredTurn({
+                batchKey: current.batchKey,
+                item,
+                pendingRequestIds: reqIds,
+              });
+              changed = true;
+              continue;
+            }
+          }
+          keptItems.push(item);
+        }
+        if (changed) {
+          current = this.outbox.replaceBufferedBatchItems(
+            current.batchKey,
+            keptItems,
+          );
+          if (!current) {
+            this.clearBatchFlushTimer(batch.batchKey);
+            return;
+          }
+        }
+
         const activeCoordId = await this.resolveCurrentCoordinatorId(
           paseo,
           current.parentId,
@@ -1213,7 +2382,8 @@ export class CoordinatorFailoverManager {
     if (batches.length === 0) return;
     await this.withTreeLock(treeKey, async () => {
       if (this.disposed) return;
-      const liveMap = await fetchLiveAgentMap(paseo);
+      const liveMap = await fetchLiveAgentMapOrNull(paseo);
+      if (!liveMap) return;
       for (const batch of this.outbox.listBufferedBatchesForTree(treeKey)) {
         await this.flushBufferedBatchLocked(
           paseo,
@@ -1236,10 +2406,12 @@ export class CoordinatorFailoverManager {
         !completedIds.has(rec.id) &&
         !rec.background &&
         !rec.archivedAt &&
+        rec.status !== "closed" &&
+        !rec.handoffTo &&
         rec.parentAgentId &&
         groupCoordIds.has(rec.parentAgentId) &&
         hasSameTreeParent(rec, liveMap) &&
-        hasActiveTurn(rec)
+        (isTurnActivelyExecuting(rec) || hasPendingPostTurnInteraction(rec))
       ) {
         ids.push(rec.id);
       }
@@ -1255,10 +2427,16 @@ export class CoordinatorFailoverManager {
   ): Promise<void> {
     this.clearBatchFlushTimer(batchKey);
     const batch: BufferedBatchState | undefined =
-      this.outbox.takeBufferedBatch(batchKey);
+      this.outbox.getBufferedBatch(batchKey);
     if (!batch || batch.items.length === 0) return;
 
-    const liveMap = existingLiveMap ?? (await fetchLiveAgentMap(paseo));
+    const liveMap = existingLiveMap
+      ? new Map(existingLiveMap)
+      : await fetchLiveAgentMapOrNull(paseo);
+    if (!liveMap) {
+      this.armBatchFlushTimer(batchKey, paseo);
+      return;
+    }
     const activeCoordId = await this.resolveCurrentCoordinatorId(
       paseo,
       batch.parentId,
@@ -1275,58 +2453,139 @@ export class CoordinatorFailoverManager {
       activeSnap.archivedAt ||
       (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
     ) {
+      this.outbox.takeBufferedBatch(batchKey);
+      return;
+    }
+
+    // Re-verify live quiescence for every buffered member before flushing:
+    // - superseded/executing -> evict
+    // - awaiting_interaction -> losslessly demote to deferredTurns
+    // - refresh failure (unknown) -> Fail-Closed keep batch and re-arm timer
+    const validItems: BufferedBatchResult[] = [];
+    let removedOrDemotedAny = false;
+    for (const item of batch.items) {
+      if (
+        this.isTurnSuperseded(item.childAgentId, item.turnEpoch, item.turnId)
+      ) {
+        removedOrDemotedAny = true;
+        continue;
+      }
+      const refreshed = await refreshAgentSafe(paseo, item.childAgentId);
+      if (!refreshed.ok) {
+        this.armBatchFlushTimer(batchKey, paseo);
+        return;
+      }
+      if (refreshed.agent) {
+        const updatedRec = toLiveAgentRecord(refreshed.agent);
+        if (updatedRec) {
+          liveMap.set(updatedRec.id, updatedRec);
+        }
+      }
+      const stateToCheck = refreshed.agent ?? liveMap.get(item.childAgentId);
+      if (stateToCheck) {
+        const activeTid = extractSnapshotActiveTurnId(stateToCheck);
+        if (isTurnActivelyExecuting(stateToCheck) && activeTid) {
+          this.outbox.observeActiveTurn(item.childAgentId, activeTid);
+        }
+        const quiescence = classifySubagentQuiescence(stateToCheck);
+        if (quiescence === "executing") {
+          removedOrDemotedAny = true;
+          continue;
+        }
+        if (quiescence === "awaiting_interaction") {
+          const reqIds = this.collectSnapshotInteractiveRequests(
+            item.childAgentId,
+            stateToCheck,
+            item.turnEpoch,
+          );
+          this.outbox.demoteBufferedItemToDeferredTurn({
+            batchKey,
+            item,
+            pendingRequestIds: reqIds,
+          });
+          removedOrDemotedAny = true;
+          continue;
+        }
+      }
+      validItems.push(item);
+    }
+
+    if (validItems.length === 0) {
+      this.outbox.takeBufferedBatch(batchKey);
       return;
     }
 
     const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
       parentId: batch.parentId,
     });
-    const completedIds = new Set(batch.items.map((i) => i.childAgentId));
+
+    if (removedOrDemotedAny && flushReason === "complete") {
+      const validIds = new Set(validItems.map((i) => i.childAgentId));
+      const healthyPeers = this.findHealthyParallelPeers({
+        liveMap,
+        groupCoordIds,
+        excludeAgentIds: validIds,
+        role: batch.role,
+        groupId: batch.groupId,
+      });
+      if (healthyPeers.length > 0) {
+        this.outbox.replaceBufferedBatchItems(batchKey, validItems);
+        this.armBatchFlushTimer(batchKey, paseo);
+        return;
+      }
+    }
+
+    this.outbox.takeBufferedBatch(batchKey);
+
+    const completedIds = new Set(validItems.map((i) => i.childAgentId));
     const remainingInFlightIds = this.remainingInFlightIds(
       liveMap,
       groupCoordIds,
       completedIds,
     );
 
-    const prompt =
-      batch.items.length === 1
-        ? buildBridgedSubagentResultPrompt({
-            childAgentId: batch.items[0].childAgentId,
-            role: batch.items[0].role,
-            title: batch.items[0].title,
-            outcomeKind: batch.items[0].outcomeKind,
-            summary: batch.items[0].summary,
-            remainingInFlightIds,
-            flushReason,
-            ...(batch.items[0].extraHint
-              ? { extraHint: batch.items[0].extraHint }
-              : {}),
-            coordinatorProvider: activeSnap.provider,
-          })
-        : buildMergedBatchResultPrompt({
-            members: batch.items.map((item) => ({
-              childAgentId: item.childAgentId,
-              role: item.role,
-              title: item.title,
-              outcomeKind: item.outcomeKind,
-              summary: item.summary,
-              verdict: item.verdict,
-              hasBlockingItems: item.hasBlockingItems,
-              ...(item.extraHint ? { extraHint: item.extraHint } : {}),
-            })),
-            remainingInFlightIds,
-            flushReason,
-            coordinatorProvider: activeSnap.provider,
-          });
+    const deliveryMembers: PendingDeliveryMemberEntry[] = validItems.map(
+      (item) => ({
+        deliveryItemKey: item.deliveryItemKey,
+        childAgentId: item.childAgentId,
+        role: item.role,
+        title: item.title,
+        outcomeKind: item.outcomeKind,
+        summary: item.summary,
+        ...(item.reportPath ? { reportPath: item.reportPath } : {}),
+        verdict: item.verdict,
+        hasBlockingItems: item.hasBlockingItems,
+        ...(item.extraHint ? { extraHint: item.extraHint } : {}),
+        turnEpoch: item.turnEpoch,
+        ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
+      }),
+    );
 
-    const itemKeys = batch.items.map((i) => i.deliveryItemKey);
+    const prompt = this.buildPromptForMembers({
+      members: deliveryMembers,
+      remainingInFlightIds,
+      flushReason,
+      coordinatorProvider: activeSnap.provider,
+    });
+
+    const itemKeys = validItems.map((i) => i.deliveryItemKey);
     const deliveryId = this.makeDeliveryId(itemKeys);
+    const deliveryContext: PendingDeliveryContext = {
+      parentId: batch.parentId,
+      role: batch.role,
+      ...(batch.groupId ? { groupId: batch.groupId } : {}),
+      batchKey,
+      flushReason,
+      isPluginDispatched: true,
+      members: deliveryMembers,
+    };
     const pendingRec: PendingDeliveryRecord = {
       deliveryId,
       messageId: `paseo-team:delivery:${deliveryId}`,
       itemDeliveryKeys: itemKeys,
+      deliveryContext,
       sourceAgentId:
-        batch.items.length === 1 ? batch.items[0].childAgentId : undefined,
+        validItems.length === 1 ? validItems[0].childAgentId : undefined,
       treeKey: batch.treeKey,
       targetCoordinatorId: activeCoordId,
       prompt,
@@ -1558,30 +2817,44 @@ export class CoordinatorFailoverManager {
     snapshot: {
       cwd?: string;
       provider?: string;
+      title?: string | null;
       metadata?: Record<string, unknown>;
     };
     paseo: PaseoApi;
     treeKey: string;
   }): Promise<{
     teamName?: string;
+    rosterSnapshot?: RosterSnapshot;
     preservedSubagents: HandoffSubagentBrief[];
     refreshNote: string;
   }> {
     const { agentId, snapshot, paseo, treeKey } = options;
     let teamName: string | undefined;
     let rosterLines: string[] | undefined;
+    let rosterSnapshot: RosterSnapshot | undefined;
     let userConstraints: string[] | undefined;
 
     if (snapshot.cwd?.trim()) {
       try {
-        const directives = savedTaskDirectives(snapshot.metadata) ?? {};
+        const directives = resolveConversationDirectives(
+          snapshot.metadata,
+          snapshot.title,
+        );
+        const { config } = loadConfig();
+        const validOverride =
+          directives.teamOverride &&
+          Object.hasOwn(config.teams, directives.teamOverride)
+            ? directives.teamOverride
+            : undefined;
         const resolved = await resolveTeamGuideForCwd(paseo, snapshot.cwd, {
           ...directives,
+          teamOverride: validOverride,
           provider: snapshot.provider,
           includeLiveQuotaStatus: false,
         });
         teamName = resolved.teamName;
         rosterLines = resolved.rosterLines;
+        rosterSnapshot = resolved.rosterSnapshot;
         userConstraints = resolved.userConstraints;
       } catch {
         // Keep core coordinator boundaries & tool signatures even if preset resolution fails.
@@ -1624,6 +2897,7 @@ export class CoordinatorFailoverManager {
 
     return {
       teamName,
+      ...(rosterSnapshot ? { rosterSnapshot } : {}),
       preservedSubagents,
       refreshNote,
     };
@@ -1635,9 +2909,10 @@ export class CoordinatorFailoverManager {
     liveSnap?: {
       cwd?: string;
       provider?: string;
+      title?: string | null;
       metadata?: Record<string, unknown>;
     } | null,
-  ): Promise<string | null> {
+  ): Promise<{ note: string; rosterSnapshot?: RosterSnapshot } | null> {
     const pending = this.pendingDeliveryContextRefreshes.get(coordId);
     if (!pending) return null;
     try {
@@ -1655,16 +2930,33 @@ export class CoordinatorFailoverManager {
               metadata?: Record<string, unknown>;
             }
           | undefined);
-      if (!snap) return pending.fallbackNote;
+      if (!snap) {
+        return {
+          note: pending.fallbackNote,
+          ...(pending.fallbackRosterSnapshot
+            ? { rosterSnapshot: pending.fallbackRosterSnapshot }
+            : {}),
+        };
+      }
       const fresh = await this.buildPostCompactRefreshContextLocked({
         agentId: coordId,
         snapshot: snap,
         paseo,
         treeKey: pending.treeKey,
       });
-      return fresh.refreshNote;
+      return {
+        note: fresh.refreshNote,
+        ...(fresh.rosterSnapshot
+          ? { rosterSnapshot: fresh.rosterSnapshot }
+          : {}),
+      };
     } catch {
-      return pending.fallbackNote;
+      return {
+        note: pending.fallbackNote,
+        ...(pending.fallbackRosterSnapshot
+          ? { rosterSnapshot: pending.fallbackRosterSnapshot }
+          : {}),
+      };
     }
   }
 
@@ -1703,7 +2995,7 @@ export class CoordinatorFailoverManager {
     compactionId?: string;
   }): Promise<void> {
     const { agentId, handle, snapshot, paseo, treeKey } = options;
-    const { teamName, preservedSubagents, refreshNote } =
+    const { teamName, rosterSnapshot, preservedSubagents, refreshNote } =
       await this.buildPostCompactRefreshContextLocked({
         agentId,
         snapshot,
@@ -1714,6 +3006,7 @@ export class CoordinatorFailoverManager {
     const pending: PendingDeliveryContextRefreshState = {
       treeKey,
       fallbackNote: refreshNote,
+      ...(rosterSnapshot ? { fallbackRosterSnapshot: rosterSnapshot } : {}),
       systemNoteConsumed: false,
       reloadSucceeded: false,
     };
@@ -1724,6 +3017,9 @@ export class CoordinatorFailoverManager {
       try {
         await reloadFn.call(handle);
         pending.reloadSucceeded = true;
+        if (rosterSnapshot) {
+          this.recordSeenRoster(agentId, rosterSnapshot);
+        }
       } catch (err) {
         // open.before may have consumed the note before the provider failed to resume.
         pending.systemNoteConsumed = false;
@@ -2045,6 +3341,281 @@ export class CoordinatorFailoverManager {
    *   completed/failed turn routes along the handoff chain to the sole active coordinator.
    * - Legacy subagents without that marker fall back to one-shot `pendingBridgeIds` bridging.
    */
+  private async deliverOrBufferSubagentTurnLocked(options: {
+    paseo: PaseoApi;
+    childAgentId: string;
+    parentId: string;
+    treeKey: string;
+    role: string;
+    displayTitle: string;
+    groupLabel?: string;
+    batchKey: string | null;
+    isPluginDispatched: boolean;
+    turnId: string | null;
+    turnKey: string;
+    itemDeliveryKey: string;
+    outcomeKind: "completed" | "failed" | "canceled";
+    rawReply?: string;
+    extraHint?: string;
+    turnEpoch: number;
+    preformattedItem?: BufferedBatchResult;
+    existingLiveMap?: Map<string, LiveAgentRecord>;
+    existingActiveSnap?: PaseoAgent;
+    sharedChildSnapshot?: () => Promise<
+      { ok: true; agent: PaseoAgent | null } | { ok: false }
+    >;
+  }): Promise<void> {
+    const {
+      paseo,
+      childAgentId,
+      parentId,
+      treeKey,
+      role,
+      displayTitle,
+      groupLabel,
+      batchKey,
+      isPluginDispatched,
+      turnId,
+      turnKey,
+      itemDeliveryKey,
+      outcomeKind,
+      rawReply,
+      extraHint,
+      turnEpoch,
+      preformattedItem,
+    } = options;
+
+    if (
+      this.outbox.hasDelivered(itemDeliveryKey) ||
+      this.outbox
+        .listPendingDeliveries()
+        .some((rec) => rec.itemDeliveryKeys?.includes(itemDeliveryKey))
+    ) {
+      return;
+    }
+
+    const liveMap = options.existingLiveMap ?? (await fetchLiveAgentMap(paseo));
+    if (isSeparateTree(liveMap, childAgentId)) return;
+    const activeCoordId = isPluginDispatched
+      ? await this.resolveCurrentCoordinatorId(paseo, parentId, liveMap)
+      : await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap);
+    if (!activeCoordId || activeCoordId === childAgentId) return;
+
+    const activeSnap =
+      options.existingActiveSnap ??
+      (
+        await paseo.agents
+          .ref(activeCoordId)
+          .refresh()
+          .catch(() => null)
+      )?.agent;
+    if (
+      !activeSnap ||
+      activeSnap.archivedAt ||
+      (activeSnap.status === "closed" && !isResumableClosedAgent(activeSnap))
+    ) {
+      this.pendingBridgeChildren.delete(childAgentId);
+      return;
+    }
+
+    const activeMeta = asMetadataRecord(activeSnap.metadata);
+    const persistedBridgeIds = Array.isArray(
+      activeMeta["paseo-team.pendingBridgeIds"],
+    )
+      ? (activeMeta["paseo-team.pendingBridgeIds"] as unknown[]).filter(
+          (x): x is string => typeof x === "string" && Boolean(x),
+        )
+      : [];
+    if (!isPluginDispatched) {
+      const isPendingBridge =
+        this.pendingBridgeChildren.has(childAgentId) ||
+        persistedBridgeIds.includes(childAgentId);
+      if (!isPendingBridge) return;
+    }
+
+    // Consume one-shot legacy bridge registration before delivery/buffering.
+    this.pendingBridgeChildren.delete(childAgentId);
+    if (persistedBridgeIds.includes(childAgentId)) {
+      const remainingPersisted = persistedBridgeIds.filter(
+        (id) => id !== childAgentId,
+      );
+      const activeHandle = paseo.agents.ref(activeCoordId);
+      if (typeof activeHandle.setMetadata === "function") {
+        void activeHandle
+          .setMetadata({
+            "paseo-team.pendingBridgeIds":
+              remainingPersisted.length > 0 ? remainingPersisted : null,
+          })
+          .catch(() => {});
+      }
+    }
+
+    const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
+      parentId,
+    });
+    const existingBatch = batchKey
+      ? this.outbox.getBufferedBatch(batchKey)
+      : undefined;
+    const alreadyDoneIds = new Set<string>([
+      childAgentId,
+      ...(existingBatch?.items.map((i) => i.childAgentId) ?? []),
+    ]);
+    const healthyPeers = batchKey
+      ? this.findHealthyParallelPeers({
+          liveMap,
+          groupCoordIds,
+          excludeAgentIds: alreadyDoneIds,
+          role,
+          groupId: groupLabel,
+        })
+      : [];
+    const isParallelBatch = Boolean(
+      batchKey &&
+      ((existingBatch && existingBatch.items.length > 0) ||
+        healthyPeers.length > 0),
+    );
+    const effectiveInlineMaxChars = isParallelBatch
+      ? (this.parallelInlineReplyMaxChars ??
+        (this.inlineReplyMaxChars !== undefined
+          ? Math.min(
+              this.inlineReplyMaxChars,
+              PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
+            )
+          : PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS))
+      : this.inlineReplyMaxChars;
+
+    const currentItem: BufferedBatchResult =
+      preformattedItem ??
+      (() => {
+        const formatted = formatSubagentDeliverySummary({
+          agentId: childAgentId,
+          turnKey,
+          rawText: rawReply ?? "",
+          configDir: this.configDir,
+          nowMs: this.now(),
+          inlineMaxChars: effectiveInlineMaxChars,
+        });
+        return {
+          deliveryItemKey: itemDeliveryKey,
+          childAgentId,
+          role,
+          title: displayTitle,
+          outcomeKind,
+          summary: formatted.summary,
+          ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
+          verdict: formatted.verdict,
+          hasBlockingItems: formatted.hasBlockingItems,
+          ...(extraHint ? { extraHint } : {}),
+          turnEpoch,
+          ...(turnId !== undefined ? { turnId } : {}),
+          completedAt: new Date(this.now()).toISOString(),
+        };
+      })();
+
+    if (batchKey) {
+      const canHoldForPeers =
+        currentItem.outcomeKind === "completed" &&
+        currentItem.verdict !== "BLOCKED" &&
+        healthyPeers.length > 0;
+
+      if (canHoldForPeers) {
+        this.outbox.addBufferedItem(
+          {
+            batchKey,
+            treeKey,
+            parentId,
+            role,
+            ...(groupLabel ? { groupId: groupLabel } : {}),
+          },
+          currentItem,
+        );
+        this.armBatchFlushTimer(batchKey, paseo);
+        return;
+      }
+
+      if (existingBatch && existingBatch.items.length > 0) {
+        this.outbox.addBufferedItem(
+          {
+            batchKey,
+            treeKey,
+            parentId,
+            role,
+            ...(groupLabel ? { groupId: groupLabel } : {}),
+          },
+          currentItem,
+        );
+        const flushReason =
+          currentItem.outcomeKind !== "completed" ||
+          currentItem.verdict === "BLOCKED"
+            ? "urgent"
+            : "complete";
+        await this.flushBufferedBatchLocked(
+          paseo,
+          batchKey,
+          flushReason,
+          liveMap,
+        );
+        return;
+      }
+    }
+
+    const remainingInFlightIds = this.remainingInFlightIds(
+      liveMap,
+      groupCoordIds,
+      new Set([childAgentId]),
+    );
+
+    const memberEntry: PendingDeliveryMemberEntry = {
+      deliveryItemKey: currentItem.deliveryItemKey,
+      childAgentId: currentItem.childAgentId,
+      role: currentItem.role,
+      title: currentItem.title,
+      outcomeKind: currentItem.outcomeKind,
+      summary: currentItem.summary,
+      ...(currentItem.reportPath ? { reportPath: currentItem.reportPath } : {}),
+      verdict: currentItem.verdict,
+      hasBlockingItems: currentItem.hasBlockingItems,
+      ...(currentItem.extraHint ? { extraHint: currentItem.extraHint } : {}),
+      turnEpoch: currentItem.turnEpoch,
+      turnId: currentItem.turnId ?? turnId,
+    };
+
+    const prompt = this.buildPromptForMembers({
+      members: [memberEntry],
+      remainingInFlightIds,
+      coordinatorProvider: activeSnap.provider,
+    });
+
+    const deliveryId = this.makeDeliveryId([currentItem.deliveryItemKey]);
+    const deliveryContext: PendingDeliveryContext = {
+      parentId,
+      role,
+      ...(groupLabel ? { groupId: groupLabel } : {}),
+      ...(batchKey ? { batchKey } : {}),
+      isPluginDispatched,
+      members: [memberEntry],
+    };
+    const pendingRec: PendingDeliveryRecord = {
+      deliveryId,
+      messageId: `paseo-team:delivery:${deliveryId}`,
+      itemDeliveryKeys: [currentItem.deliveryItemKey],
+      deliveryContext,
+      sourceAgentId: childAgentId,
+      treeKey,
+      targetCoordinatorId: activeCoordId,
+      prompt,
+      attempts: 0,
+      createdAt: new Date(this.now()).toISOString(),
+    };
+    this.outbox.upsertPendingDelivery(pendingRec);
+    const sharedSnapshots = options.sharedChildSnapshot
+      ? new Map([[childAgentId, options.sharedChildSnapshot]])
+      : undefined;
+    await this.attemptPendingDeliveryLocked(paseo, pendingRec, {
+      sharedSnapshots,
+    });
+  }
+
   private async maybeBridgeSubagentCompletion(
     agent: PluginHookAgent,
     outcome: PluginTurnOutcome,
@@ -2052,13 +3623,23 @@ export class CoordinatorFailoverManager {
     paseo: PaseoApi,
     treeKey: string,
     getSnapshot: () => Promise<PaseoAgent | undefined>,
+    getSnapshotSafe: () => Promise<
+      { ok: true; agent: PaseoAgent | null } | { ok: false }
+    >,
+    capturedEpoch: number,
+    endArrivalSeq: number,
   ): Promise<void> {
     const parentId = extractParentAgentId(agent);
     if (!parentId || agent.background) return;
 
+    if (this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)) {
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      return;
+    }
+
     const childMeta = asMetadataRecord(agent.metadata);
     const isPluginDispatched = childMeta[TEAM_DISPATCHED_METADATA_KEY] === true;
-    const liveMap = await fetchLiveAgentMap(paseo);
+    let liveMap = await fetchLiveAgentMap(paseo);
 
     if (isSeparateTree(liveMap, agent.id)) return;
     const activeCoordId = isPluginDispatched
@@ -2067,11 +3648,36 @@ export class CoordinatorFailoverManager {
     if (!activeCoordId || activeCoordId === agent.id) return;
 
     const childRec = liveMap.get(agent.id);
+    let childSnapForCheck = childRec ? undefined : await getSnapshot();
+    const liveChildState = childRec ?? childSnapForCheck;
+
+    // 1. If a newer active turn is genuinely executing (distinct from idle
+    //    post-turn question/plan cards), this turn is strictly superseded.
+    if (liveChildState && isTurnActivelyExecuting(liveChildState)) {
+      const activeTid = extractSnapshotActiveTurnId(liveChildState);
+      if (activeTid && activeTid !== turnId) {
+        this.outbox.observeActiveTurn(agent.id, activeTid);
+      }
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      return;
+    }
+
+    // 2. Title fallback: event title -> liveMap title -> detail snapshot title (only when both empty) -> role.
+    let resolvedTitle =
+      agent.title?.trim() ||
+      childRec?.title?.trim() ||
+      childSnapForCheck?.title?.trim() ||
+      "";
+    if (!resolvedTitle && childRec) {
+      childSnapForCheck = await getSnapshot();
+      resolvedTitle = childSnapForCheck?.title?.trim() || "";
+    }
     const role =
       inferTeamRole({
-        labels: childRec?.labels,
-        title: agent.title,
+        labels: childRec?.labels ?? childSnapForCheck?.labels,
+        title: resolvedTitle || undefined,
       }) ?? "subagent";
+    const displayTitle = resolvedTitle || role;
     const groupLabel =
       (typeof childMeta[TEAM_ACTIVE_GROUP_METADATA_KEY] === "string"
         ? readTeamGroupId(childRec?.labels, childMeta)
@@ -2091,7 +3697,19 @@ export class CoordinatorFailoverManager {
           : `${treeKey}:role:${role}`
         : null;
 
+    let waitingOnPendingInteraction = Boolean(
+      liveChildState && hasPendingPostTurnInteraction(liveChildState),
+    );
+    let pendingRequestIds = waitingOnPendingInteraction
+      ? this.collectSnapshotInteractiveRequests(
+          agent.id,
+          liveChildState,
+          capturedEpoch,
+        )
+      : [];
+
     if (isPluginDispatched && outcome.kind === "canceled") {
+      if (waitingOnPendingInteraction) return;
       // If canceled member had buffered parallel siblings waiting on it, flush them now.
       if (batchKey && this.outbox.getBufferedBatch(batchKey)) {
         await this.flushBufferedBatchLocked(paseo, batchKey, "urgent", liveMap);
@@ -2141,27 +3759,41 @@ export class CoordinatorFailoverManager {
     )
       return;
 
-    // Consume one-shot legacy bridge registration before preparing message.
-    this.pendingBridgeChildren.delete(agent.id);
-    if (persistedBridgeIds.includes(agent.id)) {
-      const remainingPersisted = persistedBridgeIds.filter(
-        (id) => id !== agent.id,
-      );
-      const activeHandle = paseo.agents.ref(activeCoordId);
-      if (typeof activeHandle.setMetadata === "function") {
-        void activeHandle
-          .setMetadata({
-            "paseo-team.pendingBridgeIds":
-              remainingPersisted.length > 0 ? remainingPersisted : null,
-          })
-          .catch(() => {});
-      }
-    }
-
     const childHandle = paseo.agents.ref(agent.id);
     const page = (await childHandle.timeline
       ?.refetch?.({ direction: "tail", limit: 8, wholeTurns: true })
       .catch(() => null)) as TimelinePageLike | null;
+
+    // Re-check TurnFence AND fresh post-refetch live state so any question/plan
+    // card or new turn that arrived during `timeline.refetch` is caught.
+    if (this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)) {
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      return;
+    }
+    const postRefetchLiveMap = await fetchLiveAgentMapOrNull(paseo);
+    if (postRefetchLiveMap) {
+      liveMap = postRefetchLiveMap;
+      const freshChild = postRefetchLiveMap.get(agent.id);
+      if (freshChild) {
+        if (isTurnActivelyExecuting(freshChild)) {
+          const activeTid = extractSnapshotActiveTurnId(freshChild);
+          if (activeTid && activeTid !== turnId) {
+            this.outbox.observeActiveTurn(agent.id, activeTid);
+          }
+          this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+          return;
+        }
+        waitingOnPendingInteraction = hasPendingPostTurnInteraction(freshChild);
+        pendingRequestIds = waitingOnPendingInteraction
+          ? this.collectSnapshotInteractiveRequests(
+              agent.id,
+              freshChild,
+              capturedEpoch,
+            )
+          : [];
+      }
+    }
+
     let rawReply = extractLatestAssistantFullText(page, turnId);
     if (!rawReply && outcome.kind === "failed") {
       rawReply = `Error: ${outcome.error.message}`;
@@ -2181,21 +3813,12 @@ export class CoordinatorFailoverManager {
       }
     }
 
-    const formatted = formatSubagentDeliverySummary({
-      agentId: agent.id,
-      turnKey,
-      rawText: rawReply,
-      configDir: this.configDir,
-      nowMs: this.now(),
-      inlineMaxChars: this.inlineReplyMaxChars,
-    });
-
     let extraHint: string | undefined;
     if (
       outcome.kind === "failed" &&
       (role === "code-reviewer" || role === "plan-reviewer") &&
       isQuotaFailureMessage(
-        `${formatted.summary} ${outcome.error?.message ?? ""}`.trim(),
+        `${rawReply} ${outcome.error?.message ?? ""}`.trim(),
       )
     ) {
       extraHint = this.buildQuotaFallbackReviewerHint({
@@ -2215,117 +3838,108 @@ export class CoordinatorFailoverManager {
     if (contextHint)
       extraHint = extraHint ? `${extraHint}\n${contextHint}` : contextHint;
 
-    const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
-      parentId,
-    });
-
-    const currentItem: BufferedBatchResult = {
-      deliveryItemKey: itemDeliveryKey,
-      childAgentId: agent.id,
-      role,
-      title: agent.title || role,
-      outcomeKind: outcome.kind,
-      summary: formatted.summary,
-      ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
-      verdict: formatted.verdict,
-      hasBlockingItems: formatted.hasBlockingItems,
-      ...(extraHint ? { extraHint } : {}),
-      completedAt: new Date(this.now()).toISOString(),
-    };
-
-    // Parallel fan-in: if healthy peer subagents in the same parallel batch are still
-    // running and this member finished cleanly without BLOCKED, persist & wait until all arrive.
-    if (batchKey) {
-      const existingBatch = this.outbox.getBufferedBatch(batchKey);
+    // Assignment Quiescence (persistent deferredTurns): if this turn ended
+    // while a post-turn `question` or `plan` card is still pending, format and
+    // persist it into `outbox.deferredTurns` instead of delivering or buffering.
+    if (waitingOnPendingInteraction) {
+      const groupCoordIds = collectGroupCoordinatorIds(liveMap, activeCoordId, {
+        parentId,
+      });
+      const existingBatch = batchKey
+        ? this.outbox.getBufferedBatch(batchKey)
+        : undefined;
       const alreadyDoneIds = new Set<string>([
         agent.id,
         ...(existingBatch?.items.map((i) => i.childAgentId) ?? []),
       ]);
-      const healthyPeers = this.findHealthyParallelPeers({
-        liveMap,
-        groupCoordIds,
-        excludeAgentIds: alreadyDoneIds,
-        role,
-        groupId: groupLabel,
+      const healthyPeers = batchKey
+        ? this.findHealthyParallelPeers({
+            liveMap,
+            groupCoordIds,
+            excludeAgentIds: alreadyDoneIds,
+            role,
+            groupId: groupLabel,
+          })
+        : [];
+      const isParallelBatch = Boolean(
+        batchKey &&
+        ((existingBatch && existingBatch.items.length > 0) ||
+          healthyPeers.length > 0),
+      );
+      const effectiveInlineMaxChars = isParallelBatch
+        ? (this.parallelInlineReplyMaxChars ??
+          (this.inlineReplyMaxChars !== undefined
+            ? Math.min(
+                this.inlineReplyMaxChars,
+                PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
+              )
+            : PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS))
+        : this.inlineReplyMaxChars;
+      const formatted = formatSubagentDeliverySummary({
+        agentId: agent.id,
+        turnKey,
+        rawText: rawReply,
+        configDir: this.configDir,
+        nowMs: this.now(),
+        inlineMaxChars: effectiveInlineMaxChars,
       });
-
-      const canHoldForPeers =
-        outcome.kind === "completed" &&
-        formatted.verdict !== "BLOCKED" &&
-        healthyPeers.length > 0;
-
-      if (canHoldForPeers) {
-        this.outbox.addBufferedItem(
-          {
-            batchKey,
-            treeKey,
-            parentId,
-            role,
-            ...(groupLabel ? { groupId: groupLabel } : {}),
-          },
-          currentItem,
-        );
-        this.armBatchFlushTimer(batchKey, paseo);
-        return;
-      }
-
-      // Ready to flush: combine any previously buffered siblings with this finishing member.
-      if (existingBatch && existingBatch.items.length > 0) {
-        this.outbox.addBufferedItem(
-          {
-            batchKey,
-            treeKey,
-            parentId,
-            role,
-            ...(groupLabel ? { groupId: groupLabel } : {}),
-          },
-          currentItem,
-        );
-        const flushReason =
-          outcome.kind !== "completed" || formatted.verdict === "BLOCKED"
-            ? "urgent"
-            : "complete";
-        await this.flushBufferedBatchLocked(
-          paseo,
-          batchKey,
-          flushReason,
-          liveMap,
-        );
-        return;
-      }
+      const deferredItem: BufferedBatchResult = {
+        deliveryItemKey: itemDeliveryKey,
+        childAgentId: agent.id,
+        role,
+        title: displayTitle,
+        outcomeKind: outcome.kind,
+        summary: formatted.summary,
+        ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
+        verdict: formatted.verdict,
+        hasBlockingItems: formatted.hasBlockingItems,
+        ...(extraHint ? { extraHint } : {}),
+        turnEpoch: capturedEpoch,
+        ...(turnId !== undefined ? { turnId } : {}),
+        completedAt: new Date(this.now()).toISOString(),
+      };
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      this.outbox.upsertDeferredTurn({
+        childAgentId: agent.id,
+        parentId,
+        treeKey,
+        batchKey,
+        ...(groupLabel ? { groupId: groupLabel } : {}),
+        isPluginDispatched,
+        turnEpoch: capturedEpoch,
+        turnId,
+        item: deferredItem,
+        pendingRequestIds,
+        deferredAt: new Date(this.now()).toISOString(),
+      });
+      return;
     }
 
-    const remainingInFlightIds = this.remainingInFlightIds(
-      liveMap,
-      groupCoordIds,
-      new Set([agent.id]),
-    );
-
-    const prompt = buildBridgedSubagentResultPrompt({
+    const existingDeferred = this.outbox.getDeferredTurn(agent.id);
+    if (existingDeferred && existingDeferred.turnEpoch <= capturedEpoch) {
+      this.outbox.deleteDeferredTurn(agent.id);
+    }
+    await this.deliverOrBufferSubagentTurnLocked({
+      paseo,
       childAgentId: agent.id,
-      role,
-      title: agent.title || role,
-      outcomeKind: outcome.kind,
-      summary: formatted.summary,
-      remainingInFlightIds,
-      ...(extraHint ? { extraHint } : {}),
-      coordinatorProvider: activeSnap.provider,
-    });
-
-    const deliveryId = this.makeDeliveryId([itemDeliveryKey]);
-    const pendingRec: PendingDeliveryRecord = {
-      deliveryId,
-      messageId: `paseo-team:delivery:${deliveryId}`,
-      itemDeliveryKeys: [itemDeliveryKey],
-      sourceAgentId: agent.id,
+      parentId,
       treeKey,
-      targetCoordinatorId: activeCoordId,
-      prompt,
-      attempts: 0,
-      createdAt: new Date(this.now()).toISOString(),
-    };
-    this.outbox.upsertPendingDelivery(pendingRec);
-    await this.attemptPendingDeliveryLocked(paseo, pendingRec);
+      role,
+      displayTitle,
+      groupLabel,
+      batchKey,
+      isPluginDispatched,
+      turnId,
+      turnKey,
+      itemDeliveryKey,
+      outcomeKind: outcome.kind,
+      rawReply,
+      extraHint,
+      turnEpoch: capturedEpoch,
+      existingLiveMap: liveMap,
+      existingActiveSnap: activeSnap,
+      sharedChildSnapshot: getSnapshotSafe,
+    });
   }
 
   /**
@@ -2345,10 +3959,30 @@ export class CoordinatorFailoverManager {
     const { agent } = event;
     if (agent.background) return;
 
+    // Resolve persisted TurnFence epoch and monotonic arrival order synchronously
+    // BEFORE any await so a turn superseded while waiting for `withTreeLock` is
+    // always fenced cleanly without touching newer epochs.
+    const capturedEpoch = this.outbox.resolveTurnEpochForEndedTurn(
+      agent.id,
+      event.turnId,
+    );
+    const endArrivalSeq =
+      (this.agentLatestTurnEndArrival.get(agent.id)?.seq ?? 0) + 1;
+    this.agentLatestTurnEndArrival.set(agent.id, {
+      seq: endArrivalSeq,
+      turnId: event.turnId,
+    });
+
     const treeKey = await this.resolveTreeKey(agent, paseo);
     await this.withTreeLock(treeKey, async () => {
       if (this.disposed) return;
-      await this.handleTurnEndedLocked(event, paseo, treeKey);
+      await this.handleTurnEndedLocked(
+        event,
+        paseo,
+        treeKey,
+        capturedEpoch,
+        endArrivalSeq,
+      );
     });
 
     // Process the old turn before starting a deferred checklist or merged report.
@@ -2365,20 +3999,35 @@ export class CoordinatorFailoverManager {
     },
     paseo: PaseoApi,
     treeKey: string,
+    capturedEpoch: number,
+    endArrivalSeq: number,
   ): Promise<void> {
     const { agent, turnId, outcome } = event;
 
-    // 1. Subagents: MUST evaluate per-role quota failover FIRST before any
-    //    callback bridge so a failed subagent being replaced never leaks a
-    //    spurious error to the coordinator.
+    // 1. Subagents:
+    //    (a) Invariant A-4: enforce TurnFence BEFORE failover so a late failed
+    //        old turn never triggers provider cooldown, handoff, or wait_reset.
+    //    (b) Evaluate per-role quota failover before callback bridging so a
+    //        replaced subagent never leaks a spurious error to the coordinator.
     if (extractParentAgentId(agent)) {
-      // Share one lazy read across failover, cooldown recovery and result hints.
-      let snapshot: Promise<PaseoAgent | undefined> | undefined;
+      if (
+        this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)
+      ) {
+        this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+        return;
+      }
+
+      // Share one lazy read across failover, cooldown recovery and result hints,
+      // preserving RPC failure vs explicit null-not-found for Fail-Closed gating.
+      let snapshotSafe:
+        | Promise<{ ok: true; agent: PaseoAgent | null } | { ok: false }>
+        | undefined;
+      const getSnapshotSafe = () =>
+        (snapshotSafe ??= refreshAgentSafe(paseo, agent.id));
       const getSnapshot = () =>
-        (snapshot ??= Promise.resolve()
-          .then(() => paseo.agents.ref(agent.id).refresh())
-          .then((result) => result?.agent)
-          .catch(() => undefined));
+        getSnapshotSafe().then((res) =>
+          res.ok ? (res.agent ?? undefined) : undefined,
+        );
       const handledByFailover = await this.maybeHandleSubagentFailover(
         agent,
         outcome,
@@ -2386,6 +4035,8 @@ export class CoordinatorFailoverManager {
         paseo,
         treeKey,
         getSnapshot,
+        capturedEpoch,
+        endArrivalSeq,
       );
       if (handledByFailover) return;
       await this.maybeBridgeSubagentCompletion(
@@ -2395,9 +4046,16 @@ export class CoordinatorFailoverManager {
         paseo,
         treeKey,
         getSnapshot,
+        getSnapshotSafe,
+        capturedEpoch,
+        endArrivalSeq,
       );
       return;
     }
+
+    // Coordinator turn ended: promote any roster update surfaced during this
+    // turn (or queued into this turn) so the next turn starts with the new baseline.
+    this.promotePendingRoster(agent.id);
 
     if (!isTeamCoordinatorSnapshot(agent)) return;
     if (this.isHandedOff(agent.id, agent.metadata)) return;
@@ -2759,6 +4417,8 @@ export class CoordinatorFailoverManager {
     paseo: PaseoApi,
     treeKey: string,
     getSnapshot: () => Promise<PaseoAgent | undefined>,
+    capturedEpoch: number,
+    endArrivalSeq: number,
   ): Promise<boolean> {
     const hookParentId = extractParentAgentId(agent);
     if (!hookParentId || agent.background) return false;
@@ -2778,6 +4438,23 @@ export class CoordinatorFailoverManager {
       return false;
     }
     if (this.isHandedOff(agent.id, snapshot.metadata)) return true;
+
+    // Invariant A-4: if a newer turn is already actively executing on this
+    // subagent, suppress BOTH failover AND bridging for this stale turn.
+    if (isTurnActivelyExecuting(snapshot)) {
+      const activeTid = extractSnapshotActiveTurnId(snapshot);
+      if (activeTid && activeTid !== turnId) {
+        this.outbox.observeActiveTurn(agent.id, activeTid);
+      }
+      if (!turnId || !activeTid || activeTid !== turnId) {
+        this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+        return true;
+      }
+    }
+    if (this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)) {
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      return true;
+    }
 
     const labels = snapshot.labels ?? {};
     const parentId = extractParentAgentId(snapshot) ?? hookParentId;
@@ -2815,6 +4492,21 @@ export class CoordinatorFailoverManager {
     const liveMap = await fetchLiveAgentMap(paseo);
     if (isSeparateTree(liveMap, agent.id)) return true;
     const usageResponse = await this.safeListUsage(paseo);
+
+    // Re-check TurnFence after async queries before mutating cooldown/handoff/wait_reset.
+    const liveRecAfterUsage = liveMap.get(agent.id);
+    if (
+      this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq) ||
+      (liveRecAfterUsage &&
+        isTurnActivelyExecuting(liveRecAfterUsage) &&
+        (!turnId ||
+          !extractSnapshotActiveTurnId(liveRecAfterUsage) ||
+          extractSnapshotActiveTurnId(liveRecAfterUsage) !== turnId))
+    ) {
+      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
+      return true;
+    }
+
     const currentUsage = assessProviderUsage({
       usageResponse,
       providerId: snapshot.provider,
@@ -4725,6 +6417,8 @@ export class CoordinatorFailoverManager {
     this.pendingBridgeChildren.clear();
     this.providerCooldownUntil.clear();
     this.handledNotices.clear();
+    this.agentLatestTurnEndArrival.clear();
+    this.turnRosterStates.clear();
     this.treeLocks.clear();
   }
 }

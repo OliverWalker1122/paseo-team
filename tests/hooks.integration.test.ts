@@ -8,6 +8,7 @@ import { createPaseoApi } from "@getpaseo/client";
 import type { AgentToolDefinition } from "@getpaseo/plugin/server";
 import { offlineClient, type SentMessage } from "./offline-client.ts";
 import contribute, {
+  extractPermissionNoticeDetails,
   extractToolName,
   isAutoAllowedTeamPermission,
   isNativeAgentDispatchTool,
@@ -362,6 +363,7 @@ test("v7 server registers coordinator & failover lifecycle hooks and RPCs", asyn
     "agent.close.after",
     "agent.create.before",
     "agent.open.before",
+    "agent.permission.after",
     "agent.permission.before",
     "agent.turn.after",
     "agent.turn.before",
@@ -2304,3 +2306,1096 @@ for (const scenario of [
     assert.match(h.sentMessages[2].text, /^\[Team Subagent Result\]/);
   });
 }
+
+test("permission stall alert extracts redacted description and command/path summary from refreshed pendingPermissions", async (t) => {
+  const h = createServerHarness(t, { permissionNotifyDelayMs: 15 });
+
+  h.agentDirectory.set("coord-perm", {
+    id: "coord-perm",
+    provider: "claude",
+    title: "Deploy check",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  });
+  h.agentDirectory.set("sub-perm", {
+    id: "sub-perm",
+    parentAgentId: "coord-perm",
+    provider: "claude",
+    title: "DevOps (staging)",
+    status: "awaiting_permission",
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+      "paseo.parent-agent-id": "coord-perm",
+    },
+    pendingPermissions: [
+      {
+        id: "perm-hook-1",
+        kind: "tool",
+        name: "Bash",
+        description:
+          "Local security hook blocked destructive flag with Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload123",
+        input: {
+          command:
+            "OPENAI_API_KEY=sk-proj-abc1234567890123456 rm -rf /tmp/staging-cache && curl https://ops:superpass@staging.internal/health?token=tok12345",
+        },
+      },
+    ],
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-perm",
+      parentAgentId: "coord-perm",
+      title: "",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-hook-1",
+      kind: "tool",
+      toolName: "Bash",
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.sentMessages.length, 1);
+  const text = h.sentMessages[0].text;
+  assert.match(text, /\[Team Subagent Awaiting Approval\]/);
+  assert.match(text, /\(devops · DevOps \(staging\)\)/);
+  assert.match(text, /blocked on tool `Bash`/);
+  assert.match(text, /- Reason: Local security hook blocked destructive flag/);
+  assert.match(text, /- Input: command: .*rm -rf \/tmp\/staging-cache/);
+  assert.match(text, /\[REDACTED\]/);
+  assert.doesNotMatch(text, /secretpayload123/);
+  assert.doesNotMatch(text, /sk-proj-abc1234567890123456/);
+  assert.doesNotMatch(text, /superpass/);
+  assert.doesNotMatch(text, /tok12345/);
+
+  // Direct check for file_path extraction and sensitive key redaction
+  const pathDetails = extractPermissionNoticeDetails({
+    request: {
+      toolName: "Write",
+      description: "Write outside workspace",
+      input: { file_path: "/etc/nginx/conf.d/app.conf" },
+    },
+    toolName: "Write",
+  });
+  assert.equal(pathDetails.description, "Write outside workspace");
+  assert.equal(pathDetails.inputSummary, "path: /etc/nginx/conf.d/app.conf");
+
+  const secretKeyDetails = extractPermissionNoticeDetails({
+    request: {
+      toolName: "CustomTool",
+      input: { apiKey: "raw-secret-value", host: "db.internal" },
+    },
+    toolName: "CustomTool",
+  });
+  assert.equal(
+    secretKeyDetails.inputSummary,
+    "apiKey: [REDACTED], host: db.internal",
+  );
+
+  // B8: array command redaction pre-join + full redaction before truncation
+  const arrayCmdDetails = extractPermissionNoticeDetails({
+    request: {
+      toolName: "exec",
+      input: {
+        command: [
+          "deployctl",
+          "--api-key",
+          "array_secret_xyz",
+          "-u",
+          "ops:array_pass_999",
+          "--token=inline_tok_777",
+        ],
+      },
+    },
+    toolName: "exec",
+  });
+  assert.match(
+    arrayCmdDetails.inputSummary ?? "",
+    /command: deployctl --api-key \[REDACTED\] -u ops:\[REDACTED\] --token=\[REDACTED\]/,
+  );
+  assert.doesNotMatch(
+    arrayCmdDetails.inputSummary ?? "",
+    /array_secret_xyz|array_pass_999|inline_tok_777/,
+  );
+
+  // B9: delayed timer for resolved perm-A must NOT fire when subagent is now awaiting a different perm-B!
+  h.agentDirectory.set("sub-perm-b9", {
+    id: "sub-perm-b9",
+    parentAgentId: "coord-perm",
+    provider: "claude",
+    title: "Developer",
+    status: "awaiting_permission",
+    labels: {
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      "paseo.parent-agent-id": "coord-perm",
+    },
+    pendingPermissions: [
+      {
+        id: "perm-A",
+        kind: "tool",
+        name: "Bash",
+        description: "Old command A",
+        input: { command: "echo old-A" },
+      },
+    ],
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-perm-b9",
+      parentAgentId: "coord-perm",
+      title: "Developer",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "perm-A",
+      kind: "tool",
+      toolName: "Bash",
+      description: "Old command A",
+      input: { command: "echo old-A" },
+      actions: [{ id: "allow-once", behavior: "allow" }],
+    },
+  });
+  // Before perm-A's timer fires, perm-A resolves and perm-B becomes pending (status stays awaiting_permission!)
+  h.agentDirectory.get("sub-perm-b9")!.pendingPermissions = [
+    {
+      id: "perm-B",
+      kind: "tool",
+      name: "Bash",
+      description: "New command B",
+      input: { command: "echo new-B" },
+    },
+  ];
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(
+    h.sentMessages.length,
+    1,
+    "resolved perm-A must NOT trigger stale alert while perm-B is pending",
+  );
+
+  // A5: question notice falls back cleanly when childSnap.title is empty string ""
+  h.agentDirectory.set("sub-q-empty-title", {
+    id: "sub-q-empty-title",
+    parentAgentId: "coord-perm",
+    provider: "codex",
+    title: "",
+    status: "idle",
+    labels: { "paseo.parent-agent-id": "coord-perm" },
+    pendingPermissions: [
+      {
+        id: "q-empty-title",
+        kind: "question",
+        name: "request_user_input_async",
+      },
+    ],
+    metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: "sub-q-empty-title",
+      parentAgentId: "coord-perm",
+      title: "DevOps (prod)",
+      metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+    },
+    request: {
+      id: "q-empty-title",
+      kind: "question",
+      name: "request_user_input_async",
+      input: { questions: [{ id: "0", header: "Q1", question: "Proceed?" }] },
+    },
+  });
+  assert.equal(h.sentMessages.length, 2);
+  assert.match(h.sentMessages[1].text, /\(devops · DevOps \(prod\)\)/);
+});
+
+test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guard work end-to-end across hooks and tools", async (t) => {
+  const h = createServerHarness(t);
+  const cwd = h.workspaceDir;
+
+  const preset1 = {
+    developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    ],
+  };
+  const preset2 = {
+    developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+  };
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Preset1",
+    projects: {},
+    teams: { Preset1: preset1, Preset2: preset2 },
+  });
+
+  const coord = {
+    id: "coord-e2e",
+    workspaceId: "wks_e2e",
+    cwd,
+    provider: "claude",
+    title: "End-to-end audit fixes",
+    status: "idle",
+    labels: {},
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coord.id, coord);
+
+  // 1. agent.open.before injects Preset1 guide and records lastSeenRoster = Preset1
+  const openRes = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: coord.id,
+      workspaceId: "wks_e2e",
+      cwd,
+      provider: "claude",
+      purpose: "interactive",
+      reason: "create",
+      title: coord.title,
+      labels: {},
+      metadata: coord.metadata,
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as {
+    appendSystemPrompt: string[];
+    tools: Array<{
+      name: string;
+      execute: (
+        args: Record<string, unknown>,
+        ctx: Record<string, unknown>,
+      ) => Promise<{ text?: string; isError?: boolean }>;
+    }>;
+  };
+  assert.match(openRes.appendSystemPrompt[0], /Active Preset: `Preset1`/);
+  const dispatchTool = openRes.tools.find(
+    (x) => x.name === "paseo_team_dispatch",
+  )!;
+  const answerTool = openRes.tools.find((x) => x.name === "paseo_team_answer")!;
+
+  // 2. Global default changes to Preset2 while coordinator is unpinned
+  saveConfig({
+    schemaVersion: 5,
+    default: "Preset2",
+    projects: {},
+    teams: { Preset1: preset1, Preset2: preset2 },
+  });
+
+  // Coordinator tries to dispatch reviewer slot=2 (expecting Gemini from Preset1, now Codex in Preset2)
+  const slotMismatch = await dispatchTool.execute(
+    {
+      role: "code-reviewer",
+      slot: 2,
+      title: "Code Reviewer #2 (Gemini)",
+      prompt: "Review PR",
+    },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.equal(slotMismatch.isError, true);
+  assert.match(slotMismatch.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(slotMismatch.text ?? "", /`Preset1` -> `Preset2`/);
+  assert.equal(h.createdAgents.length, 0);
+
+  // Immediate retry now dispatches cleanly with Preset2!
+  const retryOk = await dispatchTool.execute(
+    {
+      role: "code-reviewer",
+      slot: 2,
+      group: "rev-round-1",
+      prompt: "Review PR",
+    },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.notEqual(retryOk.isError, true);
+  assert.equal(h.createdAgents.length, 1);
+  const rev2Id = h.createdAgents[0].id;
+  // Set parentAgentId on created mock entry as Paseo daemon does
+  h.agentDirectory.get(rev2Id)!.parentAgentId = coord.id;
+
+  // 3. Codex subagent raises async question -> Turn 0 finishes -> suppressed -> coordinator answers via paseo_team_answer -> Turn 1 delivered!
+  h.agentDirectory.get(rev2Id)!.status = "idle";
+  h.agentDirectory.get(rev2Id)!.pendingPermissions = [
+    {
+      id: "q-e2e-1",
+      kind: "question",
+      provider: "codex",
+      name: "request_user_input_async",
+      input: {
+        questions: [
+          { id: "0", header: "Question 1", question: "Include perf check?" },
+        ],
+      },
+    },
+  ];
+  h.timelines.set(rev2Id, [
+    { item: { type: "assistant_message", text: "BLOCKED waiting on q-e2e-1" } },
+  ]);
+
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: rev2Id,
+      workspaceId: "wks_e2e",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "",
+      background: false,
+      metadata: h.agentDirectory.get(rev2Id)!.metadata,
+    },
+    turnId: "rev2-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(
+    h.sentMessages.length,
+    0,
+    "Turn 0 with pending question must be suppressed",
+  );
+
+  // Coordinator answers via paseo_team_answer -> closes card
+  const ansRes = await answerTool.execute(
+    {
+      agentId: rev2Id,
+      requestId: "q-e2e-1",
+      answers: ["Yes, include perf check"],
+    },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.equal(ansRes.isError, undefined);
+
+  // Turn 1 starts and completes cleanly (with empty event.agent.title to also test fallback!)
+  await h.invokeHook("agent.turn.before", {
+    agent: { id: rev2Id },
+  });
+  h.agentDirectory.get(rev2Id)!.status = "idle";
+  h.timelines.set(rev2Id, [
+    {
+      item: {
+        type: "assistant_message",
+        text: "Final review complete.\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: rev2Id,
+      workspaceId: "wks_e2e",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "",
+      background: false,
+      metadata: h.agentDirectory.get(rev2Id)!.metadata,
+    },
+    turnId: "rev2-t1",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 1);
+  assert.match(h.sentMessages[0].text, /Code Reviewer #2/);
+  assert.match(h.sentMessages[0].text, /Final review complete/);
+  assert.doesNotMatch(h.sentMessages[0].text, /BLOCKED waiting on q-e2e-1/);
+
+  // 4. Parallel batch + `paseo_team_answer` allow evicts stale buffered Turn 0 synchronously,
+  //    and `paseo_team_answer` deny flushes waiting sibling cleanly without hanging!
+  const devA = await dispatchTool.execute(
+    {
+      role: "developer",
+      group: "par-ans-1",
+      title: "Developer A",
+      prompt: "Build A",
+    },
+    { paseo: h.paseo, agent: coord },
+  );
+  const devB = await dispatchTool.execute(
+    {
+      role: "developer",
+      group: "par-ans-1",
+      title: "Developer B",
+      prompt: "Build B",
+    },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.notEqual(devA.isError, true);
+  assert.notEqual(devB.isError, true);
+  const devAId = h.createdAgents[1].id;
+  const devBId = h.createdAgents[2].id;
+  h.agentDirectory.get(devAId)!.parentAgentId = coord.id;
+  h.agentDirectory.get(devBId)!.parentAgentId = coord.id;
+  h.agentDirectory.get(devAId)!.status = "idle";
+  h.agentDirectory.get(devBId)!.status = "running";
+  h.timelines.set(devAId, [
+    { item: { type: "assistant_message", text: "OBSOLETE_DEV_A_TURN_0" } },
+  ]);
+
+  // devA buffers Turn 0 while devB is still running
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: devAId,
+      workspaceId: "wks_e2e",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer A",
+      background: false,
+      metadata: h.agentDirectory.get(devAId)!.metadata,
+    },
+    turnId: "deva-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(
+    h.sentMessages.length,
+    1,
+    "devA Turn 0 buffered while devB runs",
+  );
+
+  // Question card appears on devA -> coordinator answers with allow -> evicts devA's buffered Turn 0!
+  h.agentDirectory.get(devAId)!.pendingPermissions = [
+    {
+      id: "q-deva-allow",
+      kind: "question",
+      provider: "codex",
+      name: "request_user_input_async",
+      input: { questions: [{ id: "0", header: "Q1", question: "Continue?" }] },
+    },
+  ];
+  const allowDevA = await answerTool.execute(
+    { agentId: devAId, requestId: "q-deva-allow", answers: ["Yes"] },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.equal(allowDevA.isError, undefined);
+
+  // devA runs Turn 1 while devB finishes -> devB buffers waiting on devA Turn 1
+  await h.invokeHook("agent.turn.before", { agent: { id: devAId } });
+  h.agentDirectory.get(devAId)!.status = "running";
+  h.agentDirectory.get(devBId)!.status = "idle";
+  h.timelines.set(devBId, [
+    { item: { type: "assistant_message", text: "DEV_B_DONE" } },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: devBId,
+      workspaceId: "wks_e2e",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer B",
+      background: false,
+      metadata: h.agentDirectory.get(devBId)!.metadata,
+    },
+    turnId: "devb-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(
+    h.sentMessages.length,
+    1,
+    "devB waits for devA Turn 1 after stale devA Turn 0 was evicted",
+  );
+
+  // devA Turn 1 completes -> flushed together with devB, zero obsolete Turn 0!
+  h.agentDirectory.get(devAId)!.status = "idle";
+  h.timelines.set(devAId, [
+    { item: { type: "assistant_message", text: "DEV_A_TURN_1_DONE" } },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: devAId,
+      workspaceId: "wks_e2e",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer A",
+      background: false,
+      metadata: h.agentDirectory.get(devAId)!.metadata,
+    },
+    turnId: "deva-t1",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 2);
+  assert.match(h.sentMessages[1].text, /DEV_B_DONE/);
+  assert.match(h.sentMessages[1].text, /DEV_A_TURN_1_DONE/);
+  assert.doesNotMatch(h.sentMessages[1].text, /OBSOLETE_DEV_A_TURN_0/);
+
+  // 5. Kickoff RPC seeds lastSeenRoster -> preset switch -> next callback prepends [Team Roster Updated]
+  const coordKick = {
+    id: "coord-kick-sync",
+    workspaceId: "wks_e2e",
+    cwd,
+    provider: "claude",
+    title: "Kickoff roster sync",
+    status: "idle",
+    labels: {},
+    metadata: {},
+  };
+  h.agentDirectory.set(coordKick.id, coordKick);
+  await h.invokeRpc(startTeamTaskRpc.name, {
+    cwd,
+    workspaceId: "wks_e2e",
+    agentId: coordKick.id,
+    rawArgs: "Ship feature X",
+    language: "en",
+  });
+  const afterKickSent = h.sentMessages.length;
+  // Switch global default back to Preset1 while coordKick is unpinned
+  saveConfig({
+    schemaVersion: 5,
+    default: "Preset1",
+    projects: {},
+    teams: { Preset1: preset1, Preset2: preset2 },
+  });
+  h.agentDirectory.set("kick-child", {
+    id: "kick-child",
+    workspaceId: "wks_e2e",
+    parentAgentId: coordKick.id,
+    provider: "codex",
+    cwd,
+    title: "Developer",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": coordKick.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+  h.timelines.set("kick-child", [
+    { item: { type: "assistant_message", text: "Feature X implemented." } },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: "kick-child",
+      workspaceId: "wks_e2e",
+      parentAgentId: coordKick.id,
+      provider: "codex",
+      cwd,
+      title: "Developer",
+      background: false,
+      metadata: h.agentDirectory.get("kick-child")!.metadata,
+    },
+    turnId: "kc-1",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, afterKickSent + 1);
+  assert.match(
+    h.sentMessages.at(-1)!.text,
+    /^\[Team Roster Updated\][\s\S]*`Preset2` -> `Preset1`[\s\S]*\[Team Subagent Result\]/,
+  );
+
+  // 6. B6 end-to-end: brand-new chat with title `use preset Preset2` (no persisted directives)
+  //    stays locked to Preset2 across agent.open.before AND first paseo_team_dispatch without false drift!
+  const coordTitlePreset = {
+    id: "coord-title-preset",
+    workspaceId: "wks_e2e",
+    cwd,
+    provider: "claude",
+    title: "/paseo-team use preset Preset2, harden webhook",
+    status: "idle",
+    labels: {},
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coordTitlePreset.id, coordTitlePreset);
+  const titleOpen = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: coordTitlePreset.id,
+      workspaceId: "wks_e2e",
+      cwd,
+      provider: "claude",
+      purpose: "interactive",
+      reason: "create",
+      title: coordTitlePreset.title,
+      labels: {},
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as { appendSystemPrompt: string[] };
+  assert.match(titleOpen.appendSystemPrompt[0], /Active Preset: `Preset2`/);
+  // Simulate dispatch BEFORE metadata write arrives (using original metadata without directives)
+  const titleDispatch = await dispatchTool.execute(
+    { role: "code-reviewer", slot: 2, prompt: "Review webhook" },
+    {
+      paseo: h.paseo,
+      agent: {
+        ...coordTitlePreset,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    },
+  );
+  assert.notEqual(
+    titleDispatch.isError,
+    true,
+    "title preset Preset2 must not spuriously drift to default Preset1",
+  );
+  assert.doesNotMatch(titleDispatch.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(titleDispatch.text ?? "", /codex\/gpt-6\.2-astra/);
+
+  // 7. B1 end-to-end: UI deny via `agent.permission.after` delivers staged Turn 0 cleanly!
+  const uiDenySubId = "sub-ui-deny-e2e";
+  h.agentDirectory.set(uiDenySubId, {
+    id: uiDenySubId,
+    workspaceId: "wks_e2e",
+    parentAgentId: coord.id,
+    provider: "codex",
+    cwd,
+    title: "DevOps (UI deny)",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+    pendingPermissions: [
+      {
+        id: "q-ui-deny-e2e",
+        kind: "question",
+        name: "request_user_input_async",
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  });
+  h.timelines.set(uiDenySubId, [
+    { item: { type: "assistant_message", text: "UI_DENY_STAGED_TURN_0" } },
+  ]);
+  const uiDenyHookAgent = {
+    id: uiDenySubId,
+    workspaceId: "wks_e2e",
+    parentAgentId: coord.id,
+    provider: "codex",
+    cwd,
+    title: "DevOps (UI deny)",
+    background: false,
+    metadata: h.agentDirectory.get(uiDenySubId)!.metadata,
+  };
+  const beforeUiDeny = h.sentMessages.length;
+  await h.invokeHook("agent.turn.after", {
+    agent: uiDenyHookAgent,
+    turnId: "uideny-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, beforeUiDeny);
+
+  h.agentDirectory.get(uiDenySubId)!.pendingPermissions = [];
+  await h.invokeHook("agent.permission.after", {
+    agent: uiDenyHookAgent,
+    requestId: "q-ui-deny-e2e",
+    resolution: { behavior: "deny" },
+  });
+  assert.equal(h.sentMessages.length, beforeUiDeny + 1);
+  assert.match(h.sentMessages.at(-1)!.text, /UI_DENY_STAGED_TURN_0/);
+});
+
+test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle, cancellable permission watches with exact id + secondary refresh, and answer(deny) text sync", async (t) => {
+  const h = createServerHarness(t, { permissionNotifyDelayMs: 25 });
+  const cwd = h.workspaceDir;
+
+  const coord = {
+    id: "coord-r2-int",
+    workspaceId: "wks_r2_int",
+    cwd,
+    provider: "claude",
+    title: "R2 integration",
+    status: "idle",
+    labels: {},
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coord.id, coord);
+
+  // --- C2a: id-less pendingPermissions entry MUST NOT falsely match req-A ---
+  const subC2a = {
+    id: "sub-c2a",
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    cwd,
+    provider: "codex",
+    title: "Developer (C2a)",
+    status: "awaiting_permission",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    pendingPermissions: [{ name: "Bash" }], // no `id` field, req-A absent!
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  h.agentDirectory.set(subC2a.id, subC2a);
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: subC2a.id,
+      workspaceId: "wks_r2_int",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer (C2a)",
+      metadata: subC2a.metadata,
+    },
+    request: {
+      id: "req-A-missing",
+      kind: "tool",
+      toolName: "Bash",
+      input: { command: "echo hi" },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(
+    h.sentMessages.length,
+    0,
+    "id-less pendingPermissions item MUST NOT trigger alert for missing req-A",
+  );
+
+  // --- C2b Scenario alpha & beta: timer fires and suspends on coord.refresh() await ---
+  let releaseCoordRefresh!: () => void;
+  let coordRefreshGate: Promise<void> | null = null;
+  let coordRefreshStarted!: () => void;
+  let coordRefreshStartedPromise: Promise<void> | null = null;
+
+  const baseRef = h.paseo.agents.ref.bind(h.paseo.agents);
+  h.paseo.agents.ref = ((id: string) => {
+    const inner = baseRef(id);
+    return {
+      ...inner,
+      async refresh() {
+        if (id === coord.id && coordRefreshGate) {
+          coordRefreshStarted();
+          await coordRefreshGate;
+        }
+        return inner.refresh();
+      },
+    };
+  }) as typeof h.paseo.agents.ref;
+
+  // Scenario alpha: permission.after(req-alpha) arrives while watch is suspended in await -> ZERO alert!
+  const subAlpha = {
+    id: "sub-alpha",
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    cwd,
+    provider: "codex",
+    title: "Developer (alpha)",
+    status: "awaiting_permission",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    pendingPermissions: [
+      {
+        id: "req-alpha",
+        kind: "tool",
+        name: "Bash",
+        input: { command: "rm -rf /tmp/x" },
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  h.agentDirectory.set(subAlpha.id, subAlpha);
+  coordRefreshGate = new Promise<void>((r) => {
+    releaseCoordRefresh = r;
+  });
+  coordRefreshStartedPromise = new Promise<void>((r) => {
+    coordRefreshStarted = r;
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: subAlpha.id,
+      workspaceId: "wks_r2_int",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer (alpha)",
+      metadata: subAlpha.metadata,
+    },
+    request: {
+      id: "req-alpha",
+      kind: "tool",
+      toolName: "Bash",
+      input: { command: "rm -rf /tmp/x" },
+    },
+  });
+  await coordRefreshStartedPromise;
+  // Cancel watch via agent.permission.after while timer async body is mid-await!
+  // Release coordRefreshGate right after invoking so permission.after's own
+  // resolveTreeKey(coord.refresh) completes cleanly without deadlocking.
+  const alphaAfterPromise = h.invokeHook("agent.permission.after", {
+    agent: {
+      id: subAlpha.id,
+      workspaceId: "wks_r2_int",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer (alpha)",
+      background: false,
+      metadata: subAlpha.metadata,
+    },
+    requestId: "req-alpha",
+    resolution: { behavior: "allow" },
+  });
+  releaseCoordRefresh();
+  coordRefreshGate = null;
+  await alphaAfterPromise;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    h.sentMessages.length,
+    0,
+    "cancelled watch mid-await MUST NOT emit stale alert",
+  );
+
+  // Scenario beta: snapshot swaps req-beta-A -> req-beta-B during await (no permission.after yet) ->
+  // secondary exact-match refresh blocks stale req-beta-A!
+  const subBeta = {
+    id: "sub-beta",
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    cwd,
+    provider: "codex",
+    title: "Developer (beta)",
+    status: "awaiting_permission",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    pendingPermissions: [
+      {
+        id: "req-beta-A",
+        kind: "tool",
+        name: "Bash",
+        input: { command: "echo A" },
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  h.agentDirectory.set(subBeta.id, subBeta);
+  coordRefreshGate = new Promise<void>((r) => {
+    releaseCoordRefresh = r;
+  });
+  coordRefreshStartedPromise = new Promise<void>((r) => {
+    coordRefreshStarted = r;
+  });
+  await h.invokeHook("agent.permission.before", {
+    agent: {
+      id: subBeta.id,
+      workspaceId: "wks_r2_int",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "Developer (beta)",
+      metadata: subBeta.metadata,
+    },
+    request: {
+      id: "req-beta-A",
+      kind: "tool",
+      toolName: "Bash",
+      input: { command: "echo A" },
+    },
+  });
+  await coordRefreshStartedPromise;
+  // Swap pending permission to req-beta-B before releasing coord refresh (no permission.after yet!)
+  subBeta.pendingPermissions = [
+    {
+      id: "req-beta-B",
+      kind: "tool",
+      name: "Bash",
+      input: { command: "echo B" },
+    },
+  ];
+  releaseCoordRefresh();
+  coordRefreshGate = null;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    h.sentMessages.length,
+    0,
+    "secondary snapshot verification MUST block stale req-beta-A when switched to req-beta-B",
+  );
+
+  // --- A7 end-to-end: Codex `kind: "plan"` triggers permission stall alert AND defers/delivers Turn 0 ---
+  const subPlan = {
+    id: "sub-plan-e2e",
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    cwd,
+    provider: "codex",
+    title: "Developer (Plan)",
+    status: "idle",
+    activeTurn: null,
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    pendingPermissions: [
+      {
+        id: "plan-e2e-1",
+        kind: "plan",
+        description: "Approve schema migration plan",
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  h.agentDirectory.set(subPlan.id, subPlan);
+  h.timelines.set(subPlan.id, [
+    { item: { type: "assistant_message", text: "PLAN_E2E_DEFERRED_T0" } },
+  ]);
+  const planHookAgent = {
+    id: subPlan.id,
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    provider: "codex",
+    cwd,
+    title: "Developer (Plan)",
+    background: false,
+    metadata: subPlan.metadata,
+  };
+  await h.invokeHook("agent.permission.before", {
+    agent: planHookAgent,
+    request: {
+      id: "plan-e2e-1",
+      kind: "plan",
+      description: "Approve schema migration plan",
+    },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(h.sentMessages.length, 1, "plan card fires stall alert");
+  assert.match(h.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
+  assert.match(h.sentMessages[0].text, /Approve schema migration plan/);
+
+  // Turn 0 ends while plan card is still pending -> MUST defer (not drop, not send yet!)
+  await h.invokeHook("agent.turn.after", {
+    agent: planHookAgent,
+    turnId: "plan-e2e-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 1);
+
+  // User denies plan card -> Turn 0 recovers and delivers!
+  subPlan.pendingPermissions = [];
+  await h.invokeHook("agent.permission.after", {
+    agent: planHookAgent,
+    requestId: "plan-e2e-1",
+    resolution: { behavior: "deny" },
+  });
+  assert.equal(h.sentMessages.length, 2);
+  assert.match(h.sentMessages[1].text, /PLAN_E2E_DEFERRED_T0/);
+
+  // --- C3 end-to-end: paseo_team_answer(deny) on deferred Turn 0 delivers report AND returns synchronized text ---
+  const openRes = (await h.invokeHook("agent.open.before", {
+    request: {
+      agentId: coord.id,
+      workspaceId: "wks_r2_int",
+      cwd,
+      provider: "claude",
+      purpose: "interactive",
+      reason: "create",
+      title: coord.title,
+      labels: {},
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as {
+    tools: Array<{
+      name: string;
+      execute: (
+        args: Record<string, unknown>,
+        ctx: unknown,
+      ) => Promise<{
+        text?: string;
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      }>;
+    }>;
+  };
+  const answerTool = openRes.tools.find(
+    (tool) => tool.name === "paseo_team_answer",
+  )!;
+  const subC3 = {
+    id: "sub-c3-e2e",
+    workspaceId: "wks_r2_int",
+    parentAgentId: coord.id,
+    cwd,
+    provider: "codex",
+    title: "DevOps (C3 deny)",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+    pendingPermissions: [
+      {
+        id: "q-c3-e2e",
+        kind: "question",
+        provider: "codex",
+        name: "request_user_input_async",
+        input: {
+          questions: [{ id: "0", header: "Confirm", question: "Run?" }],
+        },
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  h.agentDirectory.set(subC3.id, subC3);
+  h.timelines.set(subC3.id, [
+    { item: { type: "assistant_message", text: "C3_DEFERRED_TURN_0_BODY" } },
+  ]);
+  await h.invokeHook("agent.turn.after", {
+    agent: {
+      id: subC3.id,
+      workspaceId: "wks_r2_int",
+      parentAgentId: coord.id,
+      provider: "codex",
+      cwd,
+      title: "DevOps (C3 deny)",
+      background: false,
+      metadata: subC3.metadata,
+    },
+    turnId: "c3-e2e-t0",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(h.sentMessages.length, 2, "deferred while question pending");
+
+  const c3DenyRes = await answerTool.execute(
+    { agentId: subC3.id, requestId: "q-c3-e2e", behavior: "deny" },
+    { paseo: h.paseo, agent: coord },
+  );
+  assert.equal(c3DenyRes.isError, undefined);
+  assert.match(
+    c3DenyRes.text ?? "",
+    /completed turn report is queued for delivery; end your turn now and wait for `\[Team Subagent Result\]`/,
+  );
+  assert.doesNotMatch(c3DenyRes.text ?? "", /paseo_team_dispatch/);
+  assert.equal(c3DenyRes.structuredContent?.pendingTurnReport, true);
+  assert.equal(h.sentMessages.length, 3);
+  assert.match(h.sentMessages[2].text, /C3_DEFERRED_TURN_0_BODY/);
+});

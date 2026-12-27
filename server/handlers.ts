@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   PaseoAgentHandle,
   PaseoApi,
@@ -56,6 +57,7 @@ import {
   AUTO_MODEL,
   type BaseRoleModelSpec,
   configRevision,
+  type EffectiveTeamResolution,
   type PaseoTeamConfig,
   loadConfig,
   normalizeCoordinatorFailover,
@@ -65,14 +67,124 @@ import {
   saveConfig,
   type TeamPreset,
 } from "./config-store.ts";
+import type { StoredRosterSnapshot } from "./delivery.ts";
 import {
   buildCoordinatorProtocol,
   buildCoordinatorTeamGuide,
   buildKickoffPrompt,
+  buildTeamRosterUpdatedNotice,
   withMemberFocus,
 } from "./prompts.ts";
 import { type AgentSnapshotLike, isFallbackProviderEligible } from "./quota.ts";
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
+
+/**
+ * Identifies any formal question permission card (`kind === "question"`),
+ * whether blocking (sync) or non-blocking (Codex async).
+ */
+export function isQuestionPermission(permission: unknown): boolean {
+  if (!permission || typeof permission !== "object") return false;
+  return (permission as Record<string, unknown>).kind === "question";
+}
+
+/**
+ * Identifies cross-turn interactive permission cards (`question` or `plan`):
+ * when still pending after a turn stops, the turn outcome is not final yet
+ * (`allow` may advance a new turn; `deny` may leave the subagent quiescent).
+ */
+export function isPostTurnInteractivePermission(permission: unknown): boolean {
+  if (!permission || typeof permission !== "object") return false;
+  const kind = (permission as Record<string, unknown>).kind;
+  return kind === "question" || kind === "plan";
+}
+
+export function extractPendingInteractiveRequestIds(
+  pendingPermissions: unknown,
+): string[] {
+  if (!Array.isArray(pendingPermissions)) return [];
+  const ids: string[] = [];
+  for (const p of pendingPermissions) {
+    if (!isPostTurnInteractivePermission(p)) continue;
+    const id = (p as Record<string, unknown>).id;
+    if (typeof id === "string" && id.trim()) ids.push(id.trim());
+  }
+  return ids;
+}
+
+/**
+ * Returns true when an agent snapshot or live record has an unresolved formal
+ * question card (`kind === "question"`).
+ */
+export function hasPendingQuestion(
+  agent:
+    | {
+        hasPendingQuestion?: boolean;
+        pendingPermissions?: unknown[];
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent) return false;
+  if (agent.hasPendingQuestion === true) return true;
+  return (
+    Array.isArray(agent.pendingPermissions) &&
+    agent.pendingPermissions.some((p) => isQuestionPermission(p))
+  );
+}
+
+/**
+ * Returns true when an agent snapshot or live record has any unresolved
+ * post-turn interactive permission card (`kind === "question"` or `"plan"`).
+ */
+export function hasPendingPostTurnInteraction(
+  agent:
+    | {
+        hasPendingInteraction?: boolean;
+        hasPendingQuestion?: boolean;
+        pendingInteractiveIds?: readonly string[];
+        pendingPermissions?: unknown[];
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent) return false;
+  if (
+    agent.hasPendingInteraction === true ||
+    agent.hasPendingQuestion === true
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(agent.pendingInteractiveIds) &&
+    agent.pendingInteractiveIds.length > 0
+  ) {
+    return true;
+  }
+  return (
+    Array.isArray(agent.pendingPermissions) &&
+    agent.pendingPermissions.some((p) => isPostTurnInteractivePermission(p))
+  );
+}
+
+/**
+ * Strictly checks whether an agent is actively executing a turn, unaffected by
+ * UI status folding (`status === "awaiting_permission"`) caused by lingering
+ * post-turn `question` / `plan` cards on an `idle` subagent.
+ */
+export function isTurnActivelyExecuting(
+  agent:
+    | {
+        rawStatus?: string;
+        status?: string;
+        activeTurn?: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent) return false;
+  const st = agent.rawStatus ?? agent.status;
+  return Boolean(agent.activeTurn) || st === "running" || st === "initializing";
+}
 
 /**
  * Identifies non-blocking asynchronous Codex/Paseo question cards so they do not
@@ -336,6 +448,30 @@ export type ParsedTaskDirectives = { goal: string } & TaskDirectives;
 export function savedTaskDirectives(metadata?: Record<string, unknown> | null) {
   return taskDirectives.safeParse(metadata?.[TEAM_DIRECTIVES_METADATA_KEY])
     .data;
+}
+
+/**
+ * Unified conversation directive resolution across `agent.open.before`,
+ * `paseo_team_roster`, `paseo_team_dispatch`, and callback sync paths.
+ *
+ * When `paseo-team.directives` has already been persisted on agent metadata
+ * (including `{}` after an explicit reset to global default), that persisted
+ * record is authoritative. Only when `paseo-team.directives` has never been
+ * persisted yet do we fall back to parsing inline directives from the chat title
+ * (e.g. a brand-new chat opened with `/paseo-team use preset X ...`).
+ */
+export function resolveConversationDirectives(
+  metadata?: Record<string, unknown> | null,
+  title?: string | null,
+): TaskDirectives {
+  const saved = savedTaskDirectives(metadata);
+  if (saved !== undefined) {
+    return saved;
+  }
+  const trimmedTitle = title?.trim() ?? "";
+  if (!trimmedTitle) return {};
+  const { goal: _goal, ...parsed } = parseInlineTaskDirectives(trimmedTitle);
+  return parsed;
 }
 
 function mergeTeamOverrideInDirectives(
@@ -796,6 +932,88 @@ function formatRosterLines(options: {
   return lines;
 }
 
+export interface RosterSnapshot {
+  hash: string;
+  teamName: string;
+  roles: StoredRosterSnapshot["roles"];
+  rosterLines: string[];
+}
+
+export function computeRosterSnapshot(
+  eff: Pick<EffectiveTeamResolution, "teamName" | "preset">,
+  providers: ProviderCatalogItemDto[] = [],
+): RosterSnapshot {
+  const roles: StoredRosterSnapshot["roles"] = {
+    developer: eff.preset.developer.model,
+    devops: memberSpec(eff.preset, "devops", 0).model,
+    expert: eff.preset.expert.model,
+    planReviewers: eff.preset.planReviewers.map((s) => s.model),
+    codeReviewers: eff.preset.codeReviewers.map((s) => s.model),
+  };
+  const hash = createHash("sha256")
+    .update(JSON.stringify({ teamName: eff.teamName, roles }))
+    .digest("hex")
+    .slice(0, 16);
+  const rosterLines =
+    unsetRoles(eff.preset, "en").length === 0
+      ? formatRosterLines({
+          preset: eff.preset,
+          providers,
+        })
+      : [];
+  return {
+    hash,
+    teamName: eff.teamName,
+    roles,
+    rosterLines,
+  };
+}
+
+export function toStoredRosterSnapshot(
+  snapshot: RosterSnapshot,
+  nowIso = new Date().toISOString(),
+): StoredRosterSnapshot {
+  return {
+    hash: snapshot.hash,
+    teamName: snapshot.teamName,
+    roles: {
+      developer: snapshot.roles.developer,
+      devops: snapshot.roles.devops,
+      expert: snapshot.roles.expert,
+      planReviewers: [...snapshot.roles.planReviewers],
+      codeReviewers: [...snapshot.roles.codeReviewers],
+    },
+    updatedAt: nowIso,
+  };
+}
+
+export function resolveCurrentRosterSnapshot(
+  cwd: string,
+  metadata?: Record<string, unknown> | null,
+  providers: ProviderCatalogItemDto[] = [],
+  title?: string | null,
+): RosterSnapshot | null {
+  if (!cwd.trim()) return null;
+  try {
+    const { config } = loadConfig();
+    const directives = resolveConversationDirectives(metadata, title);
+    const savedOverride = directives.teamOverride;
+    const teamOverride =
+      savedOverride && config.teams[savedOverride] ? savedOverride : undefined;
+    const eff = resolveEffectiveTeam(
+      config,
+      cwd,
+      teamOverride ? { teamOverride } : undefined,
+    );
+    if (unsetRoles(eff.preset, "en").length > 0) {
+      return null;
+    }
+    return computeRosterSnapshot(eff, providers);
+  } catch {
+    return null;
+  }
+}
+
 export async function resolveTeamGuideForCwd(
   paseo: PaseoApi,
   cwd: string,
@@ -809,6 +1027,7 @@ export async function resolveTeamGuideForCwd(
   teamName: string;
   coordinatorFocus?: string;
   rosterLines: string[];
+  rosterSnapshot?: RosterSnapshot;
   unset: string[];
   userConstraints: string[];
   autoFailoverEnabled: boolean;
@@ -909,6 +1128,9 @@ export async function resolveTeamGuideForCwd(
         })
       : [];
 
+  const rosterSnapshot =
+    unset.length === 0 ? computeRosterSnapshot(eff, providers) : undefined;
+
   const autoFailoverEnabled =
     normalizeCoordinatorFailover(config.coordinatorFailover).strategy !== "off";
 
@@ -916,6 +1138,7 @@ export async function resolveTeamGuideForCwd(
     teamName: eff.teamName,
     coordinatorFocus: eff.preset.coordinatorFocus,
     rosterLines,
+    ...(rosterSnapshot ? { rosterSnapshot } : {}),
     unset,
     userConstraints,
     autoFailoverEnabled,
@@ -1011,6 +1234,7 @@ export async function startTeamTask(
     rawArgs: string;
     language?: UiLanguage;
     providerCooldowns?: ReadonlyMap<string, number>;
+    onRosterSeen?: (agentId: string, snapshot: RosterSnapshot) => void;
   },
 ): Promise<{
   coordinatorAgentId: string;
@@ -1115,6 +1339,10 @@ export async function startTeamTask(
       await coordHandle.setMetadata(previous);
     }
     throw err;
+  }
+
+  if (resolved.rosterSnapshot) {
+    input.onRosterSeen?.(input.agentId, resolved.rosterSnapshot);
   }
 
   return {
@@ -1254,6 +1482,7 @@ export async function setConversationPreset(
  */
 export function createRosterTool(options?: {
   getProviderCooldowns?: () => ReadonlyMap<string, number>;
+  onRosterSeen?: (agentId: string, snapshot: RosterSnapshot) => void;
 }): AgentToolDefinition {
   return defineAgentTool({
     name: "paseo_team_roster",
@@ -1307,18 +1536,32 @@ export function createRosterTool(options?: {
         const currentMeta = (live?.metadata ??
           context.agent.metadata ??
           {}) as Record<string, unknown>;
+        const currentTitle = live?.title ?? context.agent.title;
         const saved = savedTaskDirectives(currentMeta);
+        const conversationDirectives = resolveConversationDirectives(
+          currentMeta,
+          currentTitle,
+        );
         const explicitPreset = args.preset?.trim() || undefined;
+        const { config: currentConfig } = loadAndUpgradeConfig();
+        const validConversationOverride =
+          conversationDirectives.teamOverride &&
+          Object.hasOwn(
+            currentConfig.teams,
+            conversationDirectives.teamOverride,
+          )
+            ? conversationDirectives.teamOverride
+            : undefined;
         const resolved = await resolveTeamGuideForCwd(paseo, cwd, {
-          ...(parsed ?? saved),
+          ...(parsed ?? conversationDirectives),
           teamOverride:
-            explicitPreset ?? parsed?.teamOverride ?? saved?.teamOverride,
+            explicitPreset ?? parsed?.teamOverride ?? validConversationOverride,
           providerCooldowns: options?.getProviderCooldowns?.(),
           provider,
         });
         const isSubagent = isTeamSubagentAgent({
           parentAgentId: live?.parentAgentId ?? context.agent.parentAgentId,
-          title: live?.title ?? context.agent.title,
+          title: currentTitle,
           labels: live?.labels,
           metadata: currentMeta,
         });
@@ -1341,9 +1584,32 @@ export function createRosterTool(options?: {
           if (saved?.teamOverride !== resolved.teamName) {
             metadataPatch[TEAM_DIRECTIVES_METADATA_KEY] = nextDirectives;
           }
+        } else if (
+          saved === undefined &&
+          validConversationOverride &&
+          !isSubagent &&
+          !currentMeta[TEAM_HANDOFF_TO_METADATA_KEY]
+        ) {
+          metadataPatch[TEAM_DIRECTIVES_METADATA_KEY] = {
+            ...conversationDirectives,
+            teamOverride: validConversationOverride,
+          };
         }
         if (Object.keys(metadataPatch).length > 0) {
           await handle?.setMetadata?.(metadataPatch).catch(() => {});
+        }
+        const isTemporaryRawArgsOverride = Boolean(
+          !explicitPreset &&
+          parsed?.teamOverride &&
+          parsed.teamOverride !== validConversationOverride,
+        );
+        if (
+          !isSubagent &&
+          agentId &&
+          resolved.rosterSnapshot &&
+          !isTemporaryRawArgsOverride
+        ) {
+          options?.onRosterSeen?.(agentId, resolved.rosterSnapshot);
         }
         return {
           text:
@@ -1385,9 +1651,38 @@ function reviewerOverlapNote(
 
 const DISPATCH_USAGE_TTL_MS = 30_000;
 
+export interface TurnRosterObservationSnapshot {
+  /** Persisted turn-start baseline (`outbox.lastSeenRosters`), immutable within a turn. */
+  baseline?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
+  /** Latest drifted roster actually surfaced via tool responses in this turn. */
+  surfaced?: {
+    generation: number;
+    snapshot: RosterSnapshot;
+    comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
+    acknowledgedSlots: ReadonlySet<string>;
+  };
+  /** Most recent hash already notified in this turn (including queued callbacks). */
+  lastNotifiedHash?: string;
+}
+
+export interface RosterSyncPort {
+  captureEntryObservation(agentId: string): TurnRosterObservationSnapshot;
+  recordTurnRosterSurfaced(
+    agentId: string,
+    snapshot: RosterSnapshot,
+    rejectedSlotKey?: string,
+  ): void;
+  commitSeenRoster(agentId: string, snapshot: RosterSnapshot): void;
+}
+
 export interface TeamDispatchToolOptions {
   now?: () => number;
   getProviderCooldowns?: () => ReadonlyMap<string, number>;
+  rosterSync?: RosterSyncPort;
+  getLastSeenRoster?: (
+    agentId: string,
+  ) => Pick<RosterSnapshot, "hash" | "teamName" | "roles"> | undefined;
+  recordSeenRoster?: (agentId: string, snapshot: RosterSnapshot) => void;
   runInCoordinatorLock?: <T>(
     paseo: PaseoApi,
     agent: {
@@ -1420,6 +1715,93 @@ export function createTeamDispatchTool(
   options?: TeamDispatchToolOptions,
 ): AgentToolDefinition {
   const now = options?.now ?? Date.now;
+  const fallbackTurnStates = new Map<
+    string,
+    {
+      baselineRef?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
+      baselineHash?: string;
+      generation: number;
+      snapshot: RosterSnapshot;
+      comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
+      acknowledgedSlots: Set<string>;
+    }
+  >();
+  const captureEntryObservation = (
+    agentId: string,
+  ): TurnRosterObservationSnapshot => {
+    if (options?.rosterSync) {
+      return options.rosterSync.captureEntryObservation(agentId);
+    }
+    const baseline = options?.getLastSeenRoster?.(agentId);
+    let surfaced = fallbackTurnStates.get(agentId);
+    if (
+      surfaced &&
+      (surfaced.baselineHash !== baseline?.hash ||
+        surfaced.baselineRef !== baseline)
+    ) {
+      fallbackTurnStates.delete(agentId);
+      surfaced = undefined;
+    }
+    return {
+      ...(baseline ? { baseline } : {}),
+      ...(surfaced
+        ? {
+            surfaced: {
+              generation: surfaced.generation,
+              snapshot: surfaced.snapshot,
+              ...(surfaced.comparedAgainst
+                ? { comparedAgainst: surfaced.comparedAgainst }
+                : {}),
+              acknowledgedSlots: new Set(surfaced.acknowledgedSlots),
+            },
+            lastNotifiedHash: surfaced.snapshot.hash,
+          }
+        : {}),
+    };
+  };
+  const recordTurnRosterSurfaced = (
+    agentId: string,
+    snapshot: RosterSnapshot,
+    rejectedSlotKey?: string,
+  ): void => {
+    if (options?.rosterSync) {
+      options.rosterSync.recordTurnRosterSurfaced(
+        agentId,
+        snapshot,
+        rejectedSlotKey,
+      );
+      return;
+    }
+    const baseline = options?.getLastSeenRoster?.(agentId);
+    let prev = fallbackTurnStates.get(agentId);
+    if (
+      prev &&
+      (prev.baselineHash !== baseline?.hash || prev.baselineRef !== baseline)
+    ) {
+      fallbackTurnStates.delete(agentId);
+      prev = undefined;
+    }
+    if (!prev || prev.snapshot.hash !== snapshot.hash) {
+      fallbackTurnStates.set(agentId, {
+        baselineRef: baseline,
+        baselineHash: baseline?.hash,
+        generation: (prev?.generation ?? 0) + 1,
+        snapshot,
+        comparedAgainst: prev?.snapshot ?? baseline,
+        acknowledgedSlots: new Set(rejectedSlotKey ? [rejectedSlotKey] : []),
+      });
+    } else if (rejectedSlotKey) {
+      prev.acknowledgedSlots.add(rejectedSlotKey);
+    }
+  };
+  const commitBaselineRoster = (agentId: string, snapshot: RosterSnapshot) => {
+    if (options?.rosterSync) {
+      options.rosterSync.commitSeenRoster(agentId, snapshot);
+    } else {
+      options?.recordSeenRoster?.(agentId, snapshot);
+    }
+    fallbackTurnStates.delete(agentId);
+  };
   const usageByClient = new WeakMap<
     PaseoApi,
     {
@@ -1545,6 +1927,12 @@ export function createTeamDispatchTool(
         };
       }
 
+      // Capture an immutable snapshot of the coordinator's observed roster and
+      // acknowledged slots synchronously BEFORE waiting on `runLocked` so
+      // concurrent `Promise.all` dispatches in the same LLM step never observe
+      // each other's in-lock rejections or bypass slot-drift protection.
+      const entryObs = captureEntryObservation(caller.id);
+
       const runLocked = <T>(task: () => Promise<T>): Promise<T> =>
         options?.runInCoordinatorLock
           ? options.runInCoordinatorLock(
@@ -1610,7 +1998,13 @@ export function createTeamDispatchTool(
             };
           }
 
-          const savedPreset = savedTaskDirectives(liveCallerMeta)?.teamOverride;
+          const callerTitle = refreshedCaller?.title ?? caller.title;
+          const persistedDirectives = savedTaskDirectives(liveCallerMeta);
+          const conversationDirectives = resolveConversationDirectives(
+            liveCallerMeta,
+            callerTitle,
+          );
+          const savedPreset = conversationDirectives.teamOverride;
           const explicitPreset = args.preset?.trim();
           const rosterTool = formatPaseoToolName(
             "paseo_team_roster",
@@ -1620,7 +2014,7 @@ export function createTeamDispatchTool(
             if (!explicitPreset || !Object.hasOwn(config.teams, explicitPreset))
               return "";
             const current =
-              savedPreset && config.teams[savedPreset]
+              savedPreset && Object.hasOwn(config.teams, savedPreset)
                 ? savedPreset
                 : resolveEffectiveTeam(config, cwd).teamName;
             return current === explicitPreset
@@ -1951,15 +2345,160 @@ export function createTeamDispatchTool(
 
           const { providers } = await readProviderCatalog(paseo, cwd);
           const { config } = loadAndUpgradeConfig();
-          const eff = resolveEffectiveTeam(config, cwd, {
-            teamOverride: explicitPreset || savedPreset,
-          });
+          const validConversationPreset =
+            savedPreset && Object.hasOwn(config.teams, savedPreset)
+              ? savedPreset
+              : undefined;
+          if (
+            persistedDirectives === undefined &&
+            validConversationPreset &&
+            typeof callerRef.setMetadata === "function"
+          ) {
+            await callerRef
+              .setMetadata({
+                [TEAM_DIRECTIVES_METADATA_KEY]: {
+                  ...conversationDirectives,
+                  teamOverride: validConversationPreset,
+                },
+              })
+              .catch(() => {});
+          }
+          const conversationEff = resolveEffectiveTeam(
+            config,
+            cwd,
+            validConversationPreset
+              ? { teamOverride: validConversationPreset }
+              : undefined,
+          );
+          const isOneOffDifferentPreset = Boolean(
+            explicitPreset && explicitPreset !== conversationEff.teamName,
+          );
+          const eff = isOneOffDifferentPreset
+            ? resolveEffectiveTeam(config, cwd, {
+                teamOverride: explicitPreset,
+              })
+            : conversationEff;
           const unset = unsetRoles(eff.preset, "en");
           if (unset.length > 0) {
             return {
               text: `Preset "${eff.teamName}" has unset role models: ${unset.join(", ")}. Ask the user to configure them in Team settings first, or call \`${rosterTool}\` with \`section="roster"\` to refresh the active preset roster.`,
               isError: true,
             };
+          }
+
+          const currentRosterSnapshot = !isOneOffDifferentPreset
+            ? computeRosterSnapshot(eff, providers)
+            : null;
+          let rosterUpdatedNote = "";
+          let surfaceRosterOnSuccess = false;
+          let seedRosterOnSuccess = false;
+
+          if (currentRosterSnapshot) {
+            const isExplicitReviewerSlot =
+              args.slot !== undefined &&
+              (args.role === "code-reviewer" || args.role === "plan-reviewer");
+            const slotKey = isExplicitReviewerSlot
+              ? `${args.role}:${args.slot}`
+              : undefined;
+            const slotModelOf = (
+              snap: Pick<RosterSnapshot, "roles">,
+            ): string | undefined => {
+              const idx = (args.slot ?? 1) - 1;
+              return args.role === "plan-reviewer"
+                ? snap.roles.planReviewers[idx]
+                : snap.roles.codeReviewers[idx];
+            };
+            const rejectSlotDrift = (
+              fromSnap: Pick<RosterSnapshot, "teamName" | "roles">,
+            ) => {
+              recordTurnRosterSurfaced(
+                caller.id,
+                currentRosterSnapshot,
+                slotKey,
+              );
+              const rosterNotice = buildTeamRosterUpdatedNotice({
+                previousTeamName: fromSnap.teamName,
+                teamName: currentRosterSnapshot.teamName,
+                rosterLines: currentRosterSnapshot.rosterLines,
+              });
+              const dispatchToolName = formatPaseoToolName(
+                "paseo_team_dispatch",
+                caller.provider,
+              );
+              const prevModel = slotModelOf(fromSnap);
+              const currModel = slotModelOf(currentRosterSnapshot);
+              const prevLabel = prevModel ? `\`${prevModel}\`` : "none";
+              const currLabel = currModel ? `\`${currModel}\`` : "out of range";
+              return {
+                text: [
+                  `Dispatch rejected to prevent silent misrouting: \`role="${args.role}", slot=${args.slot}\` changed from ${prevLabel} to ${currLabel} since your last seen roster.`,
+                  "",
+                  rosterNotice,
+                  "",
+                  `Retry \`${dispatchToolName}\` immediately using the updated \`slot\` from the roster above.`,
+                ].join("\n"),
+                isError: true,
+              };
+            };
+
+            if (!entryObs.baseline) {
+              seedRosterOnSuccess = true;
+            } else if (!entryObs.surfaced) {
+              // Rule 2.2: no drift surfaced yet in this turn; compare against baseline.
+              if (currentRosterSnapshot.hash !== entryObs.baseline.hash) {
+                if (
+                  isExplicitReviewerSlot &&
+                  slotModelOf(entryObs.baseline) !==
+                    slotModelOf(currentRosterSnapshot)
+                ) {
+                  return rejectSlotDrift(entryObs.baseline);
+                }
+                surfaceRosterOnSuccess = true;
+                if (entryObs.lastNotifiedHash !== currentRosterSnapshot.hash) {
+                  rosterUpdatedNote = `\n\n${buildTeamRosterUpdatedNotice({
+                    previousTeamName: entryObs.baseline.teamName,
+                    teamName: currentRosterSnapshot.teamName,
+                    rosterLines: currentRosterSnapshot.rosterLines,
+                  })}`;
+                }
+              }
+            } else {
+              // Rule 2.3: coordinator already observed `S = entryObs.surfaced.snapshot`
+              // in an earlier completed step of this turn.
+              const S = entryObs.surfaced.snapshot;
+              if (currentRosterSnapshot.hash !== S.hash) {
+                // Sub-branch 3a: second drift or A -> B -> A flip-back!
+                if (
+                  isExplicitReviewerSlot &&
+                  slotModelOf(S) !== slotModelOf(currentRosterSnapshot)
+                ) {
+                  return rejectSlotDrift(S);
+                }
+                surfaceRosterOnSuccess = true;
+                if (entryObs.lastNotifiedHash !== currentRosterSnapshot.hash) {
+                  rosterUpdatedNote = `\n\n${buildTeamRosterUpdatedNotice({
+                    previousTeamName: S.teamName,
+                    teamName: currentRosterSnapshot.teamName,
+                    rosterLines: currentRosterSnapshot.rosterLines,
+                  })}`;
+                }
+              } else if (
+                isExplicitReviewerSlot &&
+                slotKey &&
+                !entryObs.surfaced.acknowledgedSlots.has(slotKey)
+              ) {
+                // Sub-branch 3b: config remained at S, check unacknowledged slot
+                // against the roster version superseded when S was surfaced.
+                const referenceSnap =
+                  entryObs.surfaced.comparedAgainst ?? entryObs.baseline;
+                if (
+                  slotModelOf(referenceSnap) !==
+                  slotModelOf(currentRosterSnapshot)
+                ) {
+                  return rejectSlotDrift(referenceSnap);
+                }
+              }
+            }
           }
 
           const seats =
@@ -2057,8 +2596,16 @@ export function createTeamDispatchTool(
                 cwd,
               });
 
+          if (currentRosterSnapshot) {
+            if (seedRosterOnSuccess) {
+              commitBaselineRoster(caller.id, currentRosterSnapshot);
+            } else if (surfaceRosterOnSuccess) {
+              recordTurnRosterSurfaced(caller.id, currentRosterSnapshot);
+            }
+          }
+
           return {
-            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}${rosterUpdatedNote}`,
             structuredContent: {
               agentId: createdHandle.id,
               workspaceId: targetWorkspaceId,
@@ -2263,6 +2810,22 @@ export interface TeamAnswerToolOptions {
     paseo: PaseoApi,
     subagentId: string,
   ) => Promise<string>;
+  onQuestionResolved?: (options: {
+    paseo: PaseoApi;
+    coordinatorId: string;
+    subagentId: string;
+    requestId: string;
+    behavior: "allow" | "deny";
+    subagentSnapshot?: {
+      status?: string;
+      activeTurn?: unknown;
+      archivedAt?: string | null;
+      pendingPermissions?: unknown[];
+    } | null;
+  }) =>
+    | Promise<{ hasPendingTurnReport: boolean } | void>
+    | { hasPendingTurnReport: boolean }
+    | void;
   confirmDelaysMs?: readonly number[];
 }
 
@@ -2270,34 +2833,45 @@ const DEFAULT_QUESTION_CONFIRM_DELAYS_MS: readonly number[] = [
   50, 100, 200, 400, 750,
 ];
 
+interface ConfirmedQuestionResult {
+  resolved: boolean;
+  snapshot?: {
+    status?: string;
+    activeTurn?: unknown;
+    archivedAt?: string | null;
+    pendingPermissions?: Array<{ id?: string; kind?: string }>;
+  } | null;
+}
+
 async function confirmQuestionResolved(
   targetRef: PaseoAgentHandle,
   requestId: string,
   delaysMs: readonly number[],
-): Promise<boolean> {
-  const checkGone = async (): Promise<boolean | null> => {
+): Promise<ConfirmedQuestionResult> {
+  const checkGone = async (): Promise<ConfirmedQuestionResult | null> => {
     const refreshed = (await targetRef.refresh().catch(() => null))?.agent as
-      | {
-          archivedAt?: string | null;
-          pendingPermissions?: Array<{ id?: string }>;
-        }
-      | undefined;
+      ConfirmedQuestionResult["snapshot"] | undefined;
     if (!refreshed) return null;
-    if (refreshed.archivedAt) return true;
+    if (refreshed.archivedAt) return { resolved: true, snapshot: refreshed };
     const pending = Array.isArray(refreshed.pendingPermissions)
       ? refreshed.pendingPermissions
       : [];
-    return !pending.some((p) => p?.id === requestId);
+    return {
+      resolved: !pending.some((p) => p?.id === requestId),
+      snapshot: refreshed,
+    };
   };
 
-  if ((await checkGone()) === true) return true;
+  let latest = await checkGone();
+  if (latest?.resolved) return latest;
   for (const ms of delaysMs) {
     if (ms > 0) {
       await new Promise((resolve) => setTimeout(resolve, ms));
     }
-    if ((await checkGone()) === true) return true;
+    latest = await checkGone();
+    if (latest?.resolved) return latest;
   }
-  return false;
+  return { resolved: false, snapshot: latest?.snapshot ?? null };
 }
 
 /**
@@ -2619,28 +3193,59 @@ export function createTeamAnswerTool(
             };
           }
 
-          const resolved = await confirmQuestionResolved(
+          const confirmation = await confirmQuestionResolved(
             targetRef,
             requestId,
             confirmDelaysMs,
           );
-          if (!resolved) {
+          if (!confirmation.resolved) {
             return {
               text: `Submitted response for question \`${requestId}\` on \`${targetId}\`, but the card is still pending on Paseo. Check the question options/format or ask the user to answer it directly in Paseo.`,
               isError: true,
             };
           }
 
+          const resolvedInfo = await options?.onQuestionResolved?.({
+            paseo,
+            coordinatorId: caller.id,
+            subagentId: targetId,
+            requestId,
+            behavior,
+            subagentSnapshot: confirmation.snapshot ?? null,
+          });
+          const hasPendingTurnReport = Boolean(
+            resolvedInfo &&
+            typeof resolvedInfo === "object" &&
+            resolvedInfo.hasPendingTurnReport === true,
+          );
+
+          const deniedAndIdle =
+            behavior === "deny" &&
+            confirmation.snapshot &&
+            !isTurnActivelyExecuting(confirmation.snapshot) &&
+            !hasPendingPostTurnInteraction(confirmation.snapshot);
+          const dispatchToolName = formatPaseoToolName(
+            "paseo_team_dispatch",
+            caller.provider,
+          );
+
           return {
             text:
               behavior === "deny"
-                ? `Dismissed question \`${requestId}\` on \`${targetId}\`. End your turn or ask the user if a decision is still required.`
+                ? hasPendingTurnReport
+                  ? `Dismissed question \`${requestId}\` on \`${targetId}\`. Its completed turn report is queued for delivery; end your turn now and wait for \`[Team Subagent Result]\` before deciding whether to send a follow-up.`
+                  : deniedAndIdle
+                    ? `Dismissed question \`${requestId}\` on \`${targetId}\`. The subagent is now idle (no new turn started); send a follow-up via \`${dispatchToolName}\` with \`agentId\` if it should continue, or ask the user if a decision is still required.`
+                    : `Dismissed question \`${requestId}\` on \`${targetId}\`. End your turn or ask the user if a decision is still required.`
                 : `Answered question \`${requestId}\` on \`${targetId}\` and closed the question card. End your turn now and wait for the subagent's report without polling or setting timers.`,
             structuredContent: {
               agentId: targetId,
               requestId,
               behavior,
               status: behavior === "deny" ? "dismissed" : "answered",
+              ...(behavior === "deny" && hasPendingTurnReport
+                ? { pendingTurnReport: true }
+                : {}),
             },
           };
         });
@@ -2721,6 +3326,14 @@ export interface LiveAgentRecord {
   title: string;
   cwd: string;
   status: LiveAgentStatusDto;
+  /** Unfolded Paseo host status (`idle | running | initializing | error | closed`). */
+  rawStatus?: "idle" | "running" | "initializing" | "error" | "closed";
+  activeTurn?: unknown;
+  hasPendingQuestion?: boolean;
+  /** True when any post-turn interactive card (`question` or `plan`) is pending. */
+  hasPendingInteraction?: boolean;
+  /** Unresolved post-turn interactive card IDs (`kind === "question" | "plan"`). */
+  pendingInteractiveIds?: string[];
   provider: string;
   model: string | null;
   thinkingOptionId: string | null;
@@ -2758,17 +3371,27 @@ export function toLiveAgentRecord(
   const blockingPendingCount = Array.isArray(a.pendingPermissions)
     ? a.pendingPermissions.filter((p) => !isAsyncQuestionPermission(p)).length
     : 0;
-  const rawStatus = String(a.status ?? "idle");
-  let status: LiveAgentStatusDto = "idle";
+  const hasQuestionPending = Array.isArray(a.pendingPermissions)
+    ? a.pendingPermissions.some((p) => isQuestionPermission(p))
+    : false;
+  const hasInteractionPending = Array.isArray(a.pendingPermissions)
+    ? a.pendingPermissions.some((p) => isPostTurnInteractivePermission(p))
+    : false;
+  const pendingInteractiveIds = extractPendingInteractiveRequestIds(
+    a.pendingPermissions,
+  );
+  const rawStatusStr = String(a.status ?? "idle");
+  const normalizedRawStatus:
+    "idle" | "running" | "initializing" | "error" | "closed" =
+    rawStatusStr === "initializing" ||
+    rawStatusStr === "running" ||
+    rawStatusStr === "error" ||
+    rawStatusStr === "closed"
+      ? rawStatusStr
+      : "idle";
+  let status: LiveAgentStatusDto = normalizedRawStatus;
   if (blockingPendingCount > 0) {
     status = "awaiting_permission";
-  } else if (
-    rawStatus === "initializing" ||
-    rawStatus === "running" ||
-    rawStatus === "error" ||
-    rawStatus === "closed"
-  ) {
-    status = rawStatus;
   }
   const parentAgentId =
     (typeof a.parentAgentId === "string" && a.parentAgentId) ||
@@ -2804,6 +3427,11 @@ export function toLiveAgentRecord(
     title,
     cwd: typeof a.cwd === "string" ? a.cwd : "",
     status,
+    rawStatus: normalizedRawStatus,
+    ...(a.activeTurn ? { activeTurn: a.activeTurn } : {}),
+    ...(hasQuestionPending ? { hasPendingQuestion: true } : {}),
+    ...(hasInteractionPending ? { hasPendingInteraction: true } : {}),
+    ...(pendingInteractiveIds.length > 0 ? { pendingInteractiveIds } : {}),
     ...(a.lastUsage && typeof a.lastUsage === "object"
       ? { lastUsage: a.lastUsage as AgentSnapshotLike["lastUsage"] }
       : {}),

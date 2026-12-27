@@ -17,21 +17,31 @@ import {
   buildConversationGraph,
   buildConversationGraphFromMap,
   buildQuestionAnswersPayload,
+  computeRosterSnapshot,
   coordinatorCallbackBehavior,
   createRosterTool,
   createTeamAnswerTool,
   createTeamDispatchTool,
+  extractPendingInteractiveRequestIds,
   fetchLiveAgentMap,
+  hasPendingPostTurnInteraction,
+  hasPendingQuestion,
   inferTeamRole,
   isAsyncQuestionPermission,
+  isPostTurnInteractivePermission,
+  isQuestionPermission,
   isResumableClosedAgent,
+  isTurnActivelyExecuting,
   listActiveTrees,
   listActiveTreesFromMap,
   type LiveAgentRecord,
   memberSpec,
   notifyConfigChanges,
   parseInlineTaskDirectives,
+  resolveConversationDirectives,
+  resolveCurrentRosterSnapshot,
   resolveTeamGuideForCwd,
+  type RosterSnapshot,
   sendFromAgent,
   setConversationPreset,
   startTeamTask,
@@ -5072,4 +5082,717 @@ test("one dispatch tool isolates in-flight and cached usage by Paseo client", as
   assert.deepEqual(await Promise.all([run(h.ctx), run(other)]), expected);
   assert.deepEqual([await run(h.ctx), await run(other)], expected);
   assert.deepEqual([firstCalls, secondCalls], [1, 1]);
+});
+
+test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, appends [Team Roster Updated] otherwise, and updates lastSeenRoster", async (t) => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-roster-sync-"));
+  const prevCfg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
+  const cwd = path.join(tmpDir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevCfg;
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const presetA = {
+    developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+    ],
+  };
+  const presetB = {
+    developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+  };
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetB },
+  });
+
+  const seenByCoord = new Map<string, RosterSnapshot>();
+  const created: Array<{ title: string; provider: string }> = [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-drift",
+      {
+        id: "coord-drift",
+        workspaceId: "wks_d",
+        cwd,
+        status: "idle",
+        provider: "claude",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+        labels: {},
+      },
+    ],
+  ]);
+
+  const base = makeMockPaseo().paseo as Record<string, unknown>;
+  const paseo = {
+    ...base,
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(id: string) {
+        return {
+          async refresh() {
+            const a = agents.get(id);
+            return a ? { agent: a } : null;
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            const a = agents.get(id);
+            if (a) a.metadata = { ...(a.metadata as object), ...patch };
+          },
+          async send() {},
+        };
+      },
+    },
+    workspaces: {
+      ref() {
+        return {
+          agents: {
+            async create(opts: {
+              title: string;
+              config: { provider: string };
+            }) {
+              created.push({
+                title: opts.title,
+                provider: opts.config.provider,
+              });
+              return { id: `sub-${created.length}` };
+            },
+          },
+        };
+      },
+    },
+  } as never;
+
+  const rosterTool = createRosterTool({
+    onRosterSeen: (id, snap) => seenByCoord.set(id, snap),
+  });
+  const dispatchTool = createTeamDispatchTool({
+    getLastSeenRoster: (id) => seenByCoord.get(id),
+    recordSeenRoster: (id, snap) => seenByCoord.set(id, snap),
+  });
+  const ctx = {
+    agent: agents.get("coord-drift"),
+    paseo,
+  } as never;
+
+  // 1. protocol-only call does NOT seed lastSeenRoster; roster call DOES
+  await rosterTool.execute({ section: "protocol" }, ctx);
+  assert.equal(seenByCoord.has("coord-drift"), false);
+  await rosterTool.execute({ section: "roster" }, ctx);
+  assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetA");
+
+  // 2. Global default changes to PresetB (slot 2 changed from Gemini -> Codex)
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetB",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetB },
+  });
+
+  // Explicit slot=2 dispatch MUST be rejected to prevent silent misrouting!
+  const rejected = await dispatchTool.execute(
+    {
+      role: "code-reviewer",
+      slot: 2,
+      title: "Code Reviewer #2 (Gemini)",
+      prompt: "Review diff",
+    },
+    ctx,
+  );
+  assert.equal(rejected.isError, true);
+  assert.equal(created.length, 0);
+  assert.match(rejected.text ?? "", /silent misrouting/i);
+  assert.match(rejected.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(rejected.text ?? "", /`PresetA` -> `PresetB`/);
+  assert.match(rejected.text ?? "", /codex\/gpt-6\.2-astra/);
+  // Baseline stays PresetA during this turn so sibling parallel calls are still checked
+  assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetA");
+
+  // Immediate retry of rejected slot=2 now succeeds cleanly with PresetB
+  const retried = await dispatchTool.execute(
+    { role: "code-reviewer", slot: 2, prompt: "Review diff" },
+    ctx,
+  );
+  assert.notEqual(retried.isError, true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].provider, "codex/gpt-6.2-astra");
+  assert.doesNotMatch(retried.text ?? "", /\[Team Roster Updated\]/);
+
+  // 3. Reorder/edit developer model in PresetB while keeping reviewer slot=1 unchanged:
+  //    dispatching slot=1 (unchanged) MUST succeed and append [Team Roster Updated]!
+  const presetBEdited = {
+    ...presetB,
+    developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
+  };
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetB",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetBEdited },
+  });
+  const okWithNotice = await dispatchTool.execute(
+    { role: "code-reviewer", slot: 1, prompt: "Review diff" },
+    ctx,
+  );
+  assert.notEqual(okWithNotice.isError, true);
+  assert.equal(created.length, 2);
+  assert.match(okWithNotice.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(okWithNotice.text ?? "", /antigravity\/gemini-4-neon/);
+
+  // 4. B5: Parallel same-turn [slot=1 (unchanged), slot=2 (changed)] MUST STILL reject slot=2!
+  const presetC = {
+    ...presetA,
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+  };
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetB, PresetC: presetC },
+  });
+  await rosterTool.execute({ section: "roster" }, ctx);
+  assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetA");
+
+  // Edit PresetA IN PLACE (slot 2 Gemini -> Codex) and test same-turn parallel + same-name preset!
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetC, PresetB: presetB },
+  });
+  const [par1, par2] = await Promise.all([
+    dispatchTool.execute(
+      { role: "code-reviewer", slot: 1, prompt: "Parallel slot 1" },
+      ctx,
+    ),
+    dispatchTool.execute(
+      {
+        role: "code-reviewer",
+        slot: 2,
+        preset: "PresetA",
+        prompt: "Parallel slot 2 with same-name preset",
+      },
+      ctx,
+    ),
+  ]);
+  assert.notEqual(par1.isError, true, "slot=1 unchanged should succeed");
+  assert.equal(
+    par2.isError,
+    true,
+    "parallel slot=2 with same-name edited preset MUST still be rejected",
+  );
+  assert.match(par2.text ?? "", /silent misrouting/i);
+
+  // 5. A4: Temporary rawArgs preset in paseo_team_roster does NOT pollute lastSeenRoster
+  const beforeRawArgs = seenByCoord.get("coord-drift")?.hash;
+  await rosterTool.execute(
+    { section: "roster", rawArgs: "use preset PresetB check auth" },
+    ctx,
+  );
+  assert.equal(seenByCoord.get("coord-drift")?.hash, beforeRawArgs);
+
+  // 6. B6: Unified resolveConversationDirectives uses title preset only before directives persist
+  assert.equal(
+    resolveConversationDirectives(
+      { [TEAM_ENABLED_METADATA_KEY]: true },
+      "/paseo-team use preset PresetB, build auth",
+    ).teamOverride,
+    "PresetB",
+  );
+  assert.equal(
+    resolveCurrentRosterSnapshot(
+      cwd,
+      { [TEAM_ENABLED_METADATA_KEY]: true },
+      [],
+      "/paseo-team use preset PresetB, build auth",
+    )?.teamName,
+    "PresetB",
+  );
+  // Explicit reset ({} persisted) must NOT resurrect the title preset!
+  assert.equal(
+    resolveConversationDirectives(
+      {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_DIRECTIVES_METADATA_KEY]: {},
+      },
+      "/paseo-team use preset PresetB, build auth",
+    ).teamOverride,
+    undefined,
+  );
+  assert.equal(
+    computeRosterSnapshot({ teamName: "PresetA", preset: presetC }).hash,
+    resolveCurrentRosterSnapshot(
+      cwd,
+      {
+        [TEAM_ENABLED_METADATA_KEY]: true,
+        [TEAM_DIRECTIVES_METADATA_KEY]: {},
+      },
+      [],
+      "/paseo-team use preset PresetB, build auth",
+    )?.hash,
+  );
+});
+
+test("toLiveAgentRecord exposes hasPendingQuestion and activeTurn, and createTeamAnswerTool triggers onQuestionResolved", async () => {
+  const rec = toLiveAgentRecord({
+    id: "sub-q",
+    status: "idle",
+    activeTurn: { turnId: "t-1" },
+    pendingPermissions: [
+      { id: "q1", kind: "question", name: "request_user_input_async" },
+    ],
+  });
+  assert.equal(rec?.hasPendingQuestion, true);
+  assert.deepEqual(rec?.activeTurn, { turnId: "t-1" });
+  assert.equal(hasPendingQuestion(rec), true);
+  assert.equal(isQuestionPermission({ kind: "question" }), true);
+  assert.equal(isQuestionPermission({ kind: "tool" }), false);
+
+  const resolvedCalls: Array<{
+    subagentId: string;
+    behavior: "allow" | "deny";
+  }> = [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-1",
+      {
+        id: "coord-1",
+        workspaceId: "wks_1",
+        provider: "claude",
+        status: "running",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+        labels: {},
+      },
+    ],
+    [
+      "sub-q",
+      {
+        id: "sub-q",
+        workspaceId: "wks_1",
+        parentAgentId: "coord-1",
+        provider: "codex",
+        status: "idle",
+        metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+        labels: { [TEAM_ROLE_LABEL_KEY]: "devops" },
+        pendingPermissions: [
+          {
+            id: "q-deny",
+            kind: "question",
+            provider: "codex",
+            name: "request_user_input_async",
+            input: {
+              questions: [{ id: "0", header: "Q1", question: "Proceed?" }],
+            },
+          },
+        ],
+      },
+    ],
+  ]);
+
+  const paseo = {
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(id: string) {
+        return {
+          async refresh() {
+            const a = agents.get(id);
+            return a ? { agent: a } : null;
+          },
+          async respondToPermission(opts: { requestId: string }) {
+            const a = agents.get(id);
+            if (a && Array.isArray(a.pendingPermissions)) {
+              a.pendingPermissions = a.pendingPermissions.filter(
+                (p) => (p as { id?: string }).id !== opts.requestId,
+              );
+            }
+          },
+        };
+      },
+    },
+  } as never;
+
+  const tool = createTeamAnswerTool({
+    confirmDelaysMs: [0],
+    onQuestionResolved: (evt) => {
+      resolvedCalls.push({
+        subagentId: evt.subagentId,
+        behavior: evt.behavior,
+      });
+    },
+  });
+
+  const denyOut = await tool.execute(
+    { agentId: "sub-q", requestId: "q-deny", behavior: "deny" },
+    { agent: agents.get("coord-1"), paseo } as never,
+  );
+  assert.equal(denyOut.isError, undefined);
+  assert.match(
+    denyOut.text ?? "",
+    /subagent is now idle \(no new turn started\)/,
+  );
+  assert.deepEqual(resolvedCalls, [{ subagentId: "sub-q", behavior: "deny" }]);
+});
+
+test("Domain C1/C3 & A7 predicates: parallel duplicate slot drift, A->B->A flip-back, deny text sync, and orthogonal plan/question predicates", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-c1-c3-"));
+  const cwd = path.join(dir, "repo");
+  mkdirSync(cwd, { recursive: true });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // --- A7 orthogonal predicates: idle + kind:"plan" preserves UI status while staying non-executing ---
+  const planRec = toLiveAgentRecord({
+    id: "sub-plan",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [
+      { id: "plan-1", kind: "plan", description: "Approve deployment plan" },
+    ],
+  });
+  assert.equal(planRec?.status, "awaiting_permission");
+  assert.equal(planRec?.rawStatus, "idle");
+  assert.equal(planRec?.hasPendingInteraction, true);
+  assert.deepEqual(planRec?.pendingInteractiveIds, ["plan-1"]);
+  assert.equal(isTurnActivelyExecuting(planRec), false);
+  assert.equal(hasPendingPostTurnInteraction(planRec), true);
+  assert.equal(isPostTurnInteractivePermission({ kind: "plan" }), true);
+  assert.equal(isPostTurnInteractivePermission({ kind: "tool" }), false);
+  assert.deepEqual(
+    extractPendingInteractiveRequestIds([
+      { id: "q1", kind: "question" },
+      { id: "p1", kind: "plan" },
+      { id: "t1", kind: "tool" },
+    ]),
+    ["q1", "p1"],
+  );
+
+  // --- C1: Promise.all([slot=1, slot=2, slot=2(preset=Same)]) rejects BOTH parallel slot=2 calls,
+  //         and same-turn A -> B -> A flip-back rejects stale retry ---
+  const presetA = {
+    developer: { model: "codex/gpt-6.2-astra", thinking: "high" },
+    expert: { model: "claude/claude-opus-5-5", thinking: "high" },
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "high" },
+    ],
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "antigravity/gemini-4-neon", thinking: "high" },
+    ],
+  };
+  const presetB = {
+    ...presetA,
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+    planReviewers: [
+      { model: "claude/claude-opus-5-5", thinking: "high" },
+      { model: "codex/gpt-6.2-astra", thinking: "high" },
+    ],
+  };
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetA },
+  });
+
+  const baselineMap = new Map<
+    string,
+    {
+      hash: string;
+      teamName: string;
+      roles: RosterSnapshot["roles"];
+    }
+  >();
+  baselineMap.set(
+    "coord-c1",
+    computeRosterSnapshot({ teamName: "PresetA", preset: presetA }),
+  );
+  let lockChain = Promise.resolve();
+  const createdPayloads: Array<Record<string, unknown>> = [];
+  const c1Paseo = {
+    providers: {
+      async snapshot() {
+        return { providers: [] };
+      },
+    },
+    agents: {
+      async list() {
+        return { entries: [] };
+      },
+      async create(opts: Record<string, unknown>) {
+        createdPayloads.push(opts);
+        return { id: `sub-${createdPayloads.length}` };
+      },
+      ref() {
+        return {
+          async refresh() {
+            return {
+              agent: {
+                id: "coord-c1",
+                workspaceId: "wks_c1",
+                cwd,
+                provider: "claude",
+                title: "C1 test",
+                metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+              },
+            };
+          },
+          async setMetadata() {},
+        };
+      },
+    },
+  } as never;
+
+  const dispatchTool = createTeamDispatchTool({
+    getLastSeenRoster: (id) => baselineMap.get(id),
+    recordSeenRoster: (id, snap) => {
+      baselineMap.set(id, snap);
+    },
+    runInCoordinatorLock: async (_paseo, _agent, task) => {
+      const prev = lockChain;
+      let release!: () => void;
+      lockChain = new Promise<void>((r) => {
+        release = r;
+      });
+      await prev;
+      try {
+        return await task();
+      } finally {
+        release();
+      }
+    },
+  });
+  const ctx = {
+    paseo: c1Paseo,
+    agent: {
+      id: "coord-c1",
+      workspaceId: "wks_c1",
+      cwd,
+      provider: "claude",
+      metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    },
+  } as unknown as AgentToolContext;
+
+  // Drift PresetA in-place: slot 2 changes Gemini -> Codex
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetB },
+  });
+
+  const [r1, r2a, r2b] = await Promise.all([
+    dispatchTool.execute(
+      { role: "code-reviewer", slot: 1, prompt: "Review 1" },
+      ctx,
+    ),
+    dispatchTool.execute(
+      { role: "code-reviewer", slot: 2, prompt: "Review 2A" },
+      ctx,
+    ),
+    dispatchTool.execute(
+      {
+        role: "code-reviewer",
+        slot: 2,
+        preset: "PresetA",
+        prompt: "Review 2B with same active preset",
+      },
+      ctx,
+    ),
+  ]);
+  assert.notEqual(r1.isError, true, "unchanged slot 1 succeeds");
+  assert.equal(
+    r2a.isError,
+    true,
+    "first parallel slot=2 MUST be rejected on drift",
+  );
+  assert.equal(
+    r2b.isError,
+    true,
+    "second parallel slot=2 MUST ALSO be rejected (immutable entry observation)",
+  );
+
+  // Subsequent retry after Promise.all succeeds (acknowledged for current generation)
+  const retryB = await dispatchTool.execute(
+    { role: "code-reviewer", slot: 2, prompt: "Retry slot 2 after seeing B" },
+    ctx,
+  );
+  assert.notEqual(retryB.isError, true);
+
+  // Same-turn A -> B -> A flip-back: switch config BACK to presetA!
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetA },
+  });
+  const flipBackReject = await dispatchTool.execute(
+    {
+      role: "code-reviewer",
+      slot: 2,
+      prompt: "Expecting Codex after seeing B",
+    },
+    ctx,
+  );
+  assert.equal(
+    flipBackReject.isError,
+    true,
+    "A -> B -> A flip-back MUST reject slot=2 again (comparing against surfaced B)",
+  );
+  assert.match(
+    flipBackReject.text ?? "",
+    /codex\/gpt-6\.2-astra.*antigravity\/gemini-4-neon/,
+  );
+
+  // Retry after seeing flip-back succeeds cleanly
+  const flipBackRetry = await dispatchTool.execute(
+    { role: "code-reviewer", slot: 2, prompt: "Retry slot 2 after seeing A" },
+    ctx,
+  );
+  assert.notEqual(flipBackRetry.isError, true);
+
+  // --- C3: createTeamAnswerTool(deny) synchronizes text with hasPendingTurnReport ---
+  let pendingReportFlag = true;
+  const seenReqIds: string[] = [];
+  const agents = new Map<string, Record<string, unknown>>([
+    [
+      "coord-c3",
+      {
+        id: "coord-c3",
+        workspaceId: "wks_c3",
+        provider: "claude",
+        status: "running",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+        labels: {},
+      },
+    ],
+    [
+      "sub-c3",
+      {
+        id: "sub-c3",
+        workspaceId: "wks_c3",
+        parentAgentId: "coord-c3",
+        provider: "codex",
+        status: "idle",
+        metadata: { [TEAM_SUBAGENT_METADATA_KEY]: true },
+        labels: { [TEAM_ROLE_LABEL_KEY]: "devops" },
+        pendingPermissions: [
+          {
+            id: "q-c3-1",
+            kind: "question",
+            provider: "codex",
+            name: "request_user_input_async",
+            input: {
+              questions: [{ id: "0", header: "Q", question: "Proceed?" }],
+            },
+          },
+        ],
+      },
+    ],
+  ]);
+  const c3Paseo = {
+    agents: {
+      async list() {
+        return { entries: [...agents.values()].map((agent) => ({ agent })) };
+      },
+      ref(id: string) {
+        return {
+          async refresh() {
+            const a = agents.get(id);
+            return a ? { agent: a } : null;
+          },
+          async respondToPermission(opts: { requestId: string }) {
+            const a = agents.get(id);
+            if (a && Array.isArray(a.pendingPermissions)) {
+              a.pendingPermissions = a.pendingPermissions.filter(
+                (p) => (p as { id?: string }).id !== opts.requestId,
+              );
+            }
+          },
+        };
+      },
+    },
+  } as never;
+  const answerTool = createTeamAnswerTool({
+    confirmDelaysMs: [0],
+    onQuestionResolved: (evt) => {
+      seenReqIds.push(evt.requestId);
+      return { hasPendingTurnReport: pendingReportFlag };
+    },
+  });
+
+  const denyWithQueued = await answerTool.execute(
+    { agentId: "sub-c3", requestId: "q-c3-1", behavior: "deny" },
+    { agent: agents.get("coord-c3"), paseo: c3Paseo } as never,
+  );
+  assert.equal(denyWithQueued.isError, undefined);
+  assert.deepEqual(seenReqIds, ["q-c3-1"]);
+  assert.match(
+    denyWithQueued.text ?? "",
+    /completed turn report is queued for delivery; end your turn now and wait for `\[Team Subagent Result\]`/,
+  );
+  assert.doesNotMatch(denyWithQueued.text ?? "", /paseo_team_dispatch/);
+  assert.equal(
+    (denyWithQueued.structuredContent as { pendingTurnReport?: boolean })
+      ?.pendingTurnReport,
+    true,
+  );
+
+  // Without a pending report, idle deny keeps follow-up guidance
+  pendingReportFlag = false;
+  (agents.get("sub-c3")!.pendingPermissions as unknown[]) = [
+    {
+      id: "q-c3-2",
+      kind: "question",
+      provider: "codex",
+      name: "request_user_input_async",
+      input: { questions: [{ id: "0", header: "Q", question: "Proceed?" }] },
+    },
+  ];
+  const denyIdleNoReport = await answerTool.execute(
+    { agentId: "sub-c3", requestId: "q-c3-2", behavior: "deny" },
+    { agent: agents.get("coord-c3"), paseo: c3Paseo } as never,
+  );
+  assert.match(denyIdleNoReport.text ?? "", /paseo_team_dispatch/);
+  assert.equal(
+    (denyIdleNoReport.structuredContent as { pendingTurnReport?: boolean })
+      ?.pendingTurnReport,
+    undefined,
+  );
 });

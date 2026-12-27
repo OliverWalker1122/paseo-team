@@ -13,13 +13,19 @@ import test from "node:test";
 import { offlineClient, type SentMessage } from "./offline-client.ts";
 import { saveConfig } from "../server/config-store.ts";
 import {
+  DeliveryOutboxStore,
   detectReplyVerdict,
   detectReplyVerdictMetadata,
   extractBlockingBlocks,
   extractBlockingLines,
+  extractMarkdownToc,
   formatSubagentDeliverySummary,
+  INLINE_FULL_REPLY_MAX_CHARS,
+  PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
 } from "../server/delivery.ts";
+import { computeRosterSnapshot } from "../server/handlers.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
+import { redactPermissionCommand } from "../server/redaction.ts";
 import {
   assessProviderUsage,
   classifyTurnInterruption,
@@ -2333,11 +2339,35 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
   assert.match(env.sentMessages[0].text, /High context usage: 75%/);
 });
 
-test("formatSubagentDeliverySummary never truncates blocking items and persists long replies to disk", (t) => {
+test("formatSubagentDeliverySummary delivers <=14k verbatim inline and emits compact Thin Manifest on spill", (t) => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-delivery-fmt-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-  const longNoise = "背景分析段落。".repeat(700); // > 4,000 chars
+  assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 14_000);
+  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 9_000);
+
+  // 1. Mid-sized report (~11k chars, <= 14,000) goes 100% verbatim inline with zero disk spill
+  const midReply = [
+    "REQUEST_CHANGES",
+    "总体摘要：发现 1 处真实缺陷。",
+    "背景分析段落。".repeat(1_500),
+    "- blocking: server/store.ts:88 并发写入丢数据",
+  ].join("\n");
+  assert.ok(midReply.length > 10_000 && midReply.length <= 14_000);
+  const inlineRes = formatSubagentDeliverySummary({
+    agentId: "rev-mid-1",
+    turnKey: "turn-98",
+    rawText: midReply,
+    lang: "zh",
+    configDir: tmp,
+  });
+  assert.equal(inlineRes.reportPath, undefined);
+  assert.equal(inlineRes.summary, midReply);
+  assert.equal(inlineRes.verdict, "REQUEST_CHANGES");
+  assert.equal(inlineRes.hasBlockingItems, true);
+
+  // 2. Oversized report (> 14,000 chars) writes full file and returns Thin Manifest
+  const longNoise = "背景分析段落。".repeat(2_200); // > 14,000 chars
   const fullReply = [
     "REQUEST_CHANGES",
     "总体摘要：发现 2 处真实缺陷。",
@@ -2358,10 +2388,17 @@ test("formatSubagentDeliverySummary never truncates blocking items and persists 
   assert.equal(res.verdict, "REQUEST_CHANGES");
   assert.equal(res.hasBlockingItems, true);
   assert.ok(res.reportPath && existsSync(res.reportPath));
+  assert.match(res.summary, /\[Report Manifest\]/);
+  assert.match(res.summary, /Verdict: REQUEST_CHANGES \| Blocking: 2/);
+  assert.match(res.summary, /\[Blocking Index \(2\)\]/);
   assert.match(res.summary, /server\/store\.ts:88 并发写入丢数据/);
   assert.match(res.summary, /server\/api\.ts:142 未校验空数组导致崩溃/);
   assert.match(res.summary, /npm test 通过 44\/44/);
   assert.ok(res.summary.includes(res.reportPath));
+  assert.ok(
+    res.summary.length < 2_000,
+    `Thin manifest should stay compact, got ${res.summary.length} chars`,
+  );
   assert.equal(readFileSync(res.reportPath, "utf8").trim(), fullReply);
 });
 
@@ -2395,7 +2432,7 @@ test("detectReplyVerdict supports reasoning-first final Verdict lines, standalon
 
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-tail-verdict-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
-  const longBody = "Detailed review analysis paragraph. ".repeat(140); // > 4,000 chars
+  const longBody = "Detailed review analysis paragraph. ".repeat(420); // > 14,000 chars
   const tailReply = [
     longBody,
     "- blocking: server/store.ts:44 lost write on retry",
@@ -2410,8 +2447,12 @@ test("detectReplyVerdict supports reasoning-first final Verdict lines, standalon
   });
   assert.equal(formatted.verdict, "REQUEST_CHANGES");
   assert.equal(formatted.hasBlockingItems, true);
-  assert.match(formatted.summary, /\[Verdict\]\nVerdict: REQUEST_CHANGES/);
+  assert.match(
+    formatted.summary,
+    /\[Verdict\]\nVerdict: REQUEST_CHANGES \| Blocking: 1/,
+  );
   assert.match(formatted.summary, /server\/store\.ts:44 lost write on retry/);
+  assert.ok(formatted.summary.length < 2_000);
 });
 
 test("extractBlockingLines captures sectioned and heading-prefixed blockers cleanly without false positives on APPROVE or code fences", () => {
@@ -5363,13 +5404,14 @@ test("parallel batch default wait timeout is 30 minutes and 1-item timeout flush
   assert.match(env.sentMessages[0].text, /rev-slow/);
 });
 
-test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full blocking bodies, trim mid-block lead stubs, and keep verification highlights clean", (t) => {
+test("extractBlockingBlocks and formatSubagentDeliverySummary emit a compact Thin Manifest with exact line-numbered TOC, concise blocking index, and zero body duplication", (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-deliv-blocks-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
   const introPad =
-    "已对照仓库源码、测试夹具与运行文档完成独立全范围核查。".repeat(4);
-  const pad = "细节背景说明与源码核查记录。".repeat(260);
+    "已对照仓库源码、测试夹具与运行文档完成独立全范围核查。".repeat(2);
+  const uniqueBodyFiller =
+    "UNIQUE_BODY_DETAIL_SENTINEL_DO_NOT_DUPLICATE_INLINE。".repeat(320);
   const report = [
     "# 独立方案评审结论",
     "",
@@ -5383,7 +5425,7 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full bloc
     "",
     "**位置**：`src/risk/budget.rs:42-88`",
     "",
-    pad,
+    uniqueBodyFiller,
     "",
     "### B2. 双协议切换导致孤儿挂单",
     "",
@@ -5419,6 +5461,26 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full bloc
   assert.match(blocks[1].content, /src\/venue\/pf\.rs:110-165/);
   assert.match(blocks[1].content, /assert!\(order\.is_settled\(\)\);/);
   assert.match(blocks[2].content, /src\/discovery\.rs:607-633/);
+  assert.equal(blocks[0].startLine, 9);
+  assert.equal(blocks[1].startLine, 15);
+  assert.equal(blocks[2].startLine, 27);
+
+  // Verify exact 1-indexed Markdown TOC line numbers against the actual saved file lines
+  const toc = extractMarkdownToc(report);
+  const reportLines = report.split("\n");
+  assert.ok(
+    !toc.some((e) => e.heading.includes("inside fence")),
+    "headings inside fenced code blocks must be ignored",
+  );
+  const sec1 = toc.find((e) => e.heading === "一、阻塞性问题")!;
+  const sec2 = toc.find((e) => e.heading === "二、非阻塞建议")!;
+  const sec3 = toc.find((e) => e.heading === "三、独立验证结果")!;
+  assert.equal(reportLines[sec1.startLine - 1], "## 一、阻塞性问题");
+  assert.equal(reportLines[sec2.startLine - 1], "## 二、非阻塞建议");
+  assert.equal(reportLines[sec3.startLine - 1], "## 三、独立验证结果");
+  assert.equal(sec1.endLine, 31);
+  assert.equal(sec2.endLine, 36);
+  assert.equal(sec3.endLine, reportLines.length);
 
   const formatted = formatSubagentDeliverySummary({
     agentId: "rev-block-full",
@@ -5428,33 +5490,64 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full bloc
   });
   assert.equal(formatted.verdict, "REQUEST_CHANGES");
   assert.equal(formatted.hasBlockingItems, true);
+  assert.ok(formatted.reportPath && existsSync(formatted.reportPath));
+  assert.ok(
+    formatted.summary.length < 2_000,
+    `Thin manifest should stay compact (~1.5k-2k chars), got ${formatted.summary.length}`,
+  );
+  assert.match(formatted.summary, /\[Report Manifest\]/);
   assert.match(
     formatted.summary,
-    /\[All Blocking Items \(Preserved in Full\)\]/,
+    /\[Verdict\]\nVerdict: REQUEST_CHANGES \| Blocking: 3/,
   );
-  // Full body of B2 and B3 (not just headings!) preserved inline
-  assert.match(formatted.summary, /src\/venue\/pf\.rs:110-165/);
-  assert.match(formatted.summary, /assert!\(order\.is_settled\(\)\);/);
-  assert.match(formatted.summary, /src\/discovery\.rs:607-633/);
-  assert.match(formatted.summary, /80c 报价将直接反向亏损/);
+  assert.match(formatted.summary, /\[Blocking Index \(3\)\]/);
+  // Concise blocking index preserves title + location + line anchors without dumping huge bodies
+  assert.match(
+    formatted.summary,
+    /B1\. 资金硬上限存在绕过路径.*src\/risk\/budget\.rs:42-88/,
+  );
+  assert.match(
+    formatted.summary,
+    /B2\. 双协议切换导致孤儿挂单.*src\/venue\/pf\.rs:110-165/,
+  );
+  assert.match(
+    formatted.summary,
+    /B3\. 跨所赔付极性未校验.*src\/discovery\.rs:607-633/,
+  );
+  // Zero body duplication: huge body filler and code fence snippet stay on disk, not dumped inline
+  assert.ok(
+    !formatted.summary.includes(
+      "UNIQUE_BODY_DETAIL_SENTINEL_DO_NOT_DUPLICATE_INLINE。".repeat(4),
+    ),
+    "huge filler body must not be dumped inline",
+  );
+  assert.doesNotMatch(formatted.summary, /assert!\(order\.is_settled\(\)\);/);
+  // Exact line-numbered TOC included inline
+  assert.match(formatted.summary, /\[Sections \(TOC\)\]/);
+  assert.match(formatted.summary, /- ## 一、阻塞性问题 \(L7-L31\)/);
+  assert.match(formatted.summary, /- ## 二、非阻塞建议 \(L33-L36\)/);
+  assert.match(
+    formatted.summary,
+    new RegExp(`- ## 三、独立验证结果 \\(L38-L${reportLines.length}\\)`),
+  );
   // Non-blocking advice mentioning "测试" must NOT leak into Verification Highlights
   assert.doesNotMatch(formatted.summary, /建议增加边界单测/);
   // Real verification command/result IS kept
   assert.match(formatted.summary, /\[Verification Highlights\]/);
   assert.match(formatted.summary, /npm run test:unit.*42\/42/);
 
-  // Oversized blocking content switches heading honestly to Partial while keeping later headings
+  // Oversized report with many blockers stays compact while still indexing every single blocker
   const hugeReport = [
     "# Review",
     "",
     "## Blocking",
     ...Array.from(
-      { length: 6 },
+      { length: 8 },
       (_, idx) =>
         `### B${idx + 1}. Blocker ${idx + 1}\n\n${"Detailed failure evidence ".repeat(90)}`,
     ),
     "",
-    "Verdict: REQUEST_CHANGES | Blocking: 6",
+    "Verdict: REQUEST_CHANGES | Blocking: 8",
   ].join("\n");
   const hugeFormatted = formatSubagentDeliverySummary({
     agentId: "rev-block-huge",
@@ -5462,11 +5555,13 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary preserve full bloc
     rawText: hugeReport,
     configDir: dir,
   });
-  assert.match(
-    hugeFormatted.summary,
-    /\[All Blocking Items \(Partial — read full report file for remaining details\)\]/,
+  assert.match(hugeFormatted.summary, /\[Blocking Index \(8\)\]/);
+  assert.match(hugeFormatted.summary, /B1\. Blocker 1/);
+  assert.match(hugeFormatted.summary, /B8\. Blocker 8/);
+  assert.ok(
+    hugeFormatted.summary.length < 2_200,
+    `Even 8-blocker manifest should remain compact, got ${hugeFormatted.summary.length}`,
   );
-  assert.match(hugeFormatted.summary, /### B6\. Blocker 6/);
 });
 
 test("bridged subagent results use steer for Antigravity coordinators and queue for non-Antigravity coordinators", async (t) => {
@@ -5664,4 +5759,2927 @@ test("result hints only request a shared snapshot for missing list entries", asy
     "failover and callback share one refresh when the list omits the subagent",
   );
   assert.equal(env.sentMessages.length, 4);
+});
+
+test("Assignment Quiescence suppresses stale async-question Turn 0 across single, parallel, answer allow/deny, and UI answer flows", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-25T10:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    parallelWaitTimeoutMs: 30 * 60_000,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-q", {
+    id: "coord-q",
+    workspaceId: "wks_q",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Production rollout",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // 1. Single subagent raises Codex async question -> Turn 0 ends with pending question -> MUST NOT deliver
+  env.agents.set("ops-async", {
+    id: "ops-async",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (prod)",
+    status: "idle",
+    pendingPermissions: [
+      {
+        id: "q-async-1",
+        kind: "question",
+        name: "request_user_input_async",
+      },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("ops-async", [
+    {
+      turnId: "ops-t0",
+      item: {
+        type: "assistant_message",
+        text: "BLOCKED: waiting on confirmation question.",
+      },
+    },
+  ]);
+
+  const opsHookAgent = {
+    id: "ops-async",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (prod)",
+    background: false,
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+
+  await manager.onTurnEnded(
+    {
+      agent: opsHookAgent,
+      turnId: "ops-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    0,
+    "Turn 0 with pending async question must not be delivered",
+  );
+
+  // 2. Question answered -> Turn 1 is already running when a delayed Turn 0 callback arrives -> still suppressed!
+  env.agents.get("ops-async")!.pendingPermissions = [];
+  env.agents.get("ops-async")!.status = "running";
+  env.agents.get("ops-async")!.activeTurn = { turnId: "ops-t1" };
+  await manager.onTurnEnded(
+    {
+      agent: opsHookAgent,
+      turnId: "ops-t0-late",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    0,
+    "Turn 0 superseded by active Turn 1 must not be delivered",
+  );
+
+  // 3. Turn 1 finishes cleanly -> real result delivered!
+  env.agents.get("ops-async")!.status = "idle";
+  env.agents.get("ops-async")!.activeTurn = null;
+  env.timelines.set("ops-async", [
+    {
+      turnId: "ops-t1",
+      item: {
+        type: "assistant_message",
+        text: "Deployment verified healthy: all containers running.",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: opsHookAgent,
+      turnId: "ops-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /Deployment verified healthy/);
+  assert.doesNotMatch(env.sentMessages[0].text, /waiting on confirmation/);
+
+  // 4. Parallel group: sub-a buffers stale Turn 0, then user UI answer restarts sub-a Turn 1,
+  //    then sub-b finishes -> flushBufferedBatchLocked MUST evict sub-a's stale Turn 0 and keep waiting for sub-a Turn 1!
+  env.agents.set("rev-a", {
+    id: "rev-a",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "rev-grp-1",
+    },
+  });
+  env.agents.set("rev-b", {
+    id: "rev-b",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "rev-grp-1",
+    },
+  });
+  env.timelines.set("rev-a", [
+    {
+      turnId: "rev-a-t0",
+      item: {
+        type: "assistant_message",
+        text: "STALE_TURN_0_RESULT_SHOULD_BE_EVICTED",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "rev-a-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "rev-a Turn 0 buffered while rev-b runs",
+  );
+
+  // User answers question on rev-a via UI -> rev-a starts Turn 1!
+  manager.onTurnStarted("rev-a");
+  env.agents.get("rev-a")!.status = "running";
+  env.agents.get("rev-a")!.activeTurn = { turnId: "rev-a-t1" };
+
+  // Now rev-b finishes cleanly -> rev-a stale Turn 0 evicted, rev-b stays buffered waiting for rev-a Turn 1!
+  env.agents.get("rev-b")!.status = "idle";
+  env.timelines.set("rev-b", [
+    {
+      turnId: "rev-b-t0",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-b",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "rev-b-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "rev-b must keep waiting after evicting rev-a's obsolete Turn 0",
+  );
+
+  // Now rev-a Turn 1 completes -> both rev-b and rev-a Turn 1 flush together with ZERO stale Turn 0!
+  env.agents.get("rev-a")!.status = "idle";
+  env.agents.get("rev-a")!.activeTurn = null;
+  env.timelines.set("rev-a", [
+    {
+      turnId: "rev-a-t1",
+      item: {
+        type: "assistant_message",
+        text: "FRESH_TURN_1_APPROVE\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "rev-a-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.sentMessages[1].text, /\[Team Parallel Results\]/);
+  assert.match(env.sentMessages[1].text, /FRESH_TURN_1_APPROVE/);
+  assert.doesNotMatch(
+    env.sentMessages[1].text,
+    /STALE_TURN_0_RESULT_SHOULD_BE_EVICTED/,
+  );
+
+  // 5. Parallel group with `paseo_team_answer` deny (async question dismissed without new turn):
+  //    waiting sibling MUST flush cleanly instead of hanging until timeout!
+  env.agents.set("dev-deny-a", {
+    id: "dev-deny-a",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer A",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "dev-deny-grp",
+    },
+  });
+  env.agents.set("dev-deny-b", {
+    id: "dev-deny-b",
+    workspaceId: "wks_q",
+    parentAgentId: "coord-q",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Developer B",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-q",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "dev-deny-grp",
+    },
+  });
+  env.timelines.set("dev-deny-b", [
+    {
+      turnId: "dev-deny-b-t0",
+      item: { type: "assistant_message", text: "Module B finished." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-deny-b",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Developer B",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "dev-deny-b-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    2,
+    "dev-deny-b buffered waiting on dev-deny-a",
+  );
+
+  // dev-deny-a raises async question and Turn 0 ends (suppressed), then coordinator denies question
+  env.agents.get("dev-deny-a")!.status = "idle";
+  env.agents.get("dev-deny-a")!.pendingPermissions = [
+    { id: "q-deny-1", kind: "question", name: "request_user_input_async" },
+  ];
+  env.timelines.set("dev-deny-a", [
+    {
+      turnId: "dev-deny-a-t0",
+      item: { type: "assistant_message", text: "BLOCKED waiting on q-deny-1" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-deny-a",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer A",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "dev-deny-a-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+
+  // Question dismissed -> dev-deny-a stays idle with no pending permissions ->
+  // deferred Turn 0 joins dev-deny-b and flushes cleanly in one parallel batch!
+  env.agents.get("dev-deny-a")!.pendingPermissions = [];
+  await manager.onSubagentQuestionResolvedLocked({
+    paseo: env.paseo,
+    coordinatorId: "coord-q",
+    subagentId: "dev-deny-a",
+    behavior: "deny",
+    subagentSnapshot: { status: "idle", pendingPermissions: [] },
+  });
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(env.sentMessages[2].text, /\[Team Parallel Results\]/);
+  assert.match(env.sentMessages[2].text, /Module B finished/);
+  assert.match(env.sentMessages[2].text, /BLOCKED waiting on q-deny-1/);
+
+  // Idempotent duplicate permission.after fire produces ZERO extra messages
+  await manager.onPermissionResolved(
+    {
+      agent: {
+        id: "dev-deny-a",
+        workspaceId: "wks_q",
+        parentAgentId: "coord-q",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer A",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      requestId: "q-deny-1",
+      resolution: { behavior: "deny" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+});
+
+test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL APPROVED, lock-entry seq catches overtaken turns, and pendingDeliveries strips restarted members", async (t) => {
+  const env = createFailoverEnv(t);
+  let nowMs = Date.parse("2026-12-26T01:00:00.000Z");
+  const manager = new CoordinatorFailoverManager({
+    now: () => nowMs,
+    parallelWaitTimeoutMs: 50,
+    deliveryRetryBaseMs: 20,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-r2", {
+    id: "coord-r2",
+    workspaceId: "wks_r2",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "R2 Audit",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // --- B1: Single subagent UI deny delivers staged Turn 0 instead of dropping forever ---
+  env.agents.set("solo-deny", {
+    id: "solo-deny",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (solo)",
+    status: "idle",
+    pendingPermissions: [
+      { id: "q-ui-1", kind: "question", name: "request_user_input_async" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("solo-deny", [
+    {
+      turnId: "solo-t0",
+      item: {
+        type: "assistant_message",
+        text: "Turn 0 findings before question.",
+      },
+    },
+  ]);
+  const soloHookAgent = {
+    id: "solo-deny",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (solo)",
+    background: false,
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  await manager.onTurnEnded(
+    { agent: soloHookAgent, turnId: "solo-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0, "staged while question pending");
+
+  // User clicks Deny in UI -> permission card disappears, agent stays idle -> permission.after delivers Turn 0!
+  env.agents.get("solo-deny")!.pendingPermissions = [];
+  await manager.onPermissionResolved(
+    {
+      agent: soloHookAgent,
+      requestId: "q-ui-1",
+      resolution: { behavior: "deny" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /Turn 0 findings before question/);
+
+  // --- B2: Idle peer with pending question counts as incomplete (no premature ALL APPROVED) ---
+  env.agents.set("rev-q-wait", {
+    id: "rev-q-wait",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    pendingPermissions: [
+      { id: "q-rev-1", kind: "question", name: "request_user_input_async" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "rev-b2",
+    },
+  });
+  env.agents.set("rev-ok-done", {
+    id: "rev-ok-done",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "rev-b2",
+    },
+  });
+  env.timelines.set("rev-ok-done", [
+    {
+      turnId: "rev-ok-t0",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-ok-done",
+        workspaceId: "wks_r2",
+        parentAgentId: "coord-r2",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "rev-ok-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "rev-ok-done must hold while rev-q-wait has pending question",
+  );
+
+  // Even after timeout flush, rev-q-wait is reported still in progress and ALL APPROVED is forbidden!
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(env.sentMessages.length, 2);
+  assert.doesNotMatch(env.sentMessages[1].text, /ALL APPROVED/);
+  assert.doesNotMatch(
+    env.sentMessages[1].text,
+    /All reviewers for this round have reported/,
+  );
+  assert.match(env.sentMessages[1].text, /`rev-q-wait`/);
+  env.agents.get("rev-q-wait")!.pendingPermissions = [];
+
+  // --- B3: Stale Turn 0 waiting on tree lock is rejected when Turn 1 already started & completed ---
+  env.agents.set("sub-race", {
+    id: "sub-race",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (race)",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+      [TEAM_GROUP_LABEL_KEY]: "solo-race",
+    },
+  });
+  const raceAgent = {
+    id: "sub-race",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (race)",
+    background: false,
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  let releaseLock!: () => void;
+  const lockBlocker = manager.runInCoordinatorLock(
+    env.paseo,
+    { id: "coord-r2" },
+    () =>
+      new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      }),
+  );
+  // Wait a microtask so lockBlocker actually holds treeLock
+  await new Promise((r) => setTimeout(r, 5));
+
+  manager.onTurnStarted("sub-race", "race-t0");
+  env.timelines.set("sub-race", [
+    {
+      turnId: "race-t0",
+      item: { type: "assistant_message", text: "STALE_RACE_T0" },
+    },
+    {
+      turnId: "race-t1",
+      item: { type: "assistant_message", text: "FRESH_RACE_T1" },
+    },
+  ]);
+  const t0Promise = manager.onTurnEnded(
+    { agent: raceAgent, turnId: "race-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  // While t0 is blocked waiting for treeLock, Turn 1 starts & ends!
+  manager.onTurnStarted("sub-race", "race-t1");
+  const t1Promise = manager.onTurnEnded(
+    { agent: raceAgent, turnId: "race-t1", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  releaseLock();
+  await Promise.all([lockBlocker, t0Promise, t1Promise]);
+
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(env.sentMessages[2].text, /FRESH_RACE_T1/);
+  assert.doesNotMatch(env.sentMessages[2].text, /STALE_RACE_T0/);
+
+  // --- B4: pendingDeliveries strips restarted member and rebuilds prompt on retry ---
+  let failCoordSend = true;
+  const basePaseoB4 = env.paseo as unknown as {
+    agents: {
+      ref(id: string): {
+        send(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+      };
+    };
+  };
+  const flakyPaseo = {
+    ...basePaseoB4,
+    agents: {
+      ...basePaseoB4.agents,
+      ref(id: string) {
+        const inner = basePaseoB4.agents.ref(id);
+        return {
+          ...inner,
+          async send(text: string, opts?: Record<string, unknown>) {
+            if (id === "coord-r2" && failCoordSend) {
+              throw new Error("transient daemon disconnect");
+            }
+            return inner.send(text, opts);
+          },
+        };
+      },
+    },
+  } as never;
+  env.agents.set("b4-a", {
+    id: "b4-a",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "b4-grp",
+    },
+  });
+  env.agents.set("b4-b", {
+    id: "b4-b",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "b4-grp",
+    },
+  });
+  env.timelines.set("b4-a", [
+    {
+      turnId: "b4a-t0",
+      item: { type: "assistant_message", text: "B4_A_STALE_T0" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "b4-a",
+        workspaceId: "wks_r2",
+        parentAgentId: "coord-r2",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "b4a-t0",
+      outcome: { kind: "completed" },
+    },
+    flakyPaseo as never,
+  );
+  env.agents.get("b4-b")!.status = "idle";
+  env.timelines.set("b4-b", [
+    {
+      turnId: "b4b-t0",
+      item: { type: "assistant_message", text: "B4_B_VALID_T0" },
+    },
+  ]);
+  // Merge flush tries to deliver [b4-a, b4-b], fails transiently -> queued in pendingDeliveries!
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "b4-b",
+        workspaceId: "wks_r2",
+        parentAgentId: "coord-r2",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "b4b-t0",
+      outcome: { kind: "completed" },
+    },
+    flakyPaseo as never,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    3,
+    "delivery failed and queued for retry",
+  );
+
+  // Before retry executes, b4-a starts Turn 1!
+  // Under Invariant A-5 Step 3, because b4-a is now a healthy running peer in
+  // the same `complete` group, b4-b is returned to bufferedBatches instead of
+  // flushing prematurely; once b4-a finishes Turn 1, BOTH arrive together with
+  // ZERO stale B4_A_STALE_T0!
+  manager.onTurnStarted("b4-a", "b4a-t1");
+  env.agents.get("b4-a")!.status = "running";
+  failCoordSend = false;
+  await manager.flushPendingDeliveries(flakyPaseo as never);
+  assert.equal(
+    env.sentMessages.length,
+    3,
+    "b4-b returns to bufferedBatches to wait for b4-a Turn 1",
+  );
+
+  env.agents.get("b4-a")!.status = "idle";
+  env.timelines.set("b4-a", [
+    {
+      turnId: "b4a-t1",
+      item: { type: "assistant_message", text: "B4_A_FRESH_T1" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "b4-a",
+        workspaceId: "wks_r2",
+        parentAgentId: "coord-r2",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "b4a-t1",
+      outcome: { kind: "completed" },
+    },
+    flakyPaseo as never,
+  );
+  assert.equal(env.sentMessages.length, 4);
+  assert.match(env.sentMessages[3].text, /B4_B_VALID_T0/);
+  assert.match(env.sentMessages[3].text, /B4_A_FRESH_T1/);
+  assert.doesNotMatch(env.sentMessages[3].text, /B4_A_STALE_T0/);
+
+  // Also verify pre-eviction via tracked question `allow` rebuilds rec.prompt before retry!
+  failCoordSend = true;
+  env.agents.set("b4-c", {
+    id: "b4-c",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "b4-grp-2",
+    },
+  });
+  env.agents.set("b4-d", {
+    id: "b4-d",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-r2",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "b4-grp-2",
+    },
+  });
+  env.timelines.set("b4-c", [
+    {
+      turnId: "b4c-t0",
+      item: { type: "assistant_message", text: "B4_C_EVICTED_ON_ALLOW" },
+    },
+  ]);
+  const b4cAgent = {
+    id: "b4-c",
+    workspaceId: "wks_r2",
+    parentAgentId: "coord-r2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    background: false,
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  await manager.onTurnEnded(
+    { agent: b4cAgent, turnId: "b4c-t0", outcome: { kind: "completed" } },
+    flakyPaseo as never,
+  );
+  env.agents.get("b4-d")!.status = "idle";
+  env.timelines.set("b4-d", [
+    {
+      turnId: "b4d-t0",
+      item: { type: "assistant_message", text: "B4_D_SURVIVOR" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "b4-d",
+        workspaceId: "wks_r2",
+        parentAgentId: "coord-r2",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "b4d-t0",
+      outcome: { kind: "completed" },
+    },
+    flakyPaseo as never,
+  );
+  assert.equal(env.sentMessages.length, 4);
+
+  // Tracked interactive question allow evicts b4-c from pendingDeliveries before retry runs
+  manager.trackInteractivePermission({
+    agentId: "b4-c",
+    requestId: "q-b4c",
+    kind: "question",
+  });
+  await manager.onPermissionResolved(
+    {
+      agent: b4cAgent,
+      requestId: "q-b4c",
+      resolution: { behavior: "allow" },
+    },
+    flakyPaseo as never,
+  );
+  failCoordSend = false;
+  await manager.flushPendingDeliveries(flakyPaseo as never);
+  assert.equal(env.sentMessages.length, 5);
+  assert.match(env.sentMessages[4].text, /B4_D_SURVIVOR/);
+  assert.doesNotMatch(env.sentMessages[4].text, /B4_C_EVICTED_ON_ALLOW/);
+});
+
+test("B7/B8/A1/A2/A3: disk-save failure delivers full text, 120-blocker index stays capped, redaction is ReDoS-safe, snapshot title fallback works, and LRU refreshes on same hash", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-r2-extras-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // --- B7: saveFullSubagentReport failure falls back to full redacted inline text ---
+  const blockingFileAsConfigDir = path.join(dir, "not-a-directory");
+  // Create a regular file at configDir so mkdirSync(reportsDir) fails cleanly
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(blockingFileAsConfigDir, "occupied");
+  const longText = `Detailed findings with Bearer eyJhbGciOiJIUzI1NiJ9.secret99999999\n${"Important detail line.\n".repeat(750)}`;
+  assert.ok(longText.length > 14_000);
+  const saveFailRes = formatSubagentDeliverySummary({
+    agentId: "dev-fail-save",
+    turnKey: "t-save-fail",
+    rawText: longText,
+    configDir: blockingFileAsConfigDir,
+  });
+  assert.equal(saveFailRes.reportPath, undefined);
+  assert.match(saveFailRes.summary, /^\[Report Save Failed\]/);
+  assert.ok(
+    saveFailRes.summary.length > 14_000,
+    "full reply must be preserved inline when disk save fails",
+  );
+  assert.doesNotMatch(saveFailRes.summary, /secret99999999/);
+
+  // --- A1: 120 blocking items stay hard-capped inside compact Thin Manifest ---
+  const manyBlockers = [
+    "# Massive Audit",
+    "",
+    "## Blocking",
+    ...Array.from(
+      { length: 120 },
+      (_, i) =>
+        `- blocking: src/mod-${i}.ts:${i + 10} defect description number ${i} causing state mismatch`,
+    ),
+    "",
+    "Long appendix. ".repeat(1_200),
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 120",
+  ].join("\n");
+  const capped = formatSubagentDeliverySummary({
+    agentId: "rev-120",
+    turnKey: "t-120",
+    rawText: manyBlockers,
+    configDir: dir,
+  });
+  assert.ok(capped.reportPath && existsSync(capped.reportPath));
+  assert.match(capped.summary, /\[Blocking Index \(120\)\]/);
+  assert.match(capped.summary, /\+\d+ more blocking items; read full report/);
+  assert.ok(
+    capped.summary.length < 2_200,
+    `120-blocker Thin Manifest must stay hard-capped, got ${capped.summary.length}`,
+  );
+
+  // --- B8: dual-channel redaction + ReDoS linear-time guarantee ---
+  const dirtyCmd = [
+    "export db_password=lowerpass123; mycli --token tok_space_1 --api-key \"quoted_key_2\" --password 'single_pw_3'",
+    "sshpass -p ssh_secret_4 ssh ops@host",
+    "curl -u alice:curl_pass_5 https://host/api",
+    '{"password":"json_pw_6","token":"json_tok_7","apiKey":"json_ak_8","secret":"json_sec_9"}',
+    "redis://:empty_user_redis_pw_10@127.0.0.1:6379/0",
+  ].join("\n");
+  // Channel 2 redacts every CLI/env/JSON/URL secret
+  const scrubbedCmd = redactPermissionCommand(dirtyCmd);
+  for (const leaked of [
+    "lowerpass123",
+    "tok_space_1",
+    "quoted_key_2",
+    "single_pw_3",
+    "ssh_secret_4",
+    "curl_pass_5",
+    "json_pw_6",
+    "json_tok_7",
+    "json_ak_8",
+    "json_sec_9",
+    "empty_user_redis_pw_10",
+  ]) {
+    assert.ok(
+      !scrubbedCmd.includes(leaked),
+      `expected Channel 2 to redact secret ${leaked}`,
+    );
+  }
+  assert.match(scrubbedCmd, /redis:\/\/:\[REDACTED\]@127\.0\.0\.1:6379\/0/);
+  // Channel 1 redacts empty-user URLs and ALL-UPPERCASE .env assignments without corrupting code
+  assert.match(
+    redactSensitiveText("redis://:empty_user_redis_pw_10@127.0.0.1:6379/0"),
+    /redis:\/\/:\[REDACTED\]@127\.0\.0\.1:6379\/0/,
+  );
+
+  const t0 = performance.now();
+  redactSensitiveText("a".repeat(100_000));
+  redactSensitiveText("a://".repeat(25_000));
+  redactPermissionCommand("a".repeat(50_000));
+  const elapsedMs = performance.now() - t0;
+  assert.ok(
+    elapsedMs < 150,
+    `redaction must run in linear time without ReDoS, took ${elapsedMs.toFixed(1)}ms`,
+  );
+
+  // --- A3: DeliveryOutboxStore refreshes LRU order on same-hash setLastSeenRoster ---
+  let fakeNow = Date.parse("2026-12-26T00:00:00.000Z");
+  const outbox = new DeliveryOutboxStore({
+    configDir: path.join(dir, "lru"),
+    now: () => fakeNow,
+  });
+  const baseRoles = {
+    developer: "codex/dev",
+    devops: "codex/dev",
+    expert: "claude/exp",
+    planReviewers: ["claude/rev"],
+    codeReviewers: ["claude/rev"],
+  };
+  outbox.setLastSeenRoster("coord-active", {
+    hash: "h-active",
+    teamName: "Standard",
+    roles: baseRoles,
+    updatedAt: new Date(fakeNow).toISOString(),
+  });
+  for (let i = 0; i < 199; i += 1) {
+    fakeNow += 1_000;
+    outbox.setLastSeenRoster(`coord-other-${i}`, {
+      hash: `h-${i}`,
+      teamName: "Standard",
+      roles: baseRoles,
+      updatedAt: new Date(fakeNow).toISOString(),
+    });
+  }
+  // Touch coord-active with SAME hash -> refreshes its LRU position & updatedAt
+  fakeNow += 5_000;
+  const refreshedIso = new Date(fakeNow).toISOString();
+  outbox.setLastSeenRoster("coord-active", {
+    hash: "h-active",
+    teamName: "Standard",
+    roles: baseRoles,
+    updatedAt: refreshedIso,
+  });
+  // Insert 5 more coordinators -> evicts coord-other-0..4, NOT coord-active!
+  for (let i = 200; i < 205; i += 1) {
+    fakeNow += 1_000;
+    outbox.setLastSeenRoster(`coord-other-${i}`, {
+      hash: `h-${i}`,
+      teamName: "Standard",
+      roles: baseRoles,
+      updatedAt: new Date(fakeNow).toISOString(),
+    });
+  }
+  assert.equal(
+    outbox.getLastSeenRoster("coord-active")?.updatedAt,
+    refreshedIso,
+  );
+  assert.equal(outbox.getLastSeenRoster("coord-other-0"), undefined);
+
+  // --- A2: Empty title in BOTH event.agent.title and liveMap falls back to detail snapshot title ---
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  env.agents.set("coord-a2", {
+    id: "coord-a2",
+    workspaceId: "wks_a2",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "A2 test",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  // Listed entry has empty title, while detail refresh snapshot has full title!
+  env.agents.set("dev-a2", {
+    id: "dev-a2",
+    workspaceId: "wks_a2",
+    parentAgentId: "coord-a2",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a2",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-a2", [
+    { turnId: "a2-1", item: { type: "assistant_message", text: "Done." } },
+  ]);
+  const basePaseoA2 = env.paseo as unknown as {
+    agents: {
+      ref(id: string): {
+        refresh(): Promise<{ agent?: Record<string, unknown> } | null>;
+      };
+    };
+  };
+  const a2Paseo = {
+    ...basePaseoA2,
+    agents: {
+      ...basePaseoA2.agents,
+      ref(id: string) {
+        const inner = basePaseoA2.agents.ref(id);
+        return {
+          ...inner,
+          async refresh() {
+            const res = await inner.refresh();
+            if (id === "dev-a2" && res?.agent) {
+              return {
+                agent: { ...res.agent, title: "Developer (detail-snapshot)" },
+              };
+            }
+            return res;
+          },
+        };
+      },
+    },
+  } as never;
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-a2",
+        workspaceId: "wks_a2",
+        parentAgentId: "coord-a2",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "a2-1",
+      outcome: { kind: "completed" },
+    },
+    a2Paseo as never,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /\(developer · Developer \(detail-snapshot\)\)/,
+  );
+});
+
+test("B5: queued callback to busy coordinator stages pending roster without advancing baseline until turn ends", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  const presetA = {
+    developer: { model: "antigravity/gemini-4-neon" },
+    expert: { model: "claude/claude-opus-5-5" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "antigravity/gemini-4-neon" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "antigravity/gemini-4-neon" },
+    ],
+  };
+  const presetB = {
+    developer: { model: "codex/gpt-6.2-astra" },
+    expert: { model: "claude/claude-opus-5-5" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "codex/gpt-6.2-astra" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "codex/gpt-6.2-astra" },
+    ],
+  };
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetA",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetB },
+  });
+
+  env.agents.set("coord-busy", {
+    id: "coord-busy",
+    workspaceId: "wks_b",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Busy coord",
+    status: "running",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  manager.recordSeenRoster(
+    "coord-busy",
+    computeRosterSnapshot({ teamName: "PresetA", preset: presetA }),
+  );
+
+  // Switch default to PresetB while coord-busy is mid-turn
+  saveConfig({
+    schemaVersion: 5,
+    default: "PresetB",
+    projects: {},
+    teams: { PresetA: presetA, PresetB: presetB },
+  });
+
+  env.agents.set("dev-cb", {
+    id: "dev-cb",
+    workspaceId: "wks_b",
+    parentAgentId: "coord-busy",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-busy",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-cb", [
+    { turnId: "cb-1", item: { type: "assistant_message", text: "Done." } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-cb",
+        workspaceId: "wks_b",
+        parentAgentId: "coord-busy",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "cb-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /^\[Team Roster Updated\]/);
+  // Baseline MUST still be PresetA until coord-busy finishes its running turn!
+  assert.equal(manager.getLastSeenRoster("coord-busy")?.teamName, "PresetA");
+
+  // Once coord-busy finishes its turn, pending roster promotes to PresetB!
+  env.agents.get("coord-busy")!.status = "idle";
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "coord-busy",
+        workspaceId: "wks_b",
+        parentAgentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Busy coord",
+        background: false,
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+      turnId: "coord-t1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getLastSeenRoster("coord-busy")?.teamName, "PresetB");
+});
+
+test("parallel batch delivery uses 9,000-char member threshold while standalone uses 14,000-char threshold", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-bi", {
+    id: "coord-bi",
+    workspaceId: "wks_bi",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Bimodal test",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // 10,500-char reply: <= 14,000 (standalone inline), > 9,000 (parallel Thin Manifest)
+  const mediumBody = [
+    "# 详细审查报告",
+    "",
+    "核心结论：整体逻辑正确。",
+    "",
+    "## 一、代码分析",
+    "分析说明。".repeat(2_080),
+    "",
+    "Verdict: APPROVE | Blocking: 0",
+  ].join("\n");
+  assert.ok(mediumBody.length > 9_000 && mediumBody.length < 14_000);
+
+  // 1. Standalone reviewer -> full verbatim inline (NO Report Manifest!)
+  env.agents.set("rev-solo", {
+    id: "rev-solo",
+    workspaceId: "wks_bi",
+    parentAgentId: "coord-bi",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-bi",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "solo-grp",
+    },
+  });
+  env.timelines.set("rev-solo", [
+    { turnId: "solo-1", item: { type: "assistant_message", text: mediumBody } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-solo",
+        workspaceId: "wks_bi",
+        parentAgentId: "coord-bi",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "solo-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.doesNotMatch(env.sentMessages[0].text, /\[Report Manifest\]/);
+  assert.ok(env.sentMessages[0].text.includes(mediumBody));
+
+  // 2. Parallel 2-reviewer group -> same 10,500-char reply uses 9,000-char budget -> Thin Manifest!
+  env.agents.set("rev-p1", {
+    id: "rev-p1",
+    workspaceId: "wks_bi",
+    parentAgentId: "coord-bi",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-bi",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "par-grp",
+    },
+  });
+  env.agents.set("rev-p2", {
+    id: "rev-p2",
+    workspaceId: "wks_bi",
+    parentAgentId: "coord-bi",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-bi",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "par-grp",
+    },
+  });
+  env.timelines.set("rev-p1", [
+    { turnId: "p1-1", item: { type: "assistant_message", text: mediumBody } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-p1",
+        workspaceId: "wks_bi",
+        parentAgentId: "coord-bi",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "p1-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  env.agents.get("rev-p2")!.status = "idle";
+  env.timelines.set("rev-p2", [
+    {
+      turnId: "p2-1",
+      item: {
+        type: "assistant_message",
+        text: "Looks good.\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-p2",
+        workspaceId: "wks_bi",
+        parentAgentId: "coord-bi",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "p2-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.sentMessages[1].text, /\[Team Parallel Results\]/);
+  assert.match(env.sentMessages[1].text, /\[Report Manifest\]/);
+  assert.match(env.sentMessages[1].text, /- ## 一、代码分析 \(L5-L8\)/);
+});
+
+test("resumed subagent with empty event.agent.title falls back to liveMap title for display and role inference", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-res", {
+    id: "coord-res",
+    workspaceId: "wks_res",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Resume task",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  // Case 1: explicit role label + empty event.agent.title -> falls back to liveMap title
+  env.agents.set("dev-resumed", {
+    id: "dev-resumed",
+    workspaceId: "wks_res",
+    parentAgentId: "coord-res",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (auth-middleware)",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-res",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-resumed", [
+    {
+      turnId: "res-1",
+      item: { type: "assistant_message", text: "Auth middleware updated." },
+    },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-resumed",
+        workspaceId: "wks_res",
+        parentAgentId: "coord-res",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "res-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /\(developer · Developer \(auth-middleware\)\)/,
+  );
+  assert.doesNotMatch(env.sentMessages[0].text, /\(developer · developer\)/);
+
+  // Case 2: missing role label + empty event.agent.title -> inferTeamRole falls back to liveMap title!
+  env.agents.set("ops-resumed", {
+    id: "ops-resumed",
+    workspaceId: "wks_res",
+    parentAgentId: "coord-res",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps: Staging health check",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-res",
+    },
+  });
+  env.timelines.set("ops-resumed", [
+    {
+      turnId: "res-2",
+      item: { type: "assistant_message", text: "Staging healthy." },
+    },
+  ]);
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "ops-resumed",
+        workspaceId: "wks_res",
+        parentAgentId: "coord-res",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "res-2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(
+    env.sentMessages[1].text,
+    /\(devops · DevOps: Staging health check\)/,
+  );
+});
+
+test("Roster Hash pre-emptive callback sync prepends [Team Roster Updated] once on preset drift and respects pinned overrides", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+
+  const standardPreset = {
+    developer: { model: "antigravity/gemini-4-neon" },
+    expert: { model: "claude/claude-opus-5-5" },
+    codeReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "codex/gpt-6.2-astra" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "claude/claude-opus-5-5" },
+      { model: "codex/gpt-6.2-astra" },
+    ],
+  };
+  const astraPreset = {
+    developer: { model: "codex/gpt-6.2-astra" },
+    expert: { model: "claude/claude-opus-5-5" },
+    codeReviewers: [
+      { model: "codex/gpt-6.2-astra" },
+      { model: "antigravity/gemini-4-neon" },
+    ],
+    separatePlanReviewers: false,
+    planReviewers: [
+      { model: "codex/gpt-6.2-astra" },
+      { model: "antigravity/gemini-4-neon" },
+    ],
+  };
+
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: { Standard: standardPreset, Astra63: astraPreset },
+  });
+
+  // Unpinned coordinator follows global default; pinned coordinator locks to Standard
+  env.agents.set("coord-follow", {
+    id: "coord-follow",
+    workspaceId: "wks_r",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Follow default",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("coord-pinned", {
+    id: "coord-pinned",
+    workspaceId: "wks_r",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Pinned preset",
+    status: "idle",
+    metadata: {
+      [TEAM_ENABLED_METADATA_KEY]: true,
+      [TEAM_DIRECTIVES_METADATA_KEY]: { teamOverride: "Standard" },
+    },
+    labels: {},
+  });
+
+  const initialSnap = computeRosterSnapshot({
+    teamName: "Standard",
+    preset: standardPreset,
+  });
+  manager.recordSeenRoster("coord-follow", initialSnap);
+  manager.recordSeenRoster("coord-pinned", initialSnap);
+
+  // Switch global default from Standard -> Astra63
+  saveConfig({
+    schemaVersion: 5,
+    default: "Astra63",
+    projects: {},
+    teams: { Standard: standardPreset, Astra63: astraPreset },
+  });
+
+  // 1. Unpinned coordinator's next callback gets [Team Roster Updated] once
+  env.agents.set("dev-f", {
+    id: "dev-f",
+    workspaceId: "wks_r",
+    parentAgentId: "coord-follow",
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-follow",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-f", [
+    {
+      turnId: "df-1",
+      item: { type: "assistant_message", text: "Part 1 done." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-f",
+        workspaceId: "wks_r",
+        parentAgentId: "coord-follow",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "df-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /^\[Team Roster Updated\]/);
+  assert.match(
+    env.sentMessages[0].text,
+    /Active Preset changed: `Standard` -> `Astra63`/,
+  );
+  assert.match(env.sentMessages[0].text, /slot=2.*antigravity\/gemini-4-neon/);
+  assert.match(env.sentMessages[0].text, /\[Team Subagent Result\]/);
+
+  // 2. Subsequent callback does NOT repeat [Team Roster Updated]
+  env.timelines.set("dev-f", [
+    {
+      turnId: "df-2",
+      item: { type: "assistant_message", text: "Part 2 done." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-f",
+        workspaceId: "wks_r",
+        parentAgentId: "coord-follow",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "df-2",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.doesNotMatch(env.sentMessages[1].text, /\[Team Roster Updated\]/);
+
+  // 3. Pinned coordinator stays locked to Standard (no spurious update on global default switch)
+  env.agents.set("dev-p", {
+    id: "dev-p",
+    workspaceId: "wks_r",
+    parentAgentId: "coord-pinned",
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-pinned",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-p", [
+    {
+      turnId: "dp-1",
+      item: { type: "assistant_message", text: "Pinned done." },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-p",
+        workspaceId: "wks_r",
+        parentAgentId: "coord-pinned",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "dp-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+  assert.doesNotMatch(env.sentMessages[2].text, /\[Team Roster Updated\]/);
+});
+
+test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permission.after reconciliation), and buffered/pending turns losslessly demote on late questions", async (t) => {
+  const env = createFailoverEnv(t);
+  const cfgDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-domain-a1-"));
+  t.after(() => rmSync(cfgDir, { recursive: true, force: true }));
+
+  env.agents.set("coord-a1", {
+    id: "coord-a1",
+    workspaceId: "wks_a1",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Domain A1/A2",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // --- A1a: Persisted deferredTurn survives manager restart & delivers on UI deny ---
+  const m1 = new CoordinatorFailoverManager({ configDir: cfgDir });
+  env.agents.set("sub-a1a", {
+    id: "sub-a1a",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (restart deny)",
+    status: "idle",
+    pendingPermissions: [
+      { id: "q-a1a", kind: "question", name: "request_user_input_async" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a1",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("sub-a1a", [
+    {
+      turnId: "a1a-t0",
+      item: { type: "assistant_message", text: "A1A_PERSISTED_TURN_0" },
+    },
+  ]);
+  const subMeta = {
+    [TEAM_SUBAGENT_METADATA_KEY]: true,
+    [TEAM_DISPATCHED_METADATA_KEY]: true,
+  };
+  const a1aHook = {
+    id: "sub-a1a",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (restart deny)",
+    background: false,
+    metadata: subMeta,
+  };
+  await m1.onTurnEnded(
+    { agent: a1aHook, turnId: "a1a-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+  m1.dispose();
+
+  // New manager on same configDir simulates daemon restart / plugin reload
+  const m2 = new CoordinatorFailoverManager({ configDir: cfgDir });
+  t.after(() => m2.dispose());
+  env.agents.get("sub-a1a")!.pendingPermissions = [];
+  await m2.onPermissionResolved(
+    { agent: a1aHook, requestId: "q-a1a", resolution: { behavior: "deny" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /A1A_PERSISTED_TURN_0/);
+
+  // --- A1b: Restart misses permission.after while offline -> flushPendingDeliveries auto-reconciles ---
+  env.agents.set("sub-a1b", {
+    id: "sub-a1b",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "DevOps (missed hook)",
+    status: "idle",
+    pendingPermissions: [
+      { id: "q-a1b", kind: "question", name: "request_user_input_async" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a1",
+      [TEAM_ROLE_LABEL_KEY]: "devops",
+    },
+  });
+  env.timelines.set("sub-a1b", [
+    {
+      turnId: "a1b-t0",
+      item: { type: "assistant_message", text: "A1B_OFFLINE_RECOVERED_TURN_0" },
+    },
+  ]);
+  await m2.onTurnEnded(
+    {
+      agent: {
+        id: "sub-a1b",
+        workspaceId: "wks_a1",
+        parentAgentId: "coord-a1",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "DevOps (missed hook)",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a1b-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  m2.dispose();
+
+  // While offline, user denied q-a1b (card gone, no new turn)
+  env.agents.get("sub-a1b")!.pendingPermissions = [];
+  const m3 = new CoordinatorFailoverManager({ configDir: cfgDir });
+  t.after(() => m3.dispose());
+  await m3.flushPendingDeliveries(env.paseo);
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.sentMessages[1].text, /A1B_OFFLINE_RECOVERED_TURN_0/);
+
+  // --- A2a: Buffered parallel item demotes losslessly to deferredTurns on late question, recovers on deny ---
+  env.agents.set("rev-a2a", {
+    id: "rev-a2a",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a1",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a2a",
+    },
+  });
+  env.agents.set("rev-a2b", {
+    id: "rev-a2b",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a1",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a2a",
+    },
+  });
+  env.timelines.set("rev-a2a", [
+    {
+      turnId: "a2a-t0",
+      item: {
+        type: "assistant_message",
+        text: "A2A_DEMOTED_THEN_RECOVERED\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  const revA2aHook = {
+    id: "rev-a2a",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    background: false,
+    metadata: subMeta,
+  };
+  await m3.onTurnEnded(
+    { agent: revA2aHook, turnId: "a2a-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    2,
+    "rev-a2a buffered while rev-a2b runs",
+  );
+
+  // Late question appears on rev-a2a before rev-a2b completes
+  env.agents.get("rev-a2a")!.pendingPermissions = [
+    { id: "q-a2a-late", kind: "question", name: "request_user_input_async" },
+  ];
+  env.agents.get("rev-a2b")!.status = "idle";
+  env.timelines.set("rev-a2b", [
+    {
+      turnId: "a2b-t0",
+      item: {
+        type: "assistant_message",
+        text: "A2B_SIBLING_DONE\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await m3.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a2b",
+        workspaceId: "wks_a1",
+        parentAgentId: "coord-a1",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a2b-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  // rev-a2a demoted to deferredTurns, so rev-a2b stays buffered waiting on rev-a2a!
+  assert.equal(env.sentMessages.length, 2);
+
+  // User denies q-a2a-late with no new turn -> rev-a2a recovers and merges with rev-a2b!
+  env.agents.get("rev-a2a")!.pendingPermissions = [];
+  await m3.onPermissionResolved(
+    {
+      agent: revA2aHook,
+      requestId: "q-a2a-late",
+      resolution: { behavior: "deny" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(env.sentMessages[2].text, /A2A_DEMOTED_THEN_RECOVERED/);
+  assert.match(env.sentMessages[2].text, /A2B_SIBLING_DONE/);
+
+  // --- A2b: PendingDelivery demotes losslessly on late question, recovers on deny ---
+  let failSendA2b = true;
+  const basePaseoA2b = env.paseo as unknown as {
+    agents: {
+      ref(id: string): {
+        send(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+      };
+    };
+  };
+  const flakyA2bPaseo = {
+    ...basePaseoA2b,
+    agents: {
+      ...basePaseoA2b.agents,
+      ref(id: string) {
+        const inner = basePaseoA2b.agents.ref(id);
+        return {
+          ...inner,
+          async send(text: string, opts?: Record<string, unknown>) {
+            if (id === "coord-a1" && failSendA2b) {
+              throw new Error("coord busy transient");
+            }
+            return inner.send(text, opts);
+          },
+        };
+      },
+    },
+  } as never;
+
+  env.agents.set("solo-a2b", {
+    id: "solo-a2b",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A2b)",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-a1",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("solo-a2b", [
+    {
+      turnId: "solo-a2b-t0",
+      item: {
+        type: "assistant_message",
+        text: "A2B_PENDING_DEMOTED_RECOVERED",
+      },
+    },
+  ]);
+  const soloA2bHook = {
+    id: "solo-a2b",
+    workspaceId: "wks_a1",
+    parentAgentId: "coord-a1",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A2b)",
+    background: false,
+    metadata: subMeta,
+  };
+  await m3.onTurnEnded(
+    {
+      agent: soloA2bHook,
+      turnId: "solo-a2b-t0",
+      outcome: { kind: "completed" },
+    },
+    flakyA2bPaseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+
+  // Before retry succeeds, late question appears -> demotes to deferredTurns!
+  failSendA2b = false;
+  env.agents.get("solo-a2b")!.pendingPermissions = [
+    { id: "q-solo-a2b", kind: "question", name: "request_user_input_async" },
+  ];
+  await m3.flushPendingDeliveries(flakyA2bPaseo);
+  assert.equal(env.sentMessages.length, 3, "must demote instead of sending");
+
+  // User denies q-solo-a2b -> Turn 0 recovers and delivers!
+  env.agents.get("solo-a2b")!.pendingPermissions = [];
+  await m3.onPermissionResolved(
+    {
+      agent: soloA2bHook,
+      requestId: "q-solo-a2b",
+      resolution: { behavior: "deny" },
+    },
+    flakyA2bPaseo,
+  );
+  assert.equal(env.sentMessages.length, 4);
+  assert.match(env.sentMessages[3].text, /A2B_PENDING_DEMOTED_RECOVERED/);
+});
+
+test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool/t0, pre-failover fence blocks stale 429, pre-send gate fails closed & refreshes ALL APPROVED, and plan cards defer cleanly", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager({
+    parallelWaitTimeoutMs: 60_000,
+    deliveryRetryBaseMs: 60_000,
+  });
+  t.after(() => manager.dispose());
+
+  env.agents.set("coord-ax", {
+    id: "coord-ax",
+    workspaceId: "wks_ax",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Domain A3-A7",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  // --- A3a + A3b: Late q0 allow AND late tool approval never evict completed A1 in bufferedBatches ---
+  env.agents.set("sub-a3a", {
+    id: "sub-a3a",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a3",
+    },
+  });
+  env.agents.set("sub-a3b", {
+    id: "sub-a3b",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a3",
+    },
+  });
+  const subMeta = {
+    [TEAM_SUBAGENT_METADATA_KEY]: true,
+    [TEAM_DISPATCHED_METADATA_KEY]: true,
+  };
+  const a3aHook = {
+    id: "sub-a3a",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    background: false,
+    metadata: subMeta,
+  };
+
+  // A0 starts, tracks q0, gets answered via paseo_team_answer(allow)
+  manager.onTurnStarted("sub-a3a", "a3-t0");
+  manager.trackInteractivePermission({
+    agentId: "sub-a3a",
+    requestId: "q0-a3",
+    kind: "question",
+  });
+  await manager.onSubagentQuestionResolvedLocked({
+    paseo: env.paseo,
+    coordinatorId: "coord-ax",
+    subagentId: "sub-a3a",
+    requestId: "q0-a3",
+    behavior: "allow",
+  });
+
+  // A1 starts (epoch 2) and completes into bufferedBatches while sub-a3b runs
+  manager.onTurnStarted("sub-a3a", "a3-t1");
+  env.timelines.set("sub-a3a", [
+    {
+      turnId: "a3-t1",
+      item: {
+        type: "assistant_message",
+        text: "A3_FRESH_A1_SURVIVES\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    { agent: a3aHook, turnId: "a3-t1", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 0);
+
+  // Late native permission.after for q0 (allow) AND late ordinary tool approval arrive!
+  await manager.onPermissionResolved(
+    { agent: a3aHook, requestId: "q0-a3", resolution: { behavior: "allow" } },
+    env.paseo,
+  );
+  await manager.onPermissionResolved(
+    {
+      agent: a3aHook,
+      requestId: "tool-bash-99",
+      resolution: { behavior: "allow" },
+    },
+    env.paseo,
+  );
+
+  // --- A4: Late onTurnEnded(A, a3-t0) arrives AFTER a3-t1 is buffered -> MUST NOT evict a3-t1! ---
+  await manager.onTurnEnded(
+    { agent: a3aHook, turnId: "a3-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+
+  // Now sub-a3b finishes -> BOTH A1 and sub-a3b MUST deliver intact!
+  env.agents.get("sub-a3b")!.status = "idle";
+  env.timelines.set("sub-a3b", [
+    {
+      turnId: "a3b-t0",
+      item: {
+        type: "assistant_message",
+        text: "A3B_PEER_DONE\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "sub-a3b",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a3b-t0",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /A3_FRESH_A1_SURVIVES/);
+  assert.match(env.sentMessages[0].text, /A3B_PEER_DONE/);
+
+  // --- A5: Stale 429 failed turn arriving after Turn 1 started MUST NOT trigger failover/cooldown/wait_reset ---
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: {
+        developer: {
+          model: "codex/gpt-6.2-astra",
+          fallbacks: [{ model: "claude/claude-opus-5-5" }],
+        },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    coordinatorFailover: {
+      strategy: "handoff_then_wait",
+      fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+      maxHandoffs: 3,
+    },
+  });
+  env.agents.set("sub-a5", {
+    id: "sub-a5",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A5)",
+    status: "running",
+    activeTurn: { turnId: "a5-t1" },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  manager.onTurnStarted("sub-a5", "a5-t0");
+  manager.onTurnStarted("sub-a5", "a5-t1");
+  const createdBeforeA5 = env.createdAgents.length;
+  const sentBeforeA5 = env.sentMessages.length;
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "sub-a5",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer (A5)",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a5-t0",
+      outcome: {
+        kind: "failed",
+        error: { code: "rate_limit_exceeded", message: "HTTP 429 usage limit" },
+      },
+    },
+    env.paseo,
+  );
+  assert.equal(manager.getProviderCooldowns().size, 0, "no cooldown written");
+  assert.equal(env.createdAgents.length, createdBeforeA5, "no backup created");
+  assert.equal(manager.getRecoveryState("sub-a5"), null, "no wait_reset armed");
+  assert.equal(env.sentMessages.length, sentBeforeA5, "no waiting notice sent");
+  // Reset failover off for remaining subtests
+  saveConfig({
+    schemaVersion: 5,
+    default: "Standard",
+    projects: {},
+    teams: {
+      Standard: {
+        developer: { model: "codex/gpt-6.2-astra" },
+        expert: { model: "claude/claude-opus-5-5" },
+        codeReviewers: [{ model: "claude/claude-opus-5-5" }],
+        planReviewers: [{ model: "claude/claude-opus-5-5" }],
+      },
+    },
+    coordinatorFailover: { strategy: "off", fallbacks: [] },
+  });
+
+  // --- A6a + A6c: pendingDeliveries rebuilds prompt fresh (forbidding stale ALL APPROVED when peer C
+  //                gains a question), and fails closed when agents.list throws ---
+  let failListA6 = false;
+  let failSendA6 = true;
+  const basePaseoA6 = env.paseo as unknown as {
+    agents: {
+      list(): Promise<unknown>;
+      ref(id: string): {
+        send(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+      };
+    };
+  };
+  const a6Paseo = {
+    ...basePaseoA6,
+    agents: {
+      ...basePaseoA6.agents,
+      async list() {
+        if (failListA6) throw new Error("daemon list unavailable");
+        return basePaseoA6.agents.list();
+      },
+      ref(id: string) {
+        const inner = basePaseoA6.agents.ref(id);
+        return {
+          ...inner,
+          async send(text: string, opts?: Record<string, unknown>) {
+            if (id === "coord-ax" && failSendA6) {
+              throw new Error("transient coord send drop");
+            }
+            return inner.send(text, opts);
+          },
+        };
+      },
+    },
+  } as never;
+
+  // Clear sub-a5 running state so remainingInFlightIds is clean for A6a
+  env.agents.get("sub-a5")!.status = "idle";
+  delete env.agents.get("sub-a5")!.activeTurn;
+
+  env.agents.set("rev-a6a", {
+    id: "rev-a6a",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Code Reviewer #1",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a6",
+    },
+  });
+  env.agents.set("rev-a6b", {
+    id: "rev-a6b",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Code Reviewer #2",
+    status: "running",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a6",
+    },
+  });
+  env.timelines.set("rev-a6a", [
+    {
+      turnId: "a6a-t0",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a6a",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Code Reviewer #1",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a6a-t0",
+      outcome: { kind: "completed" },
+    },
+    a6Paseo,
+  );
+  env.agents.get("rev-a6b")!.status = "idle";
+  env.timelines.set("rev-a6b", [
+    {
+      turnId: "a6b-t0",
+      item: {
+        type: "assistant_message",
+        text: "Verdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  // Merge into pendingDeliveries (initially ALL APPROVED), fails transiently
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "rev-a6b",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Code Reviewer #2",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a6b-t0",
+      outcome: { kind: "completed" },
+    },
+    a6Paseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+
+  // A6c: When agents.list throws before retry, MUST Fail-Closed (not send!)
+  failSendA6 = false;
+  failListA6 = true;
+  await manager.flushPendingDeliveries(a6Paseo);
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "Fail-Closed when agents.list fails",
+  );
+
+  // A6a: Peer C joins same tree with pending question -> retry MUST rebuild prompt WITHOUT ALL APPROVED!
+  failListA6 = false;
+  env.agents.set("rev-a6c", {
+    id: "rev-a6c",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Code Reviewer #3",
+    status: "idle",
+    pendingPermissions: [
+      { id: "q-a6c", kind: "question", name: "request_user_input_async" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+      [TEAM_GROUP_LABEL_KEY]: "grp-a6",
+    },
+  });
+  await manager.flushPendingDeliveries(a6Paseo);
+  assert.equal(env.sentMessages.length, 2);
+  assert.doesNotMatch(env.sentMessages[1].text, /ALL APPROVED/);
+  assert.match(
+    env.sentMessages[1].text,
+    /Other subagents still running:.*`rev-a6c`/,
+  );
+  env.agents.get("rev-a6c")!.pendingPermissions = [];
+
+  // --- A6b: Question arrives DURING timeline.refetch -> MUST NOT use pre-refetch liveMap to send! ---
+  env.agents.set("sub-a6b", {
+    id: "sub-a6b",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A6b refetch race)",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  const basePaseoRefetch = env.paseo as unknown as {
+    agents: {
+      ref(id: string): {
+        timeline: { refetch(opts?: Record<string, unknown>): Promise<unknown> };
+      };
+    };
+  };
+  const refetchRacePaseo = {
+    ...basePaseoRefetch,
+    agents: {
+      ...basePaseoRefetch.agents,
+      ref(id: string) {
+        const inner = basePaseoRefetch.agents.ref(id);
+        return {
+          ...inner,
+          timeline: {
+            ...inner.timeline,
+            async refetch(opts?: Record<string, unknown>) {
+              if (id === "sub-a6b") {
+                // Question card mounts while timeline.refetch is in flight!
+                env.agents.get("sub-a6b")!.pendingPermissions = [
+                  {
+                    id: "q-refetch-race",
+                    kind: "question",
+                    name: "request_user_input_async",
+                  },
+                ];
+              }
+              return inner.timeline.refetch(opts);
+            },
+          },
+        };
+      },
+    },
+  } as never;
+  env.timelines.set("sub-a6b", [
+    {
+      turnId: "a6b-race-t0",
+      item: { type: "assistant_message", text: "A6B_DEFERRED_DURING_REFETCH" },
+    },
+  ]);
+  const a6bHook = {
+    id: "sub-a6b",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A6b refetch race)",
+    background: false,
+    metadata: subMeta,
+  };
+  await manager.onTurnEnded(
+    { agent: a6bHook, turnId: "a6b-race-t0", outcome: { kind: "completed" } },
+    refetchRacePaseo,
+  );
+  assert.equal(
+    env.sentMessages.length,
+    2,
+    "must defer when question mounted during timeline.refetch",
+  );
+  env.agents.get("sub-a6b")!.pendingPermissions = [];
+  await manager.onPermissionResolved(
+    {
+      agent: a6bHook,
+      requestId: "q-refetch-race",
+      resolution: { behavior: "deny" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(env.sentMessages[2].text, /A6B_DEFERRED_DURING_REFETCH/);
+
+  // --- A7: Codex `kind: "plan"` on idle subagent defers (never dropped as running!),
+  //         recovers on deny, and invalidates on allow -> Turn 1 ---
+  env.agents.set("sub-plan-a7", {
+    id: "sub-plan-a7",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (plan card)",
+    status: "idle",
+    activeTurn: null,
+    pendingPermissions: [
+      { id: "plan-a7-1", kind: "plan", description: "Approve migration plan" },
+    ],
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("sub-plan-a7", [
+    {
+      turnId: "plan-t0",
+      item: { type: "assistant_message", text: "A7_PLAN_TURN_0_PROPOSAL" },
+    },
+  ]);
+  const planHook = {
+    id: "sub-plan-a7",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (plan card)",
+    background: false,
+    metadata: subMeta,
+  };
+  manager.trackInteractivePermission({
+    agentId: "sub-plan-a7",
+    requestId: "plan-a7-1",
+    kind: "plan",
+  });
+  await manager.onTurnEnded(
+    { agent: planHook, turnId: "plan-t0", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3, "deferred while plan card pending");
+
+  // User denies plan-a7-1 with no new turn -> Turn 0 recovers!
+  env.agents.get("sub-plan-a7")!.pendingPermissions = [];
+  await manager.onPermissionResolved(
+    {
+      agent: planHook,
+      requestId: "plan-a7-1",
+      resolution: { behavior: "deny" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 4);
+  assert.match(env.sentMessages[3].text, /A7_PLAN_TURN_0_PROPOSAL/);
+
+  // Second plan card: user approves (allow) -> Turn 0 invalidated -> Turn 1 delivers!
+  manager.onTurnStarted("sub-plan-a7", "plan-t2");
+  env.agents.get("sub-plan-a7")!.pendingPermissions = [
+    { id: "plan-a7-2", kind: "plan", description: "Approve v2 plan" },
+  ];
+  env.timelines.set("sub-plan-a7", [
+    {
+      turnId: "plan-t2",
+      item: { type: "assistant_message", text: "A7_PLAN_T2_SUPERSEDED" },
+    },
+  ]);
+  manager.trackInteractivePermission({
+    agentId: "sub-plan-a7",
+    requestId: "plan-a7-2",
+    kind: "plan",
+  });
+  await manager.onTurnEnded(
+    { agent: planHook, turnId: "plan-t2", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 4);
+
+  env.agents.get("sub-plan-a7")!.pendingPermissions = [];
+  await manager.onPermissionResolved(
+    {
+      agent: planHook,
+      requestId: "plan-a7-2",
+      resolution: { behavior: "allow" },
+    },
+    env.paseo,
+  );
+  manager.onTurnStarted("sub-plan-a7", "plan-t3");
+  env.timelines.set("sub-plan-a7", [
+    {
+      turnId: "plan-t3",
+      item: { type: "assistant_message", text: "A7_PLAN_T3_EXECUTED_FINAL" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    { agent: planHook, turnId: "plan-t3", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 5);
+  assert.match(env.sentMessages[4].text, /A7_PLAN_T3_EXECUTED_FINAL/);
+  assert.doesNotMatch(env.sentMessages[4].text, /A7_PLAN_T2_SUPERSEDED/);
+
+  // --- A6c (member refresh throw Fail-Closed + zero-await sync final check before send) ---
+  let failRefreshMember = true;
+  let triggerTurnStartOnSendCheck = false;
+  const basePaseoA6c = env.paseo as unknown as {
+    agents: {
+      list(): Promise<{ entries: Array<{ agent: Record<string, unknown> }> }>;
+      ref(id: string): {
+        refresh(): Promise<{ agent?: Record<string, unknown> } | null>;
+        send(text: string, opts?: Record<string, unknown>): Promise<unknown>;
+      };
+    };
+  };
+  const a6cPaseo = {
+    ...basePaseoA6c,
+    agents: {
+      ...basePaseoA6c.agents,
+      async list() {
+        const res = await basePaseoA6c.agents.list();
+        // Omit sub-a6c-missing from list so pre-send gate must call ref("sub-a6c-missing").refresh()
+        return {
+          entries: res.entries.filter((e) => e.agent.id !== "sub-a6c-missing"),
+        };
+      },
+      ref(id: string) {
+        const inner = basePaseoA6c.agents.ref(id);
+        return {
+          ...inner,
+          async refresh() {
+            if (id === "sub-a6c-missing" && failRefreshMember) {
+              throw new Error("transient member refresh failure");
+            }
+            if (id === "sub-a6c-sync" && triggerTurnStartOnSendCheck) {
+              triggerTurnStartOnSendCheck = false;
+              // Simulate a synchronous new turn starting mid-gate!
+              manager.onTurnStarted("sub-a6c-sync", "a6c-sync-t1");
+              env.agents.get("sub-a6c-sync")!.status = "running";
+            }
+            return inner.refresh();
+          },
+        };
+      },
+    },
+  } as never;
+
+  env.agents.set("sub-a6c-missing", {
+    id: "sub-a6c-missing",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A6c missing)",
+    status: "idle",
+    metadata: subMeta,
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("sub-a6c-missing", [
+    {
+      turnId: "a6c-m-t0",
+      item: { type: "assistant_message", text: "A6C_MEMBER_REFRESH_RECOVERED" },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "sub-a6c-missing",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer (A6c missing)",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a6c-m-t0",
+      outcome: { kind: "completed" },
+    },
+    a6cPaseo,
+  );
+  // First attempt fails refresh (Fail-Closed!) -> does not send; retry after recovery delivers!
+  assert.equal(env.sentMessages.length, 5);
+  failRefreshMember = false;
+  await manager.flushPendingDeliveries(a6cPaseo);
+  assert.equal(env.sentMessages.length, 6);
+  assert.match(env.sentMessages[5].text, /A6C_MEMBER_REFRESH_RECOVERED/);
+
+  // Zero-await sync final check catches turn started right before send!
+  env.agents.set("sub-a6c-sync", {
+    id: "sub-a6c-sync",
+    workspaceId: "wks_ax",
+    parentAgentId: "coord-ax",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer (A6c sync)",
+    status: "idle",
+    metadata: subMeta,
+    labels: {
+      "paseo.parent-agent-id": "coord-ax",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("sub-a6c-sync", [
+    {
+      turnId: "a6c-sync-t0",
+      item: { type: "assistant_message", text: "A6C_SYNC_STALE_T0" },
+    },
+  ]);
+  manager.onTurnStarted("sub-a6c-sync", "a6c-sync-t0");
+  triggerTurnStartOnSendCheck = true;
+  // Simulate turn starting during post-list check -> stale T0 MUST NOT be sent!
+  const baseListSync = basePaseoA6c.agents.list.bind(basePaseoA6c.agents);
+  let listCount = 0;
+  const syncRacePaseo = {
+    ...basePaseoA6c,
+    agents: {
+      ...basePaseoA6c.agents,
+      async list() {
+        listCount += 1;
+        const res = await baseListSync();
+        if (listCount >= 3 && triggerTurnStartOnSendCheck) {
+          triggerTurnStartOnSendCheck = false;
+          manager.onTurnStarted("sub-a6c-sync", "a6c-sync-t1");
+        }
+        return res;
+      },
+    },
+  } as never;
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "sub-a6c-sync",
+        workspaceId: "wks_ax",
+        parentAgentId: "coord-ax",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer (A6c sync)",
+        background: false,
+        metadata: subMeta,
+      },
+      turnId: "a6c-sync-t0",
+      outcome: { kind: "completed" },
+    },
+    syncRacePaseo,
+  );
+  assert.equal(env.sentMessages.length, 6, "sync final check aborted stale T0");
 });

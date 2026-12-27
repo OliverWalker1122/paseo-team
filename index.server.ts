@@ -14,6 +14,7 @@ import {
   saveConfigRpc,
   setConversationPresetRpc,
   startTeamTaskRpc,
+  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
@@ -22,7 +23,7 @@ import {
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
-import { saveConfig } from "./server/config-store.ts";
+import { loadConfig, saveConfig } from "./server/config-store.ts";
 import { CoordinatorFailoverManager } from "./server/failover.ts";
 import {
   buildConfigBundle,
@@ -38,7 +39,7 @@ import {
   type LiveAgentRecord,
   notifyConfigChanges,
   parseAgentEntriesToMap,
-  parseInlineTaskDirectives,
+  resolveConversationDirectives,
   resolveTeamGuideForCwd,
   savedTaskDirectives,
   setConversationPreset,
@@ -56,8 +57,14 @@ import {
   buildReviewerPrompt,
   buildSupersededCoordinatorNotice,
 } from "./server/prompts.ts";
-import { redactSensitiveText } from "./server/quota.ts";
+import {
+  extractPermissionNoticeDetails,
+  extractToolInput,
+  redactSensitiveText,
+} from "./server/redaction.ts";
 import { formatPaseoToolName } from "./server/tool-names.ts";
+
+export { extractPermissionNoticeDetails, extractToolInput };
 
 export function extractToolName(req: unknown): string | null {
   if (!req || typeof req !== "object") return null;
@@ -94,27 +101,6 @@ export function extractToolName(req: unknown): string | null {
     }
   }
   return rawName;
-}
-
-export function extractToolInput(req: unknown): Record<string, unknown> | null {
-  if (!req || typeof req !== "object") return null;
-  const r = req as Record<string, unknown>;
-  const rawInput =
-    r.input && typeof r.input === "object" && !Array.isArray(r.input)
-      ? (r.input as Record<string, unknown>)
-      : null;
-  if (!rawInput) return null;
-  const rawName =
-    (typeof r.toolName === "string" && r.toolName) ||
-    (typeof r.name === "string" && r.name) ||
-    "";
-  if (/(?:^|__|_|\/|:|\.)call_mcp_tool$/.test(rawName)) {
-    const args = rawInput.Arguments ?? rawInput.arguments;
-    if (args && typeof args === "object" && !Array.isArray(args)) {
-      return args as Record<string, unknown>;
-    }
-  }
-  return rawInput;
 }
 
 class NativeTeamCreateBlockedError extends Error {
@@ -523,6 +509,51 @@ function createLiveAgentHubManager() {
   };
 }
 
+interface PendingPermissionWatch {
+  readonly permKey: string;
+  readonly agentId: string;
+  readonly requestId: string;
+  timer: ReturnType<typeof setTimeout> | null;
+  cancelled: boolean;
+}
+
+interface PendingPermissionSnapshotItem {
+  id?: string;
+  kind?: string;
+  name?: string;
+  toolName?: string;
+  title?: string;
+  description?: string;
+  input?: Record<string, unknown>;
+  detail?: unknown;
+}
+
+interface PendingPermissionSnapshot {
+  id?: string;
+  parentAgentId?: string | null;
+  title?: string | null;
+  status?: string;
+  archivedAt?: string | null;
+  labels?: Record<string, string>;
+  pendingPermissions?: PendingPermissionSnapshotItem[];
+}
+
+function findExactPendingPermission(
+  snap: PendingPermissionSnapshot | null | undefined,
+  requestId: string,
+): { pending: boolean; matched?: PendingPermissionSnapshotItem } {
+  if (!snap || snap.archivedAt || snap.status === "closed") {
+    return { pending: false };
+  }
+  if (Array.isArray(snap.pendingPermissions)) {
+    const matched = snap.pendingPermissions.find(
+      (p) => typeof p?.id === "string" && p.id === requestId,
+    );
+    return { pending: Boolean(matched), matched };
+  }
+  return { pending: snap.status === "awaiting_permission" };
+}
+
 export default function contribute(
   server: PluginServerContext,
   options?: ContributeOptions,
@@ -531,25 +562,46 @@ export default function contribute(
   let pluginDisposed = false;
   const permissionNotifyDelayMs =
     options?.permissionNotifyDelayMs ?? SUBAGENT_PERMISSION_NOTIFY_DELAY_MS;
-  const permissionWaitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const permissionWatches = new Map<string, PendingPermissionWatch>();
   const notifiedPermissions = new Set<string>();
 
-  const clearPermissionTimersForAgent = (agentId: string) => {
+  const cancelPermissionWatch = (agentId: string, requestId: string) => {
+    const key = `${agentId}:${requestId}`;
+    const watch = permissionWatches.get(key);
+    if (watch) {
+      watch.cancelled = true;
+      if (watch.timer) {
+        clearTimeout(watch.timer);
+        watch.timer = null;
+      }
+      permissionWatches.delete(key);
+    }
+  };
+
+  const cancelPermissionWatchesForAgent = (agentId: string) => {
     const prefix = `${agentId}:`;
-    for (const [key, timer] of [...permissionWaitTimers.entries()]) {
+    for (const [key, watch] of [...permissionWatches.entries()]) {
       if (key.startsWith(prefix)) {
-        clearTimeout(timer);
-        permissionWaitTimers.delete(key);
+        watch.cancelled = true;
+        if (watch.timer) {
+          clearTimeout(watch.timer);
+          watch.timer = null;
+        }
+        permissionWatches.delete(key);
       }
     }
   };
 
   cleanups.push(() => {
     pluginDisposed = true;
-    for (const timer of permissionWaitTimers.values()) {
-      clearTimeout(timer);
+    for (const watch of permissionWatches.values()) {
+      watch.cancelled = true;
+      if (watch.timer) {
+        clearTimeout(watch.timer);
+        watch.timer = null;
+      }
     }
-    permissionWaitTimers.clear();
+    permissionWatches.clear();
     notifiedPermissions.clear();
   });
 
@@ -588,6 +640,8 @@ export default function contribute(
       startTeamTask(paseo, {
         ...input,
         providerCooldowns: failover.getProviderCooldowns(),
+        onRosterSeen: (agentId, snapshot) =>
+          failover.recordSeenRoster(agentId, snapshot),
       }),
     );
   });
@@ -743,9 +797,12 @@ export default function contribute(
 
   const rosterTool = createRosterTool({
     getProviderCooldowns: () => failover.getProviderCooldowns(),
+    onRosterSeen: (agentId, snapshot) =>
+      failover.recordSeenRoster(agentId, snapshot),
   });
   const dispatchTool = createTeamDispatchTool({
     getProviderCooldowns: () => failover.getProviderCooldowns(),
+    rosterSync: failover.getRosterSyncPort(),
     runInCoordinatorLock: (paseo, agent, task) =>
       failover.runInCoordinatorLock(paseo, agent, task),
     resolveSupersededTarget: (paseo, agentId, metaHint) =>
@@ -760,6 +817,8 @@ export default function contribute(
       failover.resolveSupersededTarget(paseo, agentId, metaHint),
     resolveCurrentSubagentId: (paseo, subagentId) =>
       failover.resolveCurrentCoordinatorId(paseo, subagentId),
+    onQuestionResolved: (opts) =>
+      failover.onSubagentQuestionResolvedLocked(opts),
     confirmDelaysMs: options?.questionConfirmDelaysMs,
   });
 
@@ -981,25 +1040,59 @@ export default function contribute(
         let guide = buildCoordinatorRosterHint(request.provider);
 
         if (teamEnabled && request.cwd) {
-          if (request.metadata?.[TEAM_ENABLED_METADATA_KEY] !== true) {
-            const coordHandle = paseo.agents.ref(request.agentId);
-            if (typeof coordHandle.setMetadata === "function") {
-              void coordHandle
-                .setMetadata({ [TEAM_ENABLED_METADATA_KEY]: true })
-                .catch(() => {});
+          const persistedDirectives = savedTaskDirectives(request.metadata);
+          const directives = resolveConversationDirectives(
+            request.metadata,
+            request.title,
+          );
+          let validTeamOverride = directives.teamOverride;
+          if (validTeamOverride) {
+            try {
+              const { config } = loadConfig();
+              if (!Object.hasOwn(config.teams, validTeamOverride)) {
+                validTeamOverride = undefined;
+              }
+            } catch {
+              // Keep existing override if config read fails; resolveTeamGuideForCwd handles errors.
             }
           }
-          const parsed = parseInlineTaskDirectives(request.title ?? "");
-          const directives = savedTaskDirectives(request.metadata) ?? parsed;
+          const openMetadataPatch: {
+            [TEAM_ENABLED_METADATA_KEY]?: true;
+            [TEAM_DIRECTIVES_METADATA_KEY]?: ReturnType<
+              typeof resolveConversationDirectives
+            >;
+          } = {};
+          if (request.metadata?.[TEAM_ENABLED_METADATA_KEY] !== true) {
+            openMetadataPatch[TEAM_ENABLED_METADATA_KEY] = true;
+          }
+          if (persistedDirectives === undefined && validTeamOverride) {
+            openMetadataPatch[TEAM_DIRECTIVES_METADATA_KEY] = {
+              ...directives,
+              teamOverride: validTeamOverride,
+            };
+          }
+          if (Object.keys(openMetadataPatch).length > 0) {
+            const coordHandle = paseo.agents.ref(request.agentId);
+            if (typeof coordHandle.setMetadata === "function") {
+              void coordHandle.setMetadata(openMetadataPatch).catch(() => {});
+            }
+          }
           try {
             const resolved = await resolveTeamGuideForCwd(paseo, request.cwd, {
               ...directives,
+              teamOverride: validTeamOverride,
               provider: request.provider,
               // Keep appendSystemPrompt prefix 100% static across reopens;
               // live quota failover still runs dynamically inside paseo_team_dispatch.
               includeLiveQuotaStatus: false,
             });
             guide = resolved.guide;
+            if (resolved.rosterSnapshot) {
+              failover.recordSeenRoster(
+                request.agentId,
+                resolved.rosterSnapshot,
+              );
+            }
           } catch {
             // Retain the activation hint when the preset cannot be resolved.
           }
@@ -1058,6 +1151,49 @@ export default function contribute(
             agent.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
             (agent.parentAgentId && inferTeamRole({ title: agent.title })),
           );
+
+          // Anti-split-brain guard: a superseded coordinator left visible in place
+          // must never auto-approve or interact with any permission kind after handoff.
+          const handedOffTo =
+            failover.getHandedOffTarget(
+              agent.id,
+              agent.metadata as Record<string, unknown> | undefined,
+            ) ??
+            (typeof agent.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] === "string"
+              ? (agent.metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string)
+              : null);
+          if (handedOffTo) {
+            const denyAction = Array.isArray(request.actions)
+              ? request.actions.find((a) => a.behavior === "deny")
+              : undefined;
+            await paseo.agents
+              .ref(agent.id)
+              .respondToPermission({
+                requestId: request.id,
+                response: {
+                  behavior: "deny",
+                  message: `Coordinator already handed off to ${handedOffTo}.`,
+                  ...(denyAction?.id
+                    ? { selectedActionId: denyAction.id }
+                    : {}),
+                },
+              })
+              .catch(() => {});
+            return;
+          }
+
+          // Track post-turn interactive cards (`question` / `plan`) against the
+          // subagent's current TurnFence epoch before any async hops.
+          if (
+            isTeamSubagent &&
+            (request.kind === "question" || request.kind === "plan")
+          ) {
+            failover.trackInteractivePermission({
+              agentId: agent.id,
+              requestId: request.id,
+              kind: request.kind,
+            });
+          }
 
           // 0. Native subagent questions (`request.kind === "question"`): route the
           //    original question ID & payload to the current active coordinator so
@@ -1140,7 +1276,7 @@ export default function contribute(
             const role =
               inferTeamRole({
                 labels: childSnap.labels,
-                title: childSnap.title ?? agent.title,
+                title: childSnap.title?.trim() || agent.title?.trim(),
               }) ?? "subagent";
             const rawInputJson = redactSensitiveText(
               JSON.stringify(
@@ -1152,7 +1288,7 @@ export default function contribute(
             const notice = buildCoordinatorSubagentQuestionNotice({
               role,
               agentId: agent.id,
-              title: childSnap.title ?? agent.title ?? role,
+              title: childSnap.title?.trim() || agent.title?.trim() || role,
               requestId: request.id,
               inputJson: rawInputJson,
               coordinatorProvider: coordSnap.provider,
@@ -1173,44 +1309,29 @@ export default function contribute(
             return;
           }
 
-          if (request.kind !== "tool" && request.kind !== "other") return;
-          const toolName = extractToolName(request);
-
-          // Anti-split-brain guard: a superseded coordinator left visible in place
-          // must never auto-approve or run new tools after handoff.
-          const handedOffTo =
-            failover.getHandedOffTarget(
-              agent.id,
-              agent.metadata as Record<string, unknown> | undefined,
-            ) ??
-            (typeof agent.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] === "string"
-              ? (agent.metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string)
-              : null);
-          if (handedOffTo) {
-            const denyAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "deny")
-              : undefined;
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "deny",
-                  message: `Coordinator already handed off to ${handedOffTo}.`,
-                  ...(denyAction?.id
-                    ? { selectedActionId: denyAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
+          if (
+            request.kind !== "tool" &&
+            request.kind !== "other" &&
+            request.kind !== "plan" &&
+            request.kind !== "mode"
+          ) {
             return;
           }
+          const isToolLikeRequest =
+            request.kind === "tool" || request.kind === "other";
+          const toolName = isToolLikeRequest
+            ? extractToolName(request)
+            : (extractToolName(request) ?? request.kind);
 
           const isTeamCoordinator =
             agent.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
             hasTeamSlashPrefix(agent.title ?? "");
 
-          if (isTeamSubagent && isSubagentBlockedPaseoTool(toolName)) {
+          if (
+            isToolLikeRequest &&
+            isTeamSubagent &&
+            isSubagentBlockedPaseoTool(toolName)
+          ) {
             const denyAction = Array.isArray(request.actions)
               ? request.actions.find((a) => a.behavior === "deny")
               : undefined;
@@ -1232,6 +1353,7 @@ export default function contribute(
           }
 
           if (
+            isToolLikeRequest &&
             isTeamCoordinator &&
             !isTeamSubagent &&
             failover.isFreshRelayPending(agent.id) &&
@@ -1259,6 +1381,7 @@ export default function contribute(
           }
 
           if (
+            isToolLikeRequest &&
             isTeamCoordinator &&
             !isTeamSubagent &&
             isNativeAgentDispatchTool(toolName)
@@ -1287,6 +1410,7 @@ export default function contribute(
           }
 
           if (
+            isToolLikeRequest &&
             isAutoAllowedTeamPermission({
               toolName,
               isTeamCoordinator,
@@ -1313,8 +1437,9 @@ export default function contribute(
 
           // Scoped auto-allow: let an active Team coordinator formally answer
           // a pending `question` raised by one of its own team subagents via
-          // `respond_to_permission` — NEVER auto-allow tool permission approvals!
+          // `respond_to_permission` — NEVER auto-allow tool/plan permission approvals!
           if (
+            isToolLikeRequest &&
             isTeamCoordinator &&
             !isTeamSubagent &&
             isRespondToPermissionTool(toolName)
@@ -1387,124 +1512,178 @@ export default function contribute(
             }
           }
 
-          // If a Team subagent still hits a manual approval prompt, notify the
-          // active coordinator after a short grace period so nobody stalls blindly.
+          // If a Team subagent hits a manual approval prompt (`tool`, `other`,
+          // `plan`, or `mode`), arm a cancellable watch to notify the active
+          // coordinator after a short grace period so nobody stalls blindly.
           if (isTeamSubagent && permissionNotifyDelayMs >= 0) {
             const permKey = `${agent.id}:${request.id}`;
             if (
-              !permissionWaitTimers.has(permKey) &&
+              !permissionWatches.has(permKey) &&
               !notifiedPermissions.has(permKey)
             ) {
+              const watch: PendingPermissionWatch = {
+                permKey,
+                agentId: agent.id,
+                requestId: request.id,
+                timer: null,
+                cancelled: false,
+              };
               const timer = setTimeout(() => {
-                permissionWaitTimers.delete(permKey);
-                if (pluginDisposed || notifiedPermissions.has(permKey)) return;
+                watch.timer = null;
+                if (
+                  watch.cancelled ||
+                  pluginDisposed ||
+                  notifiedPermissions.has(permKey)
+                ) {
+                  if (permissionWatches.get(permKey) === watch) {
+                    permissionWatches.delete(permKey);
+                  }
+                  return;
+                }
                 void (async () => {
-                  const snap = (
-                    await paseo.agents
-                      .ref(agent.id)
-                      .refresh()
-                      .catch(() => null)
-                  )?.agent as
-                    | {
-                        id?: string;
-                        parentAgentId?: string | null;
-                        title?: string | null;
-                        status?: string;
-                        archivedAt?: string | null;
-                        labels?: Record<string, string>;
-                        pendingPermissions?: Array<{ id?: string }>;
-                      }
-                    | undefined;
-                  if (!snap || snap.archivedAt || snap.status === "closed") {
-                    return;
-                  }
-                  const stillPending =
-                    snap.status === "awaiting_permission" ||
-                    (Array.isArray(snap.pendingPermissions) &&
-                      snap.pendingPermissions.some(
-                        (p) => !p?.id || p.id === request.id,
-                      ));
-                  if (!stillPending) return;
+                  try {
+                    const snap = (
+                      await paseo.agents
+                        .ref(agent.id)
+                        .refresh()
+                        .catch(() => null)
+                    )?.agent as PendingPermissionSnapshot | undefined;
+                    if (watch.cancelled || pluginDisposed) return;
 
-                  const rawParentId =
-                    agent.parentAgentId ||
-                    snap.parentAgentId ||
-                    snap.labels?.["paseo.parent-agent-id"] ||
-                    null;
-                  if (!rawParentId) return;
-
-                  const activeCoordId =
-                    await failover.resolveCurrentCoordinatorId(
-                      paseo,
-                      rawParentId,
+                    const initialCheck = findExactPendingPermission(
+                      snap,
+                      request.id,
                     );
-                  if (!activeCoordId || activeCoordId === agent.id) return;
+                    if (!initialCheck.pending || !snap) return;
 
-                  const coordSnap = (
-                    await paseo.agents
-                      .ref(activeCoordId)
-                      .refresh()
-                      .catch(() => null)
-                  )?.agent as
-                    | {
-                        id?: string;
-                        provider?: string;
-                        title?: string | null;
-                        status?: string;
-                        archivedAt?: string | null;
-                        capabilities?: { supportsSessionPersistence?: boolean };
-                        persistence?: {
-                          sessionId?: string | null;
-                          nativeHandle?: string | null;
-                        };
-                      }
-                    | undefined;
-                  if (
-                    !coordSnap ||
-                    coordSnap.archivedAt ||
-                    (coordSnap.status === "closed" &&
-                      !isResumableClosedAgent(coordSnap))
-                  ) {
-                    return;
-                  }
-                  if (
-                    coordSnap.provider &&
-                    failover.getProviderCooldowns().has(coordSnap.provider)
-                  ) {
-                    return;
-                  }
+                    const rawParentId =
+                      agent.parentAgentId ||
+                      snap.parentAgentId ||
+                      snap.labels?.["paseo.parent-agent-id"] ||
+                      null;
+                    if (!rawParentId) return;
 
-                  notifiedPermissions.add(permKey);
-                  if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
-                    const first = notifiedPermissions.values().next().value;
-                    if (first) notifiedPermissions.delete(first);
-                  }
+                    const activeCoordId =
+                      await failover.resolveCurrentCoordinatorId(
+                        paseo,
+                        rawParentId,
+                      );
+                    if (
+                      watch.cancelled ||
+                      pluginDisposed ||
+                      !activeCoordId ||
+                      activeCoordId === agent.id
+                    ) {
+                      return;
+                    }
 
-                  const role =
-                    inferTeamRole({
-                      labels: snap.labels,
-                      title: snap.title ?? agent.title,
-                    }) ?? "subagent";
-                  const notice = buildCoordinatorSubagentPermissionNotice({
-                    role,
-                    agentId: agent.id,
-                    title: snap.title ?? agent.title ?? role,
-                    toolName,
-                  });
-                  await failover
-                    .notifyCoordinator(
-                      paseo,
-                      activeCoordId,
-                      agent.id,
-                      notice,
-                      `paseo-team:permission:${permKey}`,
-                      coordSnap.provider,
-                    )
-                    .catch(() => {});
+                    const coordSnap = (
+                      await paseo.agents
+                        .ref(activeCoordId)
+                        .refresh()
+                        .catch(() => null)
+                    )?.agent as
+                      | {
+                          id?: string;
+                          provider?: string;
+                          title?: string | null;
+                          status?: string;
+                          archivedAt?: string | null;
+                          capabilities?: {
+                            supportsSessionPersistence?: boolean;
+                          };
+                          persistence?: {
+                            sessionId?: string | null;
+                            nativeHandle?: string | null;
+                          };
+                        }
+                      | undefined;
+                    if (
+                      watch.cancelled ||
+                      pluginDisposed ||
+                      !coordSnap ||
+                      coordSnap.archivedAt ||
+                      (coordSnap.status === "closed" &&
+                        !isResumableClosedAgent(coordSnap))
+                    ) {
+                      return;
+                    }
+                    if (
+                      coordSnap.provider &&
+                      failover.getProviderCooldowns().has(coordSnap.provider)
+                    ) {
+                      return;
+                    }
+
+                    // Secondary exact-match verification right before sending so
+                    // a request resolved or swapped to request B during the awaits
+                    // above can never leak a stale alert for request A.
+                    const finalSnap = (
+                      await paseo.agents
+                        .ref(agent.id)
+                        .refresh()
+                        .catch(() => null)
+                    )?.agent as PendingPermissionSnapshot | undefined;
+                    if (
+                      watch.cancelled ||
+                      pluginDisposed ||
+                      notifiedPermissions.has(permKey)
+                    ) {
+                      return;
+                    }
+                    const finalCheck = findExactPendingPermission(
+                      finalSnap,
+                      request.id,
+                    );
+                    if (!finalCheck.pending || !finalSnap) return;
+
+                    notifiedPermissions.add(permKey);
+                    if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
+                      const first = notifiedPermissions.values().next().value;
+                      if (first) notifiedPermissions.delete(first);
+                    }
+
+                    const role =
+                      inferTeamRole({
+                        labels: finalSnap.labels,
+                        title: finalSnap.title?.trim() || agent.title?.trim(),
+                      }) ?? "subagent";
+                    const resolvedToolName =
+                      toolName ?? extractToolName(finalCheck.matched);
+                    const details = extractPermissionNoticeDetails({
+                      pendingItem: finalCheck.matched,
+                      request,
+                      toolName: resolvedToolName,
+                    });
+                    const notice = buildCoordinatorSubagentPermissionNotice({
+                      role,
+                      agentId: agent.id,
+                      title:
+                        finalSnap.title?.trim() || agent.title?.trim() || role,
+                      toolName: resolvedToolName,
+                      description: details.description,
+                      inputSummary: details.inputSummary,
+                    });
+                    await failover
+                      .notifyCoordinator(
+                        paseo,
+                        activeCoordId,
+                        agent.id,
+                        notice,
+                        `paseo-team:permission:${permKey}`,
+                        coordSnap.provider,
+                      )
+                      .catch(() => {});
+                  } finally {
+                    if (permissionWatches.get(permKey) === watch) {
+                      permissionWatches.delete(permKey);
+                    }
+                  }
                 })();
               }, permissionNotifyDelayMs);
               if (typeof timer.unref === "function") timer.unref();
-              permissionWaitTimers.set(permKey, timer);
+              watch.timer = timer;
+              permissionWatches.set(permKey, watch);
             }
           }
         } catch (err) {
@@ -1515,16 +1694,27 @@ export default function contribute(
   );
 
   cleanups.push(
-    server.addHook("agent.turn.before", async ({ agent }) => {
-      clearPermissionTimersForAgent(agent.id);
-      failover.onTurnStarted(agent.id);
+    server.addHook("agent.permission.after", async (event, { paseo }) => {
+      try {
+        cancelPermissionWatch(event.agent.id, event.requestId);
+        await failover.onPermissionResolved(event, paseo);
+      } catch (err) {
+        console.error("[paseo-team] agent.permission.after error:", err);
+      }
+    }),
+  );
+
+  cleanups.push(
+    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      cancelPermissionWatchesForAgent(agent.id);
+      failover.onTurnStarted(agent.id, turnId);
     }),
   );
 
   cleanups.push(
     server.addHook("agent.turn.after", async (event, { paseo }) => {
       try {
-        clearPermissionTimersForAgent(event.agent.id);
+        cancelPermissionWatchesForAgent(event.agent.id);
         await failover.onTurnEnded(event, paseo);
       } catch (err) {
         console.error("[paseo-team] agent.turn.after error:", err);
@@ -1534,14 +1724,14 @@ export default function contribute(
 
   cleanups.push(
     server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-      clearPermissionTimersForAgent(agent.id);
+      cancelPermissionWatchesForAgent(agent.id);
       failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );
 
   cleanups.push(
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-      clearPermissionTimersForAgent(agent.id);
+      cancelPermissionWatchesForAgent(agent.id);
       failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );

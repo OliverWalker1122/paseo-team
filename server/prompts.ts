@@ -1,4 +1,9 @@
-import type { AgentSnapshotLike } from "./quota.ts";
+import { type AgentSnapshotLike } from "./quota.ts";
+import {
+  PERMISSION_DESCRIPTION_MAX_CHARS,
+  PERMISSION_INPUT_SUMMARY_MAX_CHARS,
+  redactPermissionSummary,
+} from "./redaction.ts";
 import {
   formatPaseoToolName,
   formatProviderToolAliasNote,
@@ -182,7 +187,7 @@ export function buildDeveloperPrompt(): string {
     "Own implementation and verification within the Coordinator's goal and file boundaries. Read the relevant source first, use relevant installed skills and project conventions, and choose the cleanest solution that fits the codebase. During rework, fix root logic cleanly instead of stacking patches.",
     "- **Tool & Git boundaries**: never call Paseo agent or workspace management tools; never create `.worktrees`, switch Git branches, or run `git commit` / `git merge` / `git push` unless explicitly requested.",
     "- **Parallel scope**: when assigned an editable file allowlist, stay within it and run targeted checks that do not contend for shared build locks, ports, or full-repo suites.",
-    "- **Verify & report**: run the requested or project-standard format, lint, and test checks before replying, and concisely report changed files, exact check commands/results, and any notable architecture impact.",
+    "- **Verify & report**: run the requested or project-standard format, lint, and test checks before replying, and concisely report changed files, exact check commands/results, and any notable architecture impact (write lengthy design notes or detailed audit artifacts to an agreed file and reference its path).",
   ].join("\n");
 }
 
@@ -204,6 +209,7 @@ export function buildExpertPrompt(): string {
     "- **Read-only & tool boundaries**: never modify repository source files and never call Paseo agent or workspace management tools. You may run read-only probes, targeted tests, or temporary `/tmp` verification scripts—clean up temp files and processes before finishing so `git status` stays clean.",
     "- **Source-grounded design**: read relevant modules in full so proposals match real state flow, shared state/limits, and impact on existing callers. Deliver concrete `file:line` evidence, clear module/API boundaries, trade-offs, and acceptance criteria, leaving routine implementation details to Developer (include exact state transitions or invariants where ambiguity could cause bugs).",
     "- **Address root causes cleanly**: when resolving non-converging reviews, target the underlying root cause instead of layering ad-hoc workarounds. Prefer simpler designs when they satisfy requirements cleanly; if robust edge-case coverage requires real complexity, present both the simpler scoped option and the full-coverage option with its trade-offs. Output one complete, self-consistent design.",
+    "- **Concise final reply for long designs**: when a brief designates an output document path (or a detailed design/spec grows lengthy), write the full specification to that agreed file (without modifying repository source files) and keep your final reply focused on core decisions, key trade-offs, and the file path.",
   ].join("\n");
 }
 
@@ -397,19 +403,60 @@ export function buildCoordinatorSubagentWaitingNotice(options: {
   return `[Team Waiting Quota Reset] ${options.role} \`${options.agentId}\` hit a usage limit and is scheduled to auto-resume${options.resetsAt ? ` (est. reset ${options.resetsAt})` : ""}. Do not re-dispatch; wait for completion.`;
 }
 
+export function buildTeamRosterUpdatedNotice(options: {
+  previousTeamName?: string;
+  teamName: string;
+  rosterLines: string[];
+}): string {
+  const transition =
+    options.previousTeamName && options.previousTeamName !== options.teamName
+      ? `Active Preset changed: \`${options.previousTeamName}\` -> \`${options.teamName}\``
+      : `Active Preset: \`${options.teamName}\` (seat/model configuration updated)`;
+  return ["[Team Roster Updated]", transition, ...options.rosterLines].join(
+    "\n",
+  );
+}
+
+function sanitizePermissionNoticeSnippet(
+  raw: string | null | undefined,
+  maxChars: number,
+): string {
+  if (typeof raw !== "string") return "";
+  return redactPermissionSummary(raw, maxChars);
+}
+
 export function buildCoordinatorSubagentPermissionNotice(options: {
   role: string;
   agentId: string;
   title: string;
   toolName?: string | null;
+  description?: string | null;
+  inputSummary?: string | null;
 }): string {
   const toolPart = options.toolName?.trim()
     ? ` (blocked on tool \`${options.toolName.trim()}\`)`
     : "";
-  return [
+  const description = sanitizePermissionNoticeSnippet(
+    options.description,
+    PERMISSION_DESCRIPTION_MAX_CHARS,
+  );
+  const inputSummary = sanitizePermissionNoticeSnippet(
+    options.inputSummary,
+    PERMISSION_INPUT_SUMMARY_MAX_CHARS,
+  );
+  const lines = [
     `[Team Subagent Awaiting Approval] \`${options.agentId}\` (${options.role} · ${options.title}) is paused waiting for manual permission approval${toolPart}.`,
+  ];
+  if (description) {
+    lines.push(`- Reason: ${description}`);
+  }
+  if (inputSummary) {
+    lines.push(`- Input: ${inputSummary}`);
+  }
+  lines.push(
     "- Please notify the user to approve/deny it in that tab, or archive and replace the subagent instead of waiting indefinitely.",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 export function buildCoordinatorSubagentQuestionNotice(options: {

@@ -23,10 +23,18 @@ import {
   buildSubagentHandoffPrompt,
   buildSubagentContextHint,
   buildSupersededCoordinatorNotice,
+  buildTeamRosterUpdatedNotice,
   COORDINATOR_ROSTER_HINT,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
   withMemberFocus,
 } from "../server/prompts.ts";
+import { formatSubagentDeliverySummary } from "../server/delivery.ts";
+import {
+  extractPermissionNoticeDetails,
+  redactPermissionCommand,
+  redactPermissionSummary,
+  redactSensitiveText,
+} from "../server/redaction.ts";
 import { formatPaseoToolName } from "../server/tool-names.ts";
 
 process.env.SKIP_DOTENV = "true";
@@ -133,6 +141,15 @@ test("all LLM-facing prompts are pure English, minimal, and omit out-of-domain r
       agentId: "ops-1",
       title: "DevOps",
       toolName: "bash",
+      description: "Guardrail paused shell command for review",
+      inputSummary: "command: systemctl status nginx",
+    }),
+    buildTeamRosterUpdatedNotice({
+      previousTeamName: "Standard",
+      teamName: "Astra63",
+      rosterLines: [
+        '- Developer: `role="developer"` · model=`codex/gpt-6.2-astra`',
+      ],
     }),
     buildCoordinatorSubagentQuestionNotice({
       role: "devops",
@@ -1043,4 +1060,328 @@ test("post-compact omission count agrees with the number of omitted subagents", 
   assert.doesNotMatch(note(12), /additional subagent/);
   assert.match(note(13), /1 additional subagent omitted\./);
   assert.match(note(14), /2 additional subagents omitted\./);
+});
+
+test("expert and developer prompts guide long design docs to agreed files with concise final summaries", () => {
+  const expert = buildExpertPrompt();
+  assert.match(
+    expert,
+    /Concise final reply for long designs[\s\S]*agreed file[\s\S]*core decisions, key trade-offs, and the file path/i,
+  );
+  assert.doesNotMatch(expert, CJK_PATTERN);
+
+  const dev = buildDeveloperPrompt();
+  assert.match(
+    dev,
+    /lengthy design notes or detailed audit artifacts to an agreed file and reference its path/i,
+  );
+  assert.doesNotMatch(dev, CJK_PATTERN);
+});
+
+test("buildTeamRosterUpdatedNotice formats preset switches and in-place seat updates cleanly in English", () => {
+  const switched = buildTeamRosterUpdatedNotice({
+    previousTeamName: "Standard",
+    teamName: "Astra63",
+    rosterLines: [
+      '- Code Reviewer #1: `role="code-reviewer", slot=1` · model=`codex/gpt-6.2-astra`',
+    ],
+  });
+  assert.match(switched, /^\[Team Roster Updated\]/);
+  assert.match(switched, /Active Preset changed: `Standard` -> `Astra63`/);
+  assert.match(switched, /slot=1.*codex\/gpt-6\.2-astra/);
+  assert.doesNotMatch(switched, CJK_PATTERN);
+
+  const updated = buildTeamRosterUpdatedNotice({
+    previousTeamName: "Standard",
+    teamName: "Standard",
+    rosterLines: [
+      '- Code Reviewer #1: `role="code-reviewer", slot=1` · model=`codex/gpt-6.2-astra`',
+    ],
+  });
+  assert.match(
+    updated,
+    /Active Preset: `Standard` \(seat\/model configuration updated\)/,
+  );
+  assert.doesNotMatch(updated, CJK_PATTERN);
+});
+
+test("buildCoordinatorSubagentPermissionNotice includes redacted, truncated reason and command summary", () => {
+  const notice = buildCoordinatorSubagentPermissionNotice({
+    role: "devops",
+    agentId: "ops-42",
+    title: "DevOps (prod)",
+    toolName: "Bash",
+    description:
+      "Safety hook blocked curl with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.supersecrettoken123456",
+    inputSummary:
+      "command: API_KEY=sk-proj-secret1234567890123456 curl -X POST https://alice:topsecret@example.com/deploy?token=mysecret999 --password=hunter2 " +
+      "x".repeat(300),
+  });
+  assert.match(notice, /\[Team Subagent Awaiting Approval\]/);
+  assert.match(notice, /blocked on tool `Bash`/);
+  assert.match(notice, /- Reason: Safety hook blocked curl/);
+  assert.match(notice, /- Input: command:/);
+  assert.match(notice, /\[REDACTED\]/);
+  assert.doesNotMatch(notice, /supersecrettoken/);
+  assert.doesNotMatch(notice, /sk-proj-secret/);
+  assert.doesNotMatch(notice, /topsecret/);
+  assert.doesNotMatch(notice, /mysecret999/);
+  assert.doesNotMatch(notice, /hunter2/);
+  const inputLine = notice.split("\n").find((l) => l.startsWith("- Input:"))!;
+  assert.ok(
+    inputLine.length <= 260,
+    `input line too long: ${inputLine.length}`,
+  );
+  assert.ok(inputLine.endsWith("…"));
+  assert.doesNotMatch(notice, CJK_PATTERN);
+});
+
+test("Domain B1: redactSensitiveText and formatSubagentDeliverySummary preserve code syntax verbatim while redacting real credentials", () => {
+  const codeReviewBody = [
+    "## Code Review Findings",
+    "```ts",
+    "if (password === input.password) return true;",
+    "if (ADMIN_PASSWORD === expected) return true;",
+    "const accessToken = await refresh(user);",
+    "function check(secret = defaultSecret) {",
+    "  const cfg = { password: user.password, token: getToken() };",
+    "  return cfg;",
+    "}",
+    "```",
+    "Verdict: APPROVE | Blocking: 0",
+  ].join("\n");
+
+  assert.equal(redactSensitiveText(codeReviewBody), codeReviewBody);
+  const formatted = formatSubagentDeliverySummary({
+    agentId: "rev-code-clean",
+    turnKey: "t-code-clean",
+    rawText: codeReviewBody,
+  });
+  assert.equal(formatted.summary, codeReviewBody);
+
+  const realSecrets = [
+    "Anthropic: sk-ant-api03-1234567890abcdef123456",
+    "GitHub: ghp_1234567890abcdefghij1234567890",
+    "Auth: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc123def456",
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAsecretkeydata\n-----END RSA PRIVATE KEY-----",
+    "Redis: redis://:mySecret@127.0.0.1:6379/0",
+    "PG: postgres://admin:p4ss@db.internal/app",
+    "GITHUB_TOKEN=super_secret_val",
+  ].join("\n");
+  const scrubbed = redactSensitiveText(realSecrets);
+  for (const leaked of [
+    "sk-ant-api03",
+    "ghp_1234567890",
+    "eyJhbGciOiJIUzI1NiJ9",
+    "secretkeydata",
+    "mySecret",
+    "p4ss",
+    "super_secret_val",
+  ]) {
+    assert.ok(
+      !scrubbed.includes(leaked),
+      `expected Channel 1 to redact ${leaked}, got:\n${scrubbed}`,
+    );
+  }
+  assert.match(scrubbed, /redis:\/\/:\[REDACTED\]@127\.0\.0\.1:6379\/0/);
+  assert.match(scrubbed, /postgres:\/\/admin:\[REDACTED\]@db\.internal\/app/);
+  assert.match(scrubbed, /GITHUB_TOKEN=\[REDACTED\]/);
+});
+
+test("Domain B2: Channel 2 permission redaction scrubs every CLI, split-args, header, JSON, subshell, unclosed-quote, and boundary-spanning secret", () => {
+  const cmdCases: Array<{
+    label: string;
+    input: Record<string, unknown>;
+    forbidden: string[];
+  }> = [
+    {
+      label: "export GITHUB_TOKEN=X",
+      input: { command: "export GITHUB_TOKEN=SECRET_VAL_1 && npm test" },
+      forbidden: ["SECRET_VAL_1"],
+    },
+    {
+      label: "TOKEN=X cmd",
+      input: { command: "TOKEN=SECRET_VAL_2 ./deploy.sh" },
+      forbidden: ["SECRET_VAL_2"],
+    },
+    {
+      label: "github_token=X cmd (lowercase)",
+      input: { command: "github_token=SECRET_VAL_3 gh pr list" },
+      forbidden: ["SECRET_VAL_3"],
+    },
+    {
+      label: "docker run -e SECRET_KEY=X app",
+      input: { command: "docker run -e SECRET_KEY=SECRET_VAL_4 app" },
+      forbidden: ["SECRET_VAL_4"],
+    },
+    {
+      label: "docker login -u me -p X",
+      input: { command: "docker login -u me -p SECRET_VAL_5" },
+      forbidden: ["SECRET_VAL_5"],
+    },
+    {
+      label: "mysql -u root -pX",
+      input: { command: "mysql -u root -pSECRET_VAL_6 mydb" },
+      forbidden: ["SECRET_VAL_6"],
+    },
+    {
+      label: "redis-cli -a X",
+      input: { command: "redis-cli -a SECRET_VAL_7 ping" },
+      forbidden: ["SECRET_VAL_7"],
+    },
+    {
+      label: "redis-cli -aX",
+      input: { command: "redis-cli -aSECRET_VAL_8 ping" },
+      forbidden: ["SECRET_VAL_8"],
+    },
+    {
+      label: "curl -uadmin:X",
+      input: { command: "curl -uadmin:SECRET_VAL_9 https://a.com" },
+      forbidden: ["SECRET_VAL_9"],
+    },
+    {
+      label: 'curl -u "user:my pass"',
+      input: { command: 'curl -u "user:my pass" https://a.com' },
+      forbidden: ["my pass"],
+    },
+    {
+      label: "curl --user=admin:X",
+      input: { command: "curl --user=admin:SECRET_VAL_10 https://a.com" },
+      forbidden: ["SECRET_VAL_10"],
+    },
+    {
+      label: "split command + args sshpass -p X",
+      input: {
+        command: "sshpass",
+        args: ["-p", "SECRET_VAL_11", "ssh", "host"],
+      },
+      forbidden: ["SECRET_VAL_11"],
+    },
+    {
+      label: "split command + args docker login -p X",
+      input: {
+        command: "docker",
+        args: ["login", "-u", "me", "-p", "SECRET_VAL_12"],
+      },
+      forbidden: ["SECRET_VAL_12"],
+    },
+    {
+      label:
+        "named flags --client-secret / --db-password / --github-token= / --api-key:",
+      input: {
+        command:
+          "mycli --client-secret SECRET_VAL_13 --db-password SECRET_VAL_14 --github-token=SECRET_VAL_15 --api-key:SECRET_VAL_16",
+      },
+      forbidden: [
+        "SECRET_VAL_13",
+        "SECRET_VAL_14",
+        "SECRET_VAL_15",
+        "SECRET_VAL_16",
+      ],
+    },
+    {
+      label: "HTTP headers -H separated / attached / Authorization",
+      input: {
+        command:
+          'curl -H \'X-Api-Key: SECRET_VAL_17\' -H "PRIVATE-TOKEN: SECRET_VAL_18" -H"Authorization: Token SECRET_VAL_19" https://a.com',
+      },
+      forbidden: ["SECRET_VAL_17", "SECRET_VAL_18", "SECRET_VAL_19"],
+    },
+    {
+      label: "escaped JSON payload",
+      input: {
+        command: 'curl -d "{\\"password\\":\\"SECRET_VAL_20\\"}" https://a.com',
+      },
+      forbidden: ["SECRET_VAL_20"],
+    },
+    {
+      label: "plain JSON payload",
+      input: {
+        command: 'curl -d \'{"client_secret":"SECRET_VAL_21"}\' https://a.com',
+      },
+      forbidden: ["SECRET_VAL_21"],
+    },
+    {
+      label: "truncated malformed JSON",
+      input: { command: 'curl -d \'{"password":"SECRET_VAL_22' },
+      forbidden: ["SECRET_VAL_22"],
+    },
+    {
+      label: "array command",
+      input: { command: ["docker", "login", "-p", "SECRET_VAL_23"] },
+      forbidden: ["SECRET_VAL_23"],
+    },
+    {
+      label: "stringified JSON array command",
+      input: { command: '["docker","login","-p","SECRET_VAL_24"]' },
+      forbidden: ["SECRET_VAL_24"],
+    },
+    {
+      label: "nested bash -c subshell",
+      input: {
+        command:
+          "bash -c \"export GITHUB_TOKEN=SECRET_VAL_25 && curl -H 'X-Api-Key: SECRET_VAL_26' https://example.com?access_token=SECRET_VAL_27\"",
+      },
+      forbidden: ["SECRET_VAL_25", "SECRET_VAL_26", "SECRET_VAL_27"],
+    },
+    {
+      label: "unclosed quote Fail-Closed",
+      input: { command: 'curl -H "X-Api-Key: SECRET_VAL_28' },
+      forbidden: ["SECRET_VAL_28"],
+    },
+    {
+      label: "truncation-boundary secret spanning chars 235-255",
+      input: {
+        command: `echo ${"a".repeat(205)} --token BOUNDARY_SECRET_999999999999999 ${"b".repeat(80)}`,
+      },
+      forbidden: ["BOUNDARY_SECRET", "999999"],
+    },
+  ];
+
+  for (const tc of cmdCases) {
+    const details = extractPermissionNoticeDetails({
+      pendingItem: {
+        id: "perm-b2",
+        name: "Bash",
+        description: `Execute ${tc.label}`,
+        input: tc.input,
+      },
+      toolName: "Bash",
+    });
+    const notice = buildCoordinatorSubagentPermissionNotice({
+      role: "devops",
+      agentId: "ops-b2",
+      title: "DevOps",
+      toolName: "Bash",
+      description: details.description,
+      inputSummary: details.inputSummary,
+    });
+    for (const secret of tc.forbidden) {
+      assert.ok(
+        !notice.includes(secret),
+        `[${tc.label}] leaked secret "${secret}" in:\n${notice}`,
+      );
+    }
+    assert.match(
+      notice,
+      /\[REDACTED\]/,
+      `[${tc.label}] expected [REDACTED] marker in:\n${notice}`,
+    );
+  }
+
+  // Negative controls: non-secret short flags and non-secret identifiers stay intact
+  assert.equal(
+    redactPermissionCommand("mkdir -p /tmp/work"),
+    "mkdir -p /tmp/work",
+  );
+  assert.equal(redactPermissionCommand("git log -p -n 1"), "git log -p -n 1");
+  assert.equal(
+    redactPermissionSummary(
+      "author=alice monkey=1 keyboard=us tokenize=true bypass=false",
+    ),
+    "author=alice monkey=1 keyboard=us tokenize=true bypass=false",
+  );
+  // Idempotency check
+  const sample = "command: docker login -u me -p [REDACTED]";
+  assert.equal(redactPermissionSummary(sample), sample);
 });
