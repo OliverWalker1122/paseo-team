@@ -624,7 +624,12 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
         // Same provider as coordinator -> MUST be skipped automatically
         { model: "claude/claude-opus-5-5", thinking: "high" },
         // Cross-provider backup -> selected!
-        { model: "codex/gpt-6.2-astra", thinking: "high", mode: "auto" },
+        {
+          model: "codex/gpt-6.2-astra",
+          thinking: "high",
+          mode: "auto",
+          speed: "priority",
+        },
       ],
       maxHandoffs: 3,
       triggerOnOverload: false,
@@ -787,7 +792,9 @@ test("CoordinatorFailoverManager hands off ONLY coordinator cross-provider, pres
     provider: string;
     thinkingOptionId?: string;
     modeId?: string;
+    options?: unknown;
   };
+  assert.deepEqual(createdConfig.options, { service_tier: "priority" });
   assert.equal(createdConfig.provider, "codex/gpt-6.2-astra");
   assert.equal(createdConfig.thinkingOptionId, "high");
   assert.equal(createdConfig.modeId, "auto");
@@ -1770,7 +1777,10 @@ test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continu
       Standard: {
         developer: {
           model: "claude/claude-opus-5-5",
-          fallbacks: [{ model: "codex/gpt-6.2-astra", thinking: "high" }],
+          speed: true,
+          fallbacks: [
+            { model: "codex/gpt-6.2-astra", thinking: "high", speed: "flex" },
+          ],
         },
         codeReviewers: [{ model: "antigravity/gemini-4-neon" }],
         planReviewers: [{ model: "antigravity/gemini-4-neon" }],
@@ -1869,6 +1879,9 @@ test("Boundary 4 (Parallel Developer #1 hits 5h limit while Developer #2 continu
   assert.equal(env.createdAgents.length, 1);
   const newDev = env.createdAgents[0];
   assert.equal(newDev.options.parent, "coord-p");
+  assert.deepEqual((newDev.options.config as { options: unknown }).options, {
+    service_tier: "flex",
+  });
   assert.deepEqual(newDev.options.labels, {
     "paseo.parent-agent-id": "coord-p",
     [TEAM_ROLE_LABEL_KEY]: "developer",

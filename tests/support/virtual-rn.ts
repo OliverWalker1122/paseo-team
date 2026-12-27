@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import ts from "typescript";
 
 export interface RenderedNode {
@@ -249,6 +250,11 @@ export function createUiSandbox({
 }) {
   const uiSandbox = {
     renderer: new StatefulTreeRenderer(defaultHovered),
+    queries: new QueryClient(),
+    QueryObserver,
+    listControls: async (
+      _draft: Record<string, unknown>,
+    ): Promise<unknown> => ({ controls: [] }),
     locale: "zh-CN",
     workspaces: new Map<
       string,
@@ -268,6 +274,8 @@ export function createUiSandbox({
     },
     reset(options?: { defaultHovered: boolean }) {
       this.renderer.unmount();
+      this.queries.clear();
+      this.listControls = async () => ({ controls: [] });
       this.renderer = new StatefulTreeRenderer(
         options?.defaultHovered ?? defaultHovered,
       );
@@ -289,6 +297,7 @@ const VIRTUAL_SPECIFIERS: Record<string, string> = {
   react: `${VIRTUAL_PREFIX}react.mjs`,
   "react/jsx-runtime": `${VIRTUAL_PREFIX}jsx-runtime.mjs`,
   "react-native": `${VIRTUAL_PREFIX}react-native.mjs`,
+  "@tanstack/react-query": `${VIRTUAL_PREFIX}react-query.mjs`,
   "@getpaseo/plugin/client": `${VIRTUAL_PREFIX}paseo-client.mjs`,
   "@getpaseo/plugin/client/ui": `${VIRTUAL_PREFIX}paseo-client-ui.mjs`,
 };
@@ -346,12 +355,32 @@ registerHooks({
         `,
       };
     }
+    if (url === VIRTUAL_SPECIFIERS["@tanstack/react-query"]) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: `
+          export function useQuery(options) {
+            const sb = globalThis.__paseoUiSandbox;
+            const observer = sb.renderer.useMemo(
+              () => new sb.QueryObserver(sb.queries, options),
+              [JSON.stringify(options.queryKey)]
+            );
+            sb.renderer.useEffect(() => observer.subscribe(() => {}), [observer]);
+            return observer.getCurrentResult();
+          }
+        `,
+      };
+    }
     if (url === VIRTUAL_SPECIFIERS["@getpaseo/plugin/client"]) {
       return {
         format: "module",
         shortCircuit: true,
         source: `
           const sb = () => globalThis.__paseoUiSandbox;
+          export function usePaseo() {
+            return { providers: { listControls: sb().listControls } };
+          }
           export function defineTranslations(config) {
             return {
               resources: config.resources,

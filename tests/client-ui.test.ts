@@ -2287,6 +2287,107 @@ async function openTeamSetup(
   return { find, press, type, change, text, saves, flush };
 }
 
+test("Setup requests speed controls on demand and saves only the chosen role or backup", async () => {
+  const bundle = setupBundle();
+  const developer = {
+    model: "main/preferred",
+    thinking: "high",
+    mode: "read-only",
+    focus: "支付",
+    fallbacks: [{ model: "other/other-model" }],
+  };
+  bundle.config.teams.A.developer = developer;
+  bundle.config.coordinatorFailover!.fallbacks = [{ model: "main/first" }];
+  const { press, flush, text, saves } = await openTeamSetup(bundle, "/speed");
+  const drafts: Record<string, unknown>[] = [];
+  uiSandbox.listControls = async (draft) => {
+    drafts.push(draft);
+    return draft.provider === "other/other-model"
+      ? {
+          controls: [{ type: "toggle", key: "fast_mode", label: "Fast" }],
+          options: { fast_mode: true },
+        }
+      : {
+          controls: [
+            { type: "toggle", key: "plan_mode", label: "Plan" },
+            {
+              type: "select",
+              key: "service_tier",
+              choices: [
+                { value: "default", label: "Normal" },
+                { value: "flex", label: "Flex" },
+                { value: "priority", label: "Fast" },
+              ],
+            },
+          ],
+          options: { service_tier: "default" },
+        };
+  };
+  assert.doesNotMatch(text(), /Fast|Flex/);
+  press("开发者 · 速度");
+  await flush();
+  assert.deepEqual(drafts, [
+    {
+      provider: "main/preferred",
+      cwd: "/speed",
+      modeId: "read-only",
+      thinkingOptionId: "high",
+    },
+  ]);
+  assert.match(text(), /跟随宿主默认速度 Normal/);
+  assert.doesNotMatch(text(), /Plan/);
+  press("Fast");
+  await flush();
+  assert.deepEqual(saves[0].teams.A.developer, {
+    ...developer,
+    speed: "priority",
+  });
+  assert.deepEqual(saves[0].teams.B, bundle.config.teams.B);
+  press("开发者 · 备用 (1)");
+  press("备用 #1 · 速度");
+  await flush();
+  press("Normal");
+  await flush();
+  assert.equal(saves[1].teams.A.developer.fallbacks?.[0].speed, false);
+  press("开发者 · 备用 (1)");
+  press("主控 · 备用 (1)");
+  press("备用 #1 · 速度");
+  await flush();
+  press("Flex");
+  await flush();
+  assert.equal(saves[2].coordinatorFailover?.fallbacks[0].speed, "flex");
+  assert.equal(saves[2].teams.A.developer.speed, "priority");
+  press("main / preferred");
+  press("first main/first");
+  assert.match(text(), /速度\s*·\s*Fast\s*→\s*跟随宿主默认速度/);
+  press("确认变更");
+  await flush();
+  assert.equal(saves[3].teams.A.developer.speed, undefined);
+  assert.equal(saves[3].teams.A.developer.fallbacks?.[0].speed, false);
+});
+
+test("Setup allows clearing a saved speed after errors and shows no fabricated tiers", async () => {
+  const bundle = setupBundle();
+  bundle.config.teams.A.expert = { model: "other/other-model", speed: true };
+  const { press, flush, text, saves } = await openTeamSetup(bundle, "", "en");
+  let attempts = 0;
+  uiSandbox.listControls = async ({ cwd }) => {
+    assert.equal(cwd, "~");
+    return ++attempts === 1 ? { error: "offline" } : { controls: [] };
+  };
+  press("Expert · Speed");
+  await flush();
+  assert.match(text(), /Could not load speed options/);
+  press("Retry");
+  await flush();
+  assert.match(text(), /no speed options/);
+  assert.doesNotMatch(text(), /Normal|Flex/);
+  assert.equal(saves.length, 0);
+  press("Use host default");
+  await flush();
+  assert.deepEqual(saves[0].teams.A.expert, { model: "other/other-model" });
+});
+
 test("TeamConfigView previews real default and independent reviewer models, then fills only missing seats once", async () => {
   const bundle = setupBundle();
   const preset = bundle.config.teams.A;

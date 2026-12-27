@@ -24,7 +24,8 @@ export const UI_TEXT = {
     configureTeam: "Setup",
 
     // Setup page
-    setupIntro: "Pick a model for each role. Model changes save automatically.",
+    setupIntro:
+      "Choose a model and speed for each role. Changes save automatically.",
     loadingSetup: "Refreshing…",
     setupLoadError: "Could not load presets. Reopen Setup to retry.",
     missingModels: "Roles without a model",
@@ -92,13 +93,22 @@ export const UI_TEXT = {
     devopsResetBtn: "Follow Developer",
     effortLabel: "Reasoning effort",
     effortDefault: "Model default",
+    speedLabel: "Speed",
+    speedDefault: "Use host default",
+    speedHint:
+      "Fast may use more quota or cost more. Changes apply to new sessions.",
+    speedUnavailable: "This model offers no speed options.",
+    speedError: "Could not load speed options.",
+    speedRetry: "Retry",
+    speedMissing:
+      "The saved speed is no longer listed. Choose another speed or use the host default.",
     modeLabel: "Permission mode",
     modeDefault: "Default",
     modeDefaultOption: "Automatic",
     unknownMode: "Mode unknown",
     confirmChangeTitle: "Review changes",
     changeWarning:
-      "This change may grant more access or replace your current settings. Check the permission mode and reasoning effort before saving.",
+      "This change may grant more access or replace your current settings. Check the changes before saving.",
     confirmChange: "Confirm change",
     sectionReview: "Code review",
     sectionReviewInfo:
@@ -333,7 +343,7 @@ export const UI_TEXT = {
     configureTeam: "配置",
 
     // Setup page
-    setupIntro: "为每个角色选择模型，模型变更自动保存。",
+    setupIntro: "为每个角色选择模型和速度，变更自动保存。",
     loadingSetup: "刷新中…",
     setupLoadError: "加载预设失败，请重新打开配置重试。",
     missingModels: "尚未设置模型的角色",
@@ -397,13 +407,19 @@ export const UI_TEXT = {
     devopsResetBtn: "恢复跟随开发者",
     effortLabel: "推理强度",
     effortDefault: "模型默认",
+    speedLabel: "速度",
+    speedDefault: "跟随宿主默认速度",
+    speedHint: "Fast 可能消耗更多额度或产生额外费用。更改只对新会话生效。",
+    speedUnavailable: "此模型未提供速度选项。",
+    speedError: "无法加载速度选项。",
+    speedRetry: "重试",
+    speedMissing: "已保存的速度不在当前选项中，请重新选择或恢复默认速度。",
     modeLabel: "权限模式",
     modeDefault: "默认权限",
     modeDefaultOption: "自动选择",
     unknownMode: "权限未确定",
     confirmChangeTitle: "核对变更",
-    changeWarning:
-      "此变更可能扩大权限或替换当前设置。请核对权限模式和推理强度后再保存。",
+    changeWarning: "此变更可能扩大权限或替换当前设置。请核对以下变更后再保存。",
     confirmChange: "确认变更",
     sectionReview: "代码审查",
     sectionReviewInfo:

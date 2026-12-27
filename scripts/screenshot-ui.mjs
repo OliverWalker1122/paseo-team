@@ -202,6 +202,11 @@ const scenes = [
     1280,
     ["History (24)", "Archived", "Load more", "Export audit log"],
   ],
+  [
+    "20-setup-modal-speed-light-zh",
+    390,
+    ["速度 · 开发者", "跟随宿主默认速度", "Normal", "Flex", "Fast", "额外费用"],
+  ],
 ].map(([name, width, mustContainText, rows]) => {
   const [id, kind] = name.split("-");
   const popover = kind === "popover";
@@ -252,6 +257,7 @@ function configBundle({ id, lang }) {
   const developer = {
     model: "codex/gpt-5.4",
     thinking: "high",
+    speed: "priority",
     mode:
       id === "02" ? "full-access" : id === "06" ? "workspace-write" : undefined,
     focus: zh ? "数据一致性" : "Data consistency",
@@ -557,7 +563,25 @@ async function renderScene(scene) {
     renderer.rerender();
     if (id === "03")
       await press(t.devRoleTitle + " · " + t.roleFallbacksBtn(2));
-    if (scene.modal) await press("codex / GPT-5.4");
+    if (id === "20") {
+      sandbox.listControls = async () => ({
+        controls: [
+          {
+            key: "service_tier",
+            type: "select",
+            defaultValue: "default",
+            choices: [
+              { value: "default", label: "Normal" },
+              { value: "flex", label: "Flex" },
+              { value: "priority", label: "Fast" },
+            ],
+          },
+        ],
+      });
+      await press(t.devRoleTitle + " · " + t.speedLabel);
+      await flushAsync();
+      renderer.rerender();
+    } else if (scene.modal) await press("codex / GPT-5.4");
     if (id === "06") await press("Gemini Flash gemini/flash");
   } else if (kind === "graph") {
     const tree = graph(scene);
@@ -839,6 +863,7 @@ const icons = {
   Users:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><path d="M16 3.128a4 4 0 0 1 0 7.744"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><circle cx="9" cy="7" r="4"/>',
   X: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  Zap: '<path d="M13 2 3 14h8l-1 8 11-13h-9z"/>',
 };
 
 function escapeHtml(value) {

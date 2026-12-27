@@ -23,7 +23,7 @@ paseo plugin add git:OliverWalker1122/paseo-team
 A Git install uses the remote repository. Local changes are visible only in a checkout that contains them. See [Contributing](./CONTRIBUTING.md) for development and local testing.
 
 1. Open **Team → Setup** or run `/paseo-team setup`. Select a preset. The Coordinator uses the current chat's model.
-2. Choose **Preview suggestions**, check the models and select **Apply suggestions**. Choose any remaining models manually, including the on-demand Expert. Check reasoning effort and permissions on every primary and backup.
+2. Choose **Preview suggestions**, check the models and select **Apply suggestions**. Choose any remaining models manually, including the on-demand Expert. Check reasoning effort, speed and permissions on every primary and backup.
 3. Turn on **Team mode** in a new workspace, draft or existing chat. Alternatively, send a goal in an idle chat.
 
 ```text
@@ -61,7 +61,8 @@ In round two, reviewers who raised blockers check the accepted fixes and look fo
 - Use **Instructions** (stored in `coordinatorFocus` / seat `focus` for Schema 5 compatibility) to add multiline role-specific instructions up to 2,000 UTF-16 units after trimming. Members follow them alongside their role guide without overriding core role or safety/permission boundaries, and reviewers still keep full first-round scope, severity thresholds and verdict format. A new assignment includes the seat's instructions; follow-ups are sent verbatim; backup handoff can carry the primary seat's instructions.
 - Drag the handles in **Setup** to reorder Code Reviewers. Plan review shares their order, instructions and backups until you enable **Separate plan reviewers**. You can then reorder Plan Reviewers independently. Switching back saves the shared settings. You can restore the separate seats during the same edit session.
 - Dispatch can flag a reviewer using the same model as the Developer or Expert across presets. Passing `preset` to `paseo_team_dispatch` affects only that assignment. Use `/paseo-team use <preset>` to save a choice for the chat. Reused sessions keep their existing model.
-- Model changes save automatically. A manual switch that could relax permissions or lose an explicit effort setting shows a comparison for confirmation. Check the actual provider mode before starting. Provider defaults vary.
+- Choose **Speed** next to reasoning effort for each member and backup, including Coordinator backups. Paseo supplies the available choices, such as Normal, Flex and Fast. Leave speed unset to inherit the host default or select Normal to turn Fast off. Fast may cost more or use more quota. Speed affects new sessions only. Choosing the team preset named Fast does not enable faster processing.
+- Model changes save automatically. Switching models resets the speed for that seat. A switch that clears a speed or effort setting or could relax permissions shows a comparison for confirmation. Check the actual provider mode before starting. Provider defaults vary.
 
 ### Commands and live status
 

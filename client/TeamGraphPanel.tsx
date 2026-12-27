@@ -1226,12 +1226,14 @@ function GraphEmptyState({
 }
 
 function ConversationGraphPanelContent({
+  hostId,
   theme,
   layout,
   workspaceId,
   agentId,
   navigation,
 }: {
+  hostId?: string;
   theme: PluginTheme;
   layout: PluginWorkspacePanelProps["layout"];
   workspaceId: string;
@@ -1369,6 +1371,7 @@ function ConversationGraphPanelContent({
           </View>
         </View>
         <TeamConfigView
+          hostId={hostId}
           theme={theme}
           compact={layout.compact}
           cwd={directory || undefined}
@@ -1471,6 +1474,7 @@ function ConversationGraphPanelContent({
 }
 
 export function ConversationTeamScreen({
+  host,
   theme,
   layout,
   params,
@@ -1480,6 +1484,7 @@ export function ConversationTeamScreen({
   const agentId = params?.agentId?.trim() || undefined;
   return (
     <ConversationGraphPanelContent
+      hostId={host?.id}
       key={`${workspaceId}:${agentId ?? ""}`}
       theme={theme}
       layout={layout}
@@ -1491,6 +1496,7 @@ export function ConversationTeamScreen({
 }
 
 export function AgentConversationGraphPanel({
+  host,
   theme,
   layout,
   workspaceId,
@@ -1501,6 +1507,7 @@ export function AgentConversationGraphPanel({
   const targetAgentId = params?.agentId ?? agentId;
   return (
     <ConversationGraphPanelContent
+      hostId={host?.id}
       key={`${workspaceId}:${targetAgentId ?? ""}`}
       theme={theme}
       layout={layout}
@@ -1512,6 +1519,7 @@ export function AgentConversationGraphPanel({
 }
 
 export function WorkspaceConversationGraphPanel({
+  host,
   theme,
   layout,
   workspaceId,
@@ -1529,6 +1537,7 @@ export function WorkspaceConversationGraphPanel({
 
   return (
     <ConversationGraphPanelContent
+      hostId={host?.id}
       key={`${workspaceId}:${focusedAgentId ?? ""}`}
       theme={theme}
       layout={layout}
@@ -1857,6 +1866,7 @@ function visibleHistory(
 }
 
 export function GlobalTeamGraphScreen({
+  host,
   theme,
   layout,
   params,
@@ -2043,6 +2053,7 @@ export function GlobalTeamGraphScreen({
 
       {tab === "config" ? (
         <TeamConfigView
+          hostId={host?.id}
           theme={theme}
           compact={layout.compact}
           cwd={params?.cwd || undefined}

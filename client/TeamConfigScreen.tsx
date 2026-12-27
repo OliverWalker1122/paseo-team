@@ -1,5 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
+import {
+  type PluginSurfaceProps,
+  usePaseo,
+  useRpc,
+} from "@getpaseo/plugin/client";
+import { useQuery } from "@tanstack/react-query";
 import {
   Icon,
   Loading,
@@ -126,6 +131,7 @@ function modeChoicesFor(
 function PickerButton({
   theme,
   label,
+  accessibilityLabel,
   minWidth,
   maxWidth = "100%",
   detail,
@@ -139,6 +145,7 @@ function PickerButton({
 }: {
   theme: PluginTheme;
   label: string;
+  accessibilityLabel?: string;
   minWidth: number;
   maxWidth?: number | "100%";
   detail?: string;
@@ -163,7 +170,7 @@ function PickerButton({
     <View ref={anchorRef} style={sizing}>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={label}
+        accessibilityLabel={accessibilityLabel ?? label}
         disabled={disabled}
         onHoverIn={() => onHoverPicker?.(anchorRef.current, label, detail)}
         onHoverOut={dismiss}
@@ -374,8 +381,118 @@ function DiffRow({
   );
 }
 
-/** One settings row per role: model + effort + mode pickers, plus optional collapsible backups and remove button. */
+type Speed = BaseRoleModelSpecDto["speed"];
+type SpeedScope = Pick<TeamConfigProps, "hostId" | "cwd">;
+
+function speedLabel(value: NonNullable<Speed>) {
+  if (value === false || value === "default") return "Normal";
+  // Codex can advertise Fast as "priority". Keep the raw id for dispatch.
+  return value === true || value === "priority" ? "Fast" : capitalize(value);
+}
+
+// Some providers open a draft session for listControls. Only ask when the
+// picker opens, and keep unrelated provider options out of the query cache.
+function SpeedOptions({
+  theme,
+  lang,
+  scope,
+  spec,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  lang: UiLanguage;
+  scope: SpeedScope;
+  spec: BaseRoleModelSpecDto;
+  onSelect: (speed: Speed) => void;
+}) {
+  const t = UI_TEXT[lang];
+  const paseo = usePaseo();
+  const draft = {
+    provider: spec.model,
+    cwd: scope.cwd || "~",
+    modeId: spec.mode,
+    thinkingOptionId: spec.thinking,
+  };
+  const query = useQuery({
+    queryKey: ["paseo-team", "speed", scope.hostId, draft],
+    retry: false,
+    refetchOnWindowFocus: false,
+    queryFn: async () => {
+      const { controls, error, options } =
+        await paseo.providers.listControls(draft);
+      if (error) throw new Error("Speed options unavailable");
+      const control = controls?.find(
+        (c) =>
+          (c.key === "service_tier" && c.type === "select") ||
+          (c.key === "fast_mode" && c.type === "toggle"),
+      );
+      if (!control) return { choices: [] };
+      const choices =
+        control.type === "select"
+          ? control.choices
+          : [
+              { value: false, label: "Normal" },
+              { value: true, label: control.label },
+            ];
+      const inherited = options?.[control.key] ?? control.defaultValue;
+      return {
+        choices,
+        defaultLabel: choices.find((c) => c.value === inherited)?.label,
+      };
+    },
+  });
+  const choices = query.isSuccess ? query.data.choices : [];
+  const hint = { color: theme.colors.foregroundMuted, fontSize: 13 };
+  return (
+    <>
+      {query.isPending ? (
+        <Loading />
+      ) : query.isError ? (
+        <>
+          <Text style={hint}>{t.speedError}</Text>
+          <ActionButton
+            theme={theme}
+            label={t.speedRetry}
+            onPress={() => void query.refetch()}
+          />
+        </>
+      ) : (
+        <Text style={hint}>
+          {choices.length ? t.speedHint : t.speedUnavailable}
+        </Text>
+      )}
+      {query.isSuccess &&
+      spec.speed !== undefined &&
+      !choices.some((c) => c.value === spec.speed) ? (
+        <Text style={{ ...hint, color: theme.colors.statusWarning }}>
+          {t.speedMissing}
+        </Text>
+      ) : null}
+      {choices.length || spec.speed !== undefined ? (
+        <OptionRow
+          theme={theme}
+          title={t.speedDefault}
+          subtitle={query.data?.defaultLabel}
+          selected={spec.speed === undefined}
+          onPress={() => onSelect(undefined)}
+        />
+      ) : null}
+      {choices.map(({ value, label }) => (
+        <OptionRow
+          key={String(value)}
+          theme={theme}
+          title={label}
+          selected={spec.speed === value}
+          onPress={() => onSelect(value)}
+        />
+      ))}
+    </>
+  );
+}
+
+/** Each primary role and each backup owns its model, effort, speed and mode. */
 function RoleModelRow({
+  scope,
   onHoverPicker,
   theme,
   compact,
@@ -395,6 +512,7 @@ function RoleModelRow({
   onRemove,
   onChange,
 }: {
+  scope: SpeedScope;
   theme: PluginTheme;
   compact: boolean;
   lang: UiLanguage;
@@ -418,7 +536,7 @@ function RoleModelRow({
   const [dialog, setDialog] = useState<
     | {
         owner: RoleModelSpecDto;
-        view: "model" | "effort" | "mode";
+        view: "model" | "effort" | "speed" | "mode";
       }
     | {
         owner: RoleModelSpecDto;
@@ -467,6 +585,7 @@ function RoleModelRow({
     confirm: t.confirmChangeTitle,
     model: t.selectModelTitle,
     effort: t.effortLabel,
+    speed: t.speedLabel,
     mode: t.modeLabel,
   };
   const filteredGroups = useMemo(() => {
@@ -508,7 +627,7 @@ function RoleModelRow({
       !nextMode ||
       isDangerousModeId(nextMode) ||
       (!initialAuto && nextMode !== effectiveMode && nextMode !== "read-only");
-    if (losesMode || losesEffort || mayRaise) {
+    if (losesMode || losesEffort || spec.speed !== next.speed || mayRaise) {
       setDialog({ owner: spec, view: "confirm", next, nextMode });
     } else {
       apply(next);
@@ -530,10 +649,9 @@ function RoleModelRow({
         : supportsEffort(model, model.defaultThinkingId)
           ? model.defaultThinkingId
           : undefined;
-    checkChange(
-      { ...spec, model: model.fullId, thinking, mode },
-      mode ?? automaticMode(provider, role),
-    );
+    const next = { ...spec, model: model.fullId, thinking, mode };
+    delete next.speed;
+    checkChange(next, mode ?? automaticMode(provider, role));
   };
 
   const selectMode = (id: string) => {
@@ -579,6 +697,21 @@ function RoleModelRow({
           label={effortLabel}
           onPress={() => setDialog({ owner: spec, view: "effort" })}
         />
+        {currentModel !== "auto" ? (
+          <PickerButton
+            theme={theme}
+            minWidth={82}
+            icon="Zap"
+            accessibilityLabel={`${title} · ${t.speedLabel}`}
+            label={
+              spec.speed === undefined ? t.speedLabel : speedLabel(spec.speed)
+            }
+            detail={spec.speed === undefined ? t.speedDefault : t.speedLabel}
+            muted={spec.speed === undefined}
+            onHoverPicker={onHoverPicker}
+            onPress={() => setDialog({ owner: spec, view: "speed" })}
+          />
+        ) : null}
         <PickerButton
           theme={theme}
           minWidth={112}
@@ -714,6 +847,12 @@ function RoleModelRow({
                   {t.effortLabel} · {spec.thinking ?? t.effortDefault} →{" "}
                   {picker.next.thinking ?? t.effortDefault}
                 </DiffRow>
+                {spec.speed !== undefined &&
+                picker.next.speed !== spec.speed ? (
+                  <DiffRow theme={theme}>
+                    {t.speedLabel} · {speedLabel(spec.speed)} → {t.speedDefault}
+                  </DiffRow>
+                ) : null}
                 <View
                   style={{
                     flexDirection: "row",
@@ -783,6 +922,19 @@ function RoleModelRow({
                   ))
                 )}
               </>
+            ) : picker.view === "speed" ? (
+              <SpeedOptions
+                theme={theme}
+                lang={lang}
+                spec={spec}
+                scope={scope}
+                onSelect={(speed) => {
+                  if (speed === spec.speed) return closePicker();
+                  const next = { ...spec, speed };
+                  if (speed === undefined) delete next.speed;
+                  apply(next);
+                }}
+              />
             ) : picker.view === "effort" ? (
               [
                 { id: AUTO_EFFORT, label: t.effortDefault },
@@ -878,6 +1030,7 @@ function RoleModelRow({
             <>
               {roleFallbacks.map((fb, idx) => (
                 <RoleModelRow
+                  scope={scope}
                   onHoverPicker={onHoverPicker}
                   key={`${title}-fb-${idx}`}
                   theme={theme}
@@ -889,13 +1042,8 @@ function RoleModelRow({
                   providers={providers}
                   onChange={(next) => {
                     if (!next) return;
-                    const base: BaseRoleModelSpecDto = {
-                      model: next.model,
-                      ...(next.thinking ? { thinking: next.thinking } : {}),
-                      ...(next.mode ? { mode: next.mode } : {}),
-                    };
                     onFallbacksChange(
-                      roleFallbacks.map((item, i) => (i === idx ? base : item)),
+                      roleFallbacks.map((item, i) => (i === idx ? next : item)),
                     );
                   }}
                   onRemove={() =>
@@ -1260,7 +1408,7 @@ function ModelSuggestions({
   );
 }
 
-// Last bundle per cwd: reopening Team renders at once and refreshes in the background.
+// Reopen instantly from the same host and directory, then refresh in the background.
 const bundleCache = new Map<string, ConfigBundleDto>();
 
 function initialTeamName(res: ConfigBundleDto): string {
@@ -1275,14 +1423,21 @@ function initialTeamName(res: ConfigBundleDto): string {
 interface TeamConfigProps {
   theme: PluginTheme;
   compact: boolean;
+  hostId?: string;
   cwd?: string;
 }
 
 export function TeamConfigView(props: TeamConfigProps) {
-  return <TeamConfigEditor key={props.cwd ?? ""} {...props} />;
+  return (
+    <TeamConfigEditor
+      key={JSON.stringify([props.hostId, props.cwd])}
+      {...props}
+    />
+  );
 }
 
-function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
+function TeamConfigEditor(props: TeamConfigProps) {
+  const { theme, compact, cwd } = props;
   const toast = useToast();
   const lang = useUiLanguage();
   const getBundle = useRpc(getConfigBundleRpc);
@@ -1325,7 +1480,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
     });
   };
 
-  const cacheKey = cwd ?? "";
+  const cacheKey = JSON.stringify([props.hostId, cwd]);
   const cached = bundleCache.get(cacheKey) ?? null;
   const [selection, setSelection] = useState({
     bundle: cached,
@@ -1646,7 +1801,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
         accessibilityState={{ busy: !ready }}
         style={{
           width: "100%",
-          maxWidth: 880,
+          maxWidth: 1040,
           alignSelf: "center",
           gap: 22,
         }}
@@ -1912,6 +2067,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                     <>
                       {failover.fallbacks.map((spec, idx) => (
                         <RoleModelRow
+                          scope={props}
                           onHoverPicker={onHoverPicker}
                           key={`coord-fallback-${idx}`}
                           theme={theme}
@@ -1923,15 +2079,8 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                           providers={bundle.providers}
                           onChange={(next) => {
                             if (!next) return;
-                            const base: BaseRoleModelSpecDto = {
-                              model: next.model,
-                              ...(next.thinking
-                                ? { thinking: next.thinking }
-                                : {}),
-                              ...(next.mode ? { mode: next.mode } : {}),
-                            };
                             const updated = failover.fallbacks.map((item, i) =>
-                              i === idx ? base : item,
+                              i === idx ? next : item,
                             );
                             updateFailover({ fallbacks: updated });
                           }}
@@ -2023,6 +2172,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             >
               <SettingsCard>
                 <RoleModelRow
+                  scope={props}
                   onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
@@ -2053,6 +2203,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             <SettingsSection title={t.sectionDevops} info={t.sectionDevopsInfo}>
               <SettingsCard>
                 <RoleModelRow
+                  scope={props}
                   onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
@@ -2159,6 +2310,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                   }
                   renderItem={(rev, idx, meta) => (
                     <RoleModelRow
+                      scope={props}
                       onHoverPicker={onHoverPicker}
                       theme={theme}
                       compact={compact}
@@ -2224,6 +2376,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
             >
               <SettingsCard>
                 <RoleModelRow
+                  scope={props}
                   onHoverPicker={onHoverPicker}
                   theme={theme}
                   compact={compact}
@@ -2285,6 +2438,7 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
                       }
                       renderItem={(rev, idx, meta) => (
                         <RoleModelRow
+                          scope={props}
                           onHoverPicker={onHoverPicker}
                           theme={theme}
                           compact={compact}
@@ -2572,8 +2726,11 @@ function TeamConfigEditor({ theme, compact, cwd }: TeamConfigProps) {
 }
 
 export function SettingsTeamConfigSurface({
+  host,
   theme,
   layout,
 }: PluginSurfaceProps) {
-  return <TeamConfigView theme={theme} compact={layout.compact} />;
+  return (
+    <TeamConfigView hostId={host?.id} theme={theme} compact={layout.compact} />
+  );
 }

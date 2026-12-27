@@ -70,6 +70,7 @@ import {
   type LiveAgentRecord,
   memberSpec,
   resolveConversationDirectives,
+  resolveModelConfig,
   resolveCurrentRosterSnapshot,
   resolveTeamGuideForCwd,
   type RosterSnapshot,
@@ -443,11 +444,7 @@ function resolveCoordinatorLaunchConfig(options: {
   catalog: ProviderCatalogItemDto[];
   role?: AgentRoleDto;
   inheritUnattended?: boolean;
-}): {
-  provider: string;
-  modeId?: string;
-  thinkingOptionId?: string;
-} {
+}) {
   const { spec, catalog, role } = options;
   const providerId = spec.model.split("/")[0] ?? spec.model;
   const catEntry = catalog.find((c) => c.provider === providerId);
@@ -482,24 +479,7 @@ function resolveCoordinatorLaunchConfig(options: {
     modeId = catEntry.defaultModeId;
   }
 
-  let thinkingOptionId =
-    spec.thinking && spec.thinking !== "auto" ? spec.thinking : undefined;
-  if (thinkingOptionId && catEntry && catEntry.models.length > 0) {
-    const modelEntry = catEntry.models.find((m) => m.fullId === spec.model);
-    if (
-      modelEntry &&
-      modelEntry.thinkingOptions.length > 0 &&
-      !modelEntry.thinkingOptions.some((t) => t.id === thinkingOptionId)
-    ) {
-      thinkingOptionId = modelEntry.defaultThinkingId;
-    }
-  }
-
-  return {
-    provider: spec.model,
-    ...(modeId ? { modeId } : {}),
-    ...(thinkingOptionId ? { thinkingOptionId } : {}),
-  };
+  return resolveModelConfig(spec, catEntry, modeId);
 }
 
 function asMetadataRecord(raw: unknown): Record<string, unknown> {
@@ -5020,13 +5000,7 @@ export class CoordinatorFailoverManager {
       }
 
       const createPayload = {
-        config: {
-          provider: launch.provider,
-          ...(launch.modeId ? { modeId: launch.modeId } : {}),
-          ...(launch.thinkingOptionId
-            ? { thinkingOptionId: launch.thinkingOptionId }
-            : {}),
-        },
+        config: launch,
         parent: activeCoordId,
         title: oldAgent.title?.trim() || subRole,
         prompt: subPrompt,
@@ -6117,13 +6091,7 @@ export class CoordinatorFailoverManager {
 
       // Create sibling Agent tab in the SAME workspace (NO `parent`, NEVER archive old coordinator!)
       const createPayload = {
-        config: {
-          provider: launch.provider,
-          ...(launch.modeId ? { modeId: launch.modeId } : {}),
-          ...(launch.thinkingOptionId
-            ? { thinkingOptionId: launch.thinkingOptionId }
-            : {}),
-        },
+        config: launch,
         title: newTitle,
         metadata: newMetadata as Record<string, never>,
       };

@@ -1282,6 +1282,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
             focus: "风险 <A>[0]",
             model: "codex/gpt-6.2-astra",
             thinking: "high",
+            speed: "priority",
             mode: "auto_default",
           },
           {
@@ -1504,6 +1505,7 @@ test("createTeamDispatchTool creates role subagents with exact config/labels, re
     provider: "codex/gpt-6.2-astra",
     modeId: "auto-review",
     thinkingOptionId: "high",
+    options: { service_tier: "priority" },
   });
   assert.match(String(createdPayloads[1].prompt), /风险 <A>\[0\]/);
   assert.deepEqual(createdPayloads[1].labels, {
@@ -2688,6 +2690,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
           model: "codex/gpt-6",
           thinking: "high",
           mode: "auto",
+          speed: "flex",
           focus: "TypeScript strictness",
         },
         expert: { model: "claude/claude-opus-5-5" },
@@ -2700,6 +2703,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
           model: "claude/claude-sonnet-5-5",
           thinking: "medium",
           mode: "auto-review",
+          speed: false,
           focus: "systemd & docker health",
         },
         expert: { model: "claude/claude-opus-5-5" },
@@ -2813,6 +2817,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
     provider: "codex/gpt-6",
     modeId: "auto",
     thinkingOptionId: "high",
+    options: { service_tier: "flex" },
   });
   assert.equal(
     (createdPayloads[0].labels as Record<string, string>)[TEAM_ROLE_LABEL_KEY],
@@ -2837,6 +2842,7 @@ test("devops role is optional for startup, falls back cleanly to developer when 
     provider: "claude/claude-sonnet-5-5",
     modeId: "auto-review",
     thinkingOptionId: "medium",
+    options: { fast_mode: false },
   });
   assert.match(
     String(createdPayloads[1].prompt),

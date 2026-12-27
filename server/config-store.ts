@@ -13,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   FocusSchema,
+  SpeedSchema,
   type BaseRoleModelSpecDto,
   type RoleModelSpecDto,
   type TeamPresetDto,
@@ -179,6 +180,8 @@ function normalizeBaseRoleSpec(raw: unknown): BaseRoleModelSpec {
       r.thinking.trim() !== "auto"
         ? r.thinking.trim()
         : undefined;
+    const speed =
+      model !== AUTO_MODEL ? SpeedSchema.safeParse(r.speed).data : undefined;
     const mode =
       typeof r.mode === "string" &&
       r.mode.trim() &&
@@ -188,6 +191,7 @@ function normalizeBaseRoleSpec(raw: unknown): BaseRoleModelSpec {
     return {
       model,
       ...(thinking ? { thinking } : {}),
+      ...(speed !== undefined ? { speed } : {}),
       ...(mode ? { mode } : {}),
     };
   }
@@ -238,6 +242,7 @@ function normalizeRoleSpecList(raw: unknown): RoleModelSpec[] {
 function baseSpecEqual(a: BaseRoleModelSpec, b?: BaseRoleModelSpec): boolean {
   return (
     a.model === b?.model &&
+    a.speed === b?.speed &&
     (a.thinking ?? "") === (b?.thinking ?? "") &&
     (a.mode ?? "") === (b?.mode ?? "")
   );

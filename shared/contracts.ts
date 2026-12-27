@@ -91,9 +91,14 @@ export const FocusSchema = z
   .transform((text) => text || undefined)
   .optional();
 
+// Keep only the selected service_tier (string) or fast_mode (boolean).
+// An absent speed inherits the host default, including when Fast is on there.
+export const SpeedSchema = z.union([z.string().trim().min(1), z.boolean()]);
+
 export const BaseRoleModelSpecSchema = z.object({
   model: z.string().min(1),
   thinking: z.string().min(1).optional(),
+  speed: SpeedSchema.optional(),
   mode: z.string().min(1).optional(),
 });
 

@@ -8,7 +8,7 @@ Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one pr
 
 ## Start a task
 
-1. Open **Team → Setup**. Choose a preset and select **Preview suggestions**. Review the proposed models for empty seats, then choose **Apply suggestions**. Pick any remaining models manually. The coordinator uses the current chat's model.
+1. Open **Team → Setup**. Choose a preset and select **Preview suggestions**. Review the proposed models for empty seats, then choose **Apply suggestions**. Pick any remaining models manually. The coordinator uses the current chat's model. You can choose **Speed** separately for members and backups. Fast may use more quota or cost more.
 2. Turn on **Team mode** in the composer or send a goal in an idle chat, such as `/paseo-team Fix CSV export for multiline fields and add a regression test with review`.
 3. Open **Team** above the composer to see who is running, waiting for permission or idle, or choose **Switch preset** (or run `/paseo-team use <preset>`) to change presets for this chat without sending an extra turn. Open the relevant chat to read the verdict and test results. An idle session can still have unresolved findings.
 

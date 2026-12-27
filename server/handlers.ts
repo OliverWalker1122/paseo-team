@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type {
+  PaseoAgentConfig,
   PaseoAgentHandle,
   PaseoApi,
   PaseoProviderUsageResult,
@@ -748,6 +749,7 @@ export function memberSpec(
       : dev.fallbacks;
     return {
       model: dev.model,
+      ...(dev.speed !== undefined ? { speed: dev.speed } : {}),
       ...(dev.thinking ? { thinking: dev.thinking } : {}),
       ...(dev.mode ? { mode: dev.mode } : {}),
       ...(devopsFallbacks?.length ? { fallbacks: devopsFallbacks } : {}),
@@ -760,6 +762,37 @@ export function memberSpec(
   )[slot];
 }
 
+// Use the selected model's own settings for both new assignments and handoffs.
+export function resolveModelConfig(
+  spec: BaseRoleModelSpec,
+  catEntry: ProviderCatalogItemDto | undefined,
+  modeId?: string,
+): PaseoAgentConfig {
+  let thinkingOptionId =
+    spec.thinking && spec.thinking !== "auto" ? spec.thinking : undefined;
+  if (thinkingOptionId && catEntry && catEntry.models.length > 0) {
+    const modelEntry = catEntry.models.find((m) => m.fullId === spec.model);
+    if (
+      modelEntry &&
+      modelEntry.thinkingOptions.length > 0 &&
+      !modelEntry.thinkingOptions.some((t) => t.id === thinkingOptionId)
+    ) {
+      thinkingOptionId = modelEntry.defaultThinkingId;
+    }
+  }
+
+  return {
+    provider: spec.model,
+    ...(typeof spec.speed === "string"
+      ? { options: { service_tier: spec.speed } }
+      : typeof spec.speed === "boolean"
+        ? { options: { fast_mode: spec.speed } }
+        : {}),
+    ...(modeId ? { modeId } : {}),
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+  };
+}
+
 function resolveRoleLaunchSpec(options: {
   role: "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
   spec: RoleModelSpec;
@@ -767,9 +800,7 @@ function resolveRoleLaunchSpec(options: {
   usageResponse?: unknown;
   providerCooldowns?: ReadonlyMap<string, number>;
 }): {
-  providerArg: string;
-  modeId?: string;
-  thinkingOptionId?: string;
+  config: PaseoAgentConfig;
   switchedFrom?: string;
 } {
   const { spec, catalog, usageResponse, providerCooldowns } = options;
@@ -782,7 +813,6 @@ function resolveRoleLaunchSpec(options: {
     usageResponse,
     providerCooldowns,
   });
-  const fullId = chosen.model;
   const providerId = chosen.model.split("/")[0] ?? chosen.model;
 
   const catEntry = catalog.find((c) => c.provider === providerId);
@@ -809,23 +839,8 @@ function resolveRoleLaunchSpec(options: {
     modeId = catEntry.defaultModeId;
   }
 
-  let thinkingOptionId =
-    chosen.thinking && chosen.thinking !== "auto" ? chosen.thinking : undefined;
-  if (thinkingOptionId && catEntry && catEntry.models.length > 0) {
-    const modelEntry = catEntry.models.find((m) => m.fullId === fullId);
-    if (
-      modelEntry &&
-      modelEntry.thinkingOptions.length > 0 &&
-      !modelEntry.thinkingOptions.some((t) => t.id === thinkingOptionId)
-    ) {
-      thinkingOptionId = modelEntry.defaultThinkingId;
-    }
-  }
-
   return {
-    providerArg: fullId,
-    ...(modeId ? { modeId } : {}),
-    ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    config: resolveModelConfig(chosen, catEntry, modeId),
     ...(switchedFrom ? { switchedFrom } : {}),
   };
 }
@@ -879,7 +894,7 @@ function formatRosterLines(options: {
     const switchNote = launch.switchedFrom
       ? ` (auto-switched from ${launch.switchedFrom} due to quota)`
       : "";
-    return `${callHint} · model=\`${launch.providerArg}\`${switchNote}`;
+    return `${callHint} · model=\`${launch.config.provider}\`${switchNote}`;
   };
 
   const devopsConfigured = hasConfiguredDevops(preset);
@@ -2558,13 +2573,7 @@ export function createTeamDispatchTool(
 
           const createPayload = {
             parent: callerRef,
-            config: {
-              provider: launch.providerArg,
-              ...(launch.modeId ? { modeId: launch.modeId } : {}),
-              ...(launch.thinkingOptionId
-                ? { thinkingOptionId: launch.thinkingOptionId }
-                : {}),
-            },
+            config: launch.config,
             title: resolvedTitle,
             labels,
             metadata: {
@@ -2585,7 +2594,7 @@ export function createTeamDispatchTool(
             presetNote(config) +
             reviewerOverlapNote(
               authors,
-              launch.providerArg,
+              launch.config.provider,
               targetWorkspaceId,
               targetWorkspaceDir,
             );
@@ -2605,12 +2614,12 @@ export function createTeamDispatchTool(
           }
 
           return {
-            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.providerArg}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}${rosterUpdatedNote}`,
+            text: `Dispatched ${resolvedTitle} (\`${createdHandle.id}\` · \`${launch.config.provider}\`). Once all intended dispatches for this step are sent, end your turn and wait for \`[Team Subagent Result]\` without polling or setting timers.${notes}${rosterUpdatedNote}`,
             structuredContent: {
               agentId: createdHandle.id,
               workspaceId: targetWorkspaceId,
               role: args.role,
-              provider: launch.providerArg,
+              provider: launch.config.provider,
               mode: "created",
             },
           };

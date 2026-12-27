@@ -31,6 +31,47 @@ import {
 process.env.SKIP_DOTENV = "true";
 process.env.DOTENV_CONFIG_PATH = "/dev/null";
 
+test("speed survives config round trips and distinguishes otherwise identical review seats", (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-speed-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "config.json");
+  const model = "claude/opus";
+  const config = migrateConfig({
+    teams: {
+      A: {
+        developer: {
+          model,
+          speed: true,
+          fallbacks: [{ model: "codex/gpt", speed: "fast" }],
+        },
+        expert: { model, speed: { plan_mode: true } },
+        codeReviewers: [{ model, speed: false }],
+        planReviewers: [{ model }],
+      },
+    },
+    coordinatorFailover: {
+      strategy: "handoff",
+      fallbacks: [{ model, speed: false }],
+    },
+  });
+  saveConfig(config, file);
+  const loaded = loadConfig(file).config;
+  assert.deepEqual(loaded, config);
+  const team = loaded.teams.A;
+  assert.equal(team.developer.speed, true);
+  assert.equal(team.developer.fallbacks?.[0].speed, "fast");
+  assert.equal(team.separatePlanReviewers, true);
+  assert.equal(team.codeReviewers[0].speed, false);
+  assert.equal(team.planReviewers[0].speed, undefined);
+  assert.equal(loaded.coordinatorFailover?.fallbacks[0].speed, false);
+  assert.deepEqual(team.expert, { model });
+  assert.deepEqual(normalizeRoleSpec({ model: "auto", speed: true }), {
+    model: "auto",
+  });
+  delete team.codeReviewers[0].speed;
+  assert.notEqual(configRevision(loaded), configRevision(config));
+});
+
 test("createEmptyConfig and normalizeRoleSpec handle valid and legacy inputs", () => {
   const empty = createEmptyConfig();
   assert.equal(empty.schemaVersion, 5);
