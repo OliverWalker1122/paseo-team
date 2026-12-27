@@ -1192,6 +1192,7 @@ export class CoordinatorFailoverManager {
     treeKey?: string;
     behavior: "allow" | "deny";
     fromAnswerTool?: boolean;
+    endSeqAtResolution?: number;
     subagentSnapshot?: {
       rawStatus?: string;
       status?: string;
@@ -1231,6 +1232,37 @@ export class CoordinatorFailoverManager {
         this.outbox.getTurnEpoch(subagentId);
       if (requestId) {
         this.outbox.removeInteractiveRequest(subagentId, requestId);
+      }
+      // An async question can be answered while the subagent keeps working
+      // in the very same turn. Retire the card without fencing off its result.
+      // The answer tool already confirmed closure. Only UI answers need a read.
+      if (
+        !matchesDeferred &&
+        (tracked?.kind === "question" || options.fromAnswerTool)
+      ) {
+        let snapshot = options.subagentSnapshot;
+        if (!snapshot) {
+          const refreshed = await refreshAgentSafe(options.paseo, subagentId);
+          if (refreshed.ok) snapshot = refreshed.agent;
+        }
+        // A native answer can beat turn.after but wait behind it on the
+        // tree lock. In that case a fresh snapshot may already be idle.
+        const end = this.agentLatestTurnEndArrival.get(subagentId);
+        const endedAfterAnswer =
+          options.endSeqAtResolution !== undefined &&
+          end &&
+          end.seq > options.endSeqAtResolution;
+        const activeId =
+          extractSnapshotActiveTurnId(snapshot) ??
+          (endedAfterAnswer ? end.turnId : null);
+        const fence = this.outbox.getTurnFence(subagentId);
+        if (
+          activeId &&
+          fence?.epoch === boundEpoch &&
+          fence.turnEpochs?.[activeId] === boundEpoch
+        ) {
+          return { hasPendingTurnReport: false };
+        }
       }
       this.outbox.markTurnEpochInvalidated(subagentId, boundEpoch);
       this.evictSubagentTurnsUpToEpoch(subagentId, boundEpoch, options.paseo);
@@ -1389,12 +1421,15 @@ export class CoordinatorFailoverManager {
     if (agent.background) return;
     if (!extractParentAgentId(agent)) return;
 
+    const endSeqAtResolution =
+      this.agentLatestTurnEndArrival.get(agent.id)?.seq ?? 0;
     const treeKey = await this.resolveTreeKey(agent, paseo);
     await this.withTreeLock(treeKey, async () => {
       await this.handlePermissionResolvedLocked({
         paseo,
         subagentId: agent.id,
         requestId: typeof requestId === "string" ? requestId.trim() : "",
+        endSeqAtResolution,
         treeKey,
         behavior: resolution?.behavior === "allow" ? "allow" : "deny",
       });

@@ -74,8 +74,13 @@ const samplePreset = {
 
 function createServerHarness(
   t: test.TestContext,
-  opts?: { permissionNotifyDelayMs?: number; reload?: () => Promise<void> },
+  opts?: {
+    permissionNotifyDelayMs?: number;
+    reload?: () => Promise<void>;
+    onPermissionResponse?: () => void;
+  },
 ) {
+  const onPermissionResponse = opts?.onPermissionResponse;
   const baseDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-v7-int-"));
   const prevCfg = process.env.XDG_CONFIG_HOME;
   const workspaceDir = path.join(baseDir, "workspace");
@@ -258,6 +263,7 @@ function createServerHarness(
                 (p) => (p as { id?: string })?.id !== opts.requestId,
               );
             }
+            onPermissionResponse?.();
           },
         };
       },
@@ -2510,6 +2516,109 @@ test("permission stall alert extracts redacted description and command/path summ
   });
   assert.equal(h.sentMessages.length, 2);
   assert.match(h.sentMessages[1].text, /\(devops · DevOps \(prod\)\)/);
+});
+
+test("an async question answered during the same turn preserves the final report exactly once", async (t) => {
+  let finishBeforeConfirmation: (() => void) | undefined;
+  const h = createServerHarness(t, {
+    onPermissionResponse: () => finishBeforeConfirmation?.(),
+  });
+  const coord = {
+    id: "coord",
+    workspaceId: "wks",
+    cwd: h.workspaceDir,
+    title: "Coordinator",
+    provider: "antigravity",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coord.id, coord);
+  const opened = (await h.invokeHook("agent.open.before", {
+    request: {
+      ...coord,
+      agentId: coord.id,
+      purpose: "interactive",
+      reason: "create",
+      labels: {},
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as { tools: AgentToolDefinition[] };
+  const answer = opened.tools.find(
+    (tool) => tool.name === "paseo_team_answer",
+  )!;
+
+  for (const route of ["coordinator", "ui", "fast-coordinator", "fast-ui"]) {
+    const agent = {
+      id: `ops-${route}`,
+      parentAgentId: coord.id,
+      workspaceId: coord.workspaceId,
+      cwd: h.workspaceDir,
+      title: "DevOps",
+      provider: "codex",
+      background: false,
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+    };
+    const turnId = `${route}-turn`;
+    const request = {
+      id: `${route}-question`,
+      kind: "question",
+      name: "request_user_input_async",
+      input: {
+        questions: [{ id: "0", header: "Confirm", question: "Proceed?" }],
+      },
+    };
+    const live = {
+      ...agent,
+      status: "running",
+      activeTurn: { turnId },
+      pendingPermissions: [request],
+    };
+    h.agentDirectory.set(agent.id, live);
+    await h.invokeHook("agent.turn.before", { agent, turnId });
+    await h.invokeHook("agent.permission.before", { agent, request });
+    const before = h.sentMessages.length;
+    const finish = () =>
+      h.agentDirectory.set(agent.id, {
+        ...live,
+        status: "idle",
+        activeTurn: null,
+      });
+    if (route.endsWith("coordinator")) {
+      finishBeforeConfirmation =
+        route === "fast-coordinator" ? finish : undefined;
+      const result = await answer.execute(
+        { agentId: agent.id, requestId: request.id, answers: ["Yes"] },
+        { paseo: h.paseo, agent: coord } as never,
+      );
+      assert.equal(result.isError, undefined);
+    } else {
+      live.pendingPermissions = [];
+    }
+    const resolved = {
+      agent,
+      requestId: request.id,
+      resolution: { behavior: "allow" },
+    };
+    const resolution = h.invokeHook("agent.permission.after", resolved);
+    if (route !== "fast-ui") await resolution;
+    assert.equal(h.sentMessages.length, before);
+    finish();
+    const text = `Final acceptance failed via ${route}`;
+    const report = { turnId, item: { type: "assistant_message", text } };
+    h.timelines.set(agent.id, [report]);
+    const ended = { agent, turnId, outcome: { kind: "completed" } };
+    await Promise.all([resolution, h.invokeHook("agent.turn.after", ended)]);
+    await h.invokeHook("agent.permission.after", resolved);
+    await h.invokeHook("agent.turn.after", ended);
+    const replies = h.sentMessages.slice(before);
+    assert.equal(replies.length, 1, route);
+    assert.equal(replies[0].agentId, coord.id);
+    assert.ok(replies[0].text.includes(text));
+  }
 });
 
 test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guard work end-to-end across hooks and tools", async (t) => {

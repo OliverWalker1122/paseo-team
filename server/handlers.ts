@@ -3220,7 +3220,12 @@ export function createTeamAnswerTool(
             subagentId: targetId,
             requestId,
             behavior,
-            subagentSnapshot: confirmation.snapshot ?? null,
+            // A fast reply may finish before the closure check. For an answer
+            // keep the identity of the turn that actually held the question.
+            subagentSnapshot:
+              behavior === "allow" && record?.activeTurn
+                ? record
+                : (confirmation.snapshot ?? null),
           });
           const hasPendingTurnReport = Boolean(
             resolvedInfo &&

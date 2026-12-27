@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Setup now offers speed choices for each role and backup, including Coordinator backups. New sessions use the selected provider tier or Fast toggle. Existing presets keep the host default until you choose a speed.
 
+### Fixed
+
+- Coordinators now receive the final report when a subagent continues in the same turn after the Coordinator or user answers its question.
+
 ## [0.7.4] - 2026-12-24
 
 ### Added
