@@ -9138,5 +9138,186 @@ test("formatSubagentDeliverySummary suppresses [Verdict] and [Blocking Index] fo
   });
   assert.equal(r1Res.verdict, "REQUEST_CHANGES");
   assert.equal(r1Res.hasBlockingItems, true);
+  assert.equal(r1Res.blockingCount, 1);
   assert.match(r1Res.summary, /\[Blocking Index \(1\)\]/);
+  assert.equal(devRes.blockingCount, 0);
+  assert.equal(r2Res.blockingCount, 0);
+});
+
+test("failover bridges blockingCount end-to-end and triggers [Complexity Check] on high-volume plan reviews but not routine low-volume rounds", async (t) => {
+  const env = createFailoverEnv(t);
+
+  env.agents.set("coord-cb", {
+    id: "coord-cb",
+    workspaceId: "wks_cb",
+    parentAgentId: null,
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Coordinator CB",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+
+  const makeReviewer = (
+    id: string,
+    role: "plan-reviewer" | "code-reviewer",
+    group: string,
+    title: string,
+  ) => {
+    env.agents.set(id, {
+      id,
+      workspaceId: "wks_cb",
+      parentAgentId: "coord-cb",
+      provider: "claude",
+      cwd: env.cwd,
+      title,
+      status: "running",
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+      labels: {
+        "paseo.parent-agent-id": "coord-cb",
+        [TEAM_ROLE_LABEL_KEY]: role,
+        [TEAM_GROUP_LABEL_KEY]: group,
+      },
+    });
+    return {
+      id,
+      workspaceId: "wks_cb",
+      parentAgentId: "coord-cb",
+      provider: "claude",
+      cwd: env.cwd,
+      title,
+      background: false,
+      metadata: {
+        [TEAM_SUBAGENT_METADATA_KEY]: true,
+        [TEAM_DISPATCHED_METADATA_KEY]: true,
+      },
+    };
+  };
+
+  const manager = new CoordinatorFailoverManager({
+    parallelWaitTimeoutMs: 5_000,
+    deliveryRetryBaseMs: 50,
+  });
+  t.after(() => manager.dispose());
+
+  // 1) Parallel plan-review round with 5 + 4 + 3 = 12 blockers -> fires [Complexity Check]
+  const p1 = makeReviewer("pr-1", "plan-reviewer", "plan-r1", "Plan R1-1");
+  const p2 = makeReviewer("pr-2", "plan-reviewer", "plan-r1", "Plan R1-2");
+  const p3 = makeReviewer("pr-3", "plan-reviewer", "plan-r1", "Plan R1-3");
+  env.timelines.set("pr-1", [
+    {
+      turnId: "t1",
+      item: {
+        type: "assistant_message",
+        text: "Multiple dual-write issues.\nVerdict: REQUEST_CHANGES | Blocking: 5",
+      },
+    },
+  ]);
+  env.timelines.set("pr-2", [
+    {
+      turnId: "t2",
+      item: {
+        type: "assistant_message",
+        text: "State sync races.\nVerdict: REQUEST_CHANGES | Blocking: 4",
+      },
+    },
+  ]);
+  env.timelines.set("pr-3", [
+    {
+      turnId: "t3",
+      item: {
+        type: "assistant_message",
+        text: "Rollback gaps.\nVerdict: REQUEST_CHANGES | Blocking: 3",
+      },
+    },
+  ]);
+
+  for (const [agent, turnId] of [
+    [p1, "t1"],
+    [p2, "t2"],
+    [p3, "t3"],
+  ] as const) {
+    env.agents.get(agent.id)!.status = "idle";
+    await manager.onTurnEnded(
+      { agent, turnId, outcome: { kind: "completed" } },
+      env.paseo,
+    );
+  }
+
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(
+    env.sentMessages[0].text,
+    /\[Complexity Check\] High blocking volume \(12 blocking items across 3 reviewers\): pause before patching item-by-item\./,
+  );
+
+  // 2) Routine code-review round with 1 + 0 = 1 blocker -> no [Complexity Check]
+  const c1 = makeReviewer("cr-1", "code-reviewer", "code-r1", "Code R1-1");
+  const c2 = makeReviewer("cr-2", "code-reviewer", "code-r1", "Code R1-2");
+  env.timelines.set("cr-1", [
+    {
+      turnId: "ct1",
+      item: {
+        type: "assistant_message",
+        text: "- blocking: src/a.ts:10 off-by-one\nVerdict: REQUEST_CHANGES | Blocking: 1",
+      },
+    },
+  ]);
+  env.timelines.set("cr-2", [
+    {
+      turnId: "ct2",
+      item: {
+        type: "assistant_message",
+        text: "Looks good.\nVerdict: APPROVE | Blocking: 0",
+      },
+    },
+  ]);
+  for (const [agent, turnId] of [
+    [c1, "ct1"],
+    [c2, "ct2"],
+  ] as const) {
+    env.agents.get(agent.id)!.status = "idle";
+    await manager.onTurnEnded(
+      { agent, turnId, outcome: { kind: "completed" } },
+      env.paseo,
+    );
+  }
+
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(
+    env.sentMessages[1].text,
+    /All reviewers for this round have reported:/,
+  );
+  assert.doesNotMatch(env.sentMessages[1].text, /\[Complexity Check\]/);
+
+  // 3) Single plan-reviewer with 4 blockers triggers [Complexity Check] via single-result path
+  const solo = makeReviewer(
+    "pr-solo",
+    "plan-reviewer",
+    "plan-solo",
+    "Plan Solo",
+  );
+  env.timelines.set("pr-solo", [
+    {
+      turnId: "st1",
+      item: {
+        type: "assistant_message",
+        text: "Too many coupled subsystems.\nVerdict: REQUEST_CHANGES | Blocking: 4",
+      },
+    },
+  ]);
+  env.agents.get("pr-solo")!.status = "idle";
+  await manager.onTurnEnded(
+    { agent: solo, turnId: "st1", outcome: { kind: "completed" } },
+    env.paseo,
+  );
+
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(
+    env.sentMessages[2].text,
+    /\[Complexity Check\] High blocking volume \(4 blocking items\): pause before patching item-by-item\./,
+  );
 });

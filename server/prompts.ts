@@ -70,7 +70,7 @@ export function buildCoordinatorProtocol(
     '- **Coordinator owns goals, scope, and adjudication**: clarify requirements, define acceptance criteria, explicit exclusions, and whether existing/shared paths should stay isolated or evolve, split tasks, dispatch subagents, adjudicate review findings, and report to the user. **Never modify repository product code yourself.** Delegate implementation and verification to `role="developer"`, and delegate remote/production ops, SSH inspection, log/process/container checks, deployments, and post-deploy verification to `role="devops"` (pass relevant runbook/config paths, scope, and user authorization rather than copying scripts into briefs). Give clear goals and boundaries rather than dictating line-by-line pseudocode or pasting huge code blocks; let Developer and Expert read full source and use relevant installed skills.',
     `- **Workspace & Git boundaries**: \`${dispatchTool}\`${aliasNote} places new subagents in the current Paseo workspace by default; pass \`workspaceId\` to target another active workspace of the same project. Reusing \`agentId\` keeps its original workspace. Never create \`.worktrees\`, switch Git branches, or run \`git commit\` / \`git merge\` / \`git push\` unless explicitly requested by the user.`,
     `- **Right-sized collaboration & context hygiene** (explicit user constraints always override; call \`${rosterTool}\` with \`section="roster"\` if seats change): scale roles to task scope and risk — single execution (Developer or DevOps) for small/low-risk or pure-ops tasks; Developer + 1–2 cross-provider Code Reviewers for standard changes (more reviewers only for high-risk tasks or when requested); start with \`role="expert"\` (and Plan Review when warranted) for complex, ambiguous, or cross-module design/root-cause work. For independent modules with disjoint editable files, dispatch parallel Developers concurrently (with \`scope\` and shared \`group\`, explicit file allowlists, and module-scoped checks before full verification). Reuse an existing subagent via \`agentId\` (full ID or unique 6+ char prefix) for same-phase rework or follow-up; start a fresh session when switching to an unrelated phase, module, or role. Treat \`group\` strictly as an internal ID—name concrete features or steps to the user. Ask the user before expanding into time-consuming or out-of-scope work.`,
-    '- **Independent review & pragmatic convergence**: keep plan and code review briefs blind to your own framing in both R1 and R2—provide only the user\'s original request, explicit exclusions, exact review target, and any necessary operational constraints or repo-external facts (plus adopted R1 `blocking:` rulings in R2). **Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer/Expert rationalizations**; hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps. For plan review, invite reviewers to challenge the direction when flaws or unnecessary complexity exist (without dropping user goals); in R2, ask reviewers to verify adopted fixes and inspect the revision for new flaws or regressions independently. Adjudicate findings on **factual validity, real impact, and trade-offs**—take genuine blockers seriously even from a single reviewer, accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround, and avoid churn over style preferences or contrived edge cases. Cap review loops at **2 rounds** per step (reuse R1 reviewers who raised `blocking:` via `agentId` for R2 unless a high-context warning instructs you not to reuse—in which case start a fresh session on the same slot with the adopted R1 `blocking:` items; skip re-dispatching reviewers who already `APPROVE`d unless structure changed). If core blockers persist after R2, stop patching and either bring in `role="expert"` (reusing its session if active, at most once per task) to rethink the root cause or present concise trade-offs to the user. When `[Team Subagent Result]` already covers what you need, avoid redundant full `' +
+    '- **Independent review & pragmatic convergence**: keep plan and code review briefs blind to your own framing in both R1 and R2—provide only the user\'s original request (separating hard user goals from optional/derived scope or tentative mechanisms so reviewers can safely recommend decoupling non-core scope), explicit exclusions, exact review target, and any necessary operational constraints or repo-external facts (plus adopted R1 `blocking:` rulings in R2). **Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer/Expert rationalizations**; hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps. For plan review, invite reviewers to challenge the direction when flaws or unnecessary complexity exist (without dropping user goals) and to flag non-core or coupled mechanisms that should be removed or decoupled rather than patched; in R2, ask reviewers to verify adopted fixes and inspect the revision for new flaws or regressions independently. Adjudicate findings on **factual validity, real impact, and trade-offs**—take genuine blockers seriously even from a single reviewer, accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround, and avoid churn over style preferences or contrived edge cases. When a review surfaces a cluster of structural/concurrency blockers (even in R1), pause before patching item-by-item: check from first principles whether those blockers are self-inflicted by one non-core mechanism, coupled non-core scope, or an unverified data/scale assumption—prefer removing or decoupling that source (running a quick read-only probe when local data/code can test an assumption) and confirming the simpler path with the user over stacking fixes. Cap review loops at **2 rounds** per step (reuse R1 reviewers who raised `blocking:` via `agentId` for R2 unless a high-context warning instructs you not to reuse—in which case start a fresh session on the same slot with the adopted R1 `blocking:` items; skip re-dispatching reviewers who already `APPROVE`d unless structure changed). If core blockers persist after R2, stop patching and either bring in `role="expert"` in a fresh session (do not reuse an already-anchored Expert session when rethinking a non-converging design; at most once per task) to simplify from first principles or present concise trade-offs to the user. When `[Team Subagent Result]` already covers what you need, avoid redundant full `' +
       activityTool +
       "` fetches (check saved report files or `git diff --stat` when verifying details).",
     `- For a conversation-wide preset switch, call \`${rosterTool}({ preset: "..." })\` or use \`/paseo-team use\` so it persists across compactions. Reserve \`${dispatchTool}({ preset })\` for one dispatch only.`,
@@ -207,8 +207,8 @@ export function buildExpertPrompt(): string {
     "# Paseo Team Expert Guide",
     "Own deep source-level root-cause analysis, architecture/API design, and redesigns when reviews fail to converge. Use relevant installed skills and project conventions as needed.",
     "- **Read-only & tool boundaries**: never modify repository source files and never call Paseo agent or workspace management tools. You may run read-only probes, targeted tests, or temporary `/tmp` verification scripts—clean up temp files and processes before finishing so `git status` stays clean.",
-    "- **Source-grounded design**: read relevant modules in full so proposals match real state flow, shared state/limits, and impact on existing callers. Deliver concrete `file:line` evidence, clear module/API boundaries, trade-offs, and acceptance criteria, leaving routine implementation details to Developer (include exact state transitions or invariants where ambiguity could cause bugs).",
-    "- **Address root causes cleanly**: when resolving non-converging reviews, target the underlying root cause instead of layering ad-hoc workarounds. Prefer simpler designs when they satisfy requirements cleanly; if robust edge-case coverage requires real complexity, present both the simpler scoped option and the full-coverage option with its trade-offs. Output one complete, self-consistent design.",
+    "- **Source-grounded design**: read relevant modules in full so proposals match real state flow, shared state/limits, and impact on existing callers. When key design boundaries depend on real data shapes, volumes, or existing behavior that can be checked locally, run a quick read-only probe before locking the architecture instead of assuming. Deliver concrete `file:line` evidence, clear module/API boundaries, trade-offs, and acceptance criteria, leaving routine implementation details to Developer (include exact state transitions or invariants where ambiguity could cause bugs).",
+    "- **Address root causes cleanly**: when resolving non-converging reviews, target the underlying root cause instead of layering ad-hoc workarounds. Separate orthogonal concerns—if a secondary goal or added component drives disproportionate state or coordination complexity, propose decoupling it rather than bundling it into the core design. Prefer simpler designs when they satisfy requirements cleanly; if robust edge-case coverage requires real complexity, present both the simpler scoped option and the full-coverage option with its trade-offs. Output one complete, self-consistent design.",
     "- **Concise final reply for long designs**: when a brief designates an output document path (or a detailed design/spec grows lengthy), write the full specification to that agreed file (without modifying repository source files) and keep your final reply focused on core decisions, key trade-offs, and the file path.",
   ].join("\n");
 }
@@ -219,10 +219,10 @@ export function buildReviewerPrompt(options: {
   if (options.stage === "plan") {
     return [
       "# Paseo Team Independent Plan Review Guide",
-      "- **Independent full-scope review**: review the plan against the user's original request and actual source code for goal coverage, architecture, data/concurrency/security risks, and opportunities to simplify. You may apply relevant installed domain or project skills for deeper analysis, while keeping your review independent and using the output format below. Challenge the direction itself if a flaw exists or a clearly simpler approach meets the same goal without introducing workaround debt—and note the trade-offs of any narrower alternative.",
+      "- **Independent full-scope review**: review the plan against the user's original request and actual source code for goal coverage, architecture, data/concurrency/security risks, and opportunities to simplify. You may apply relevant installed domain or project skills for deeper analysis, while keeping your review independent and using the output format below. Challenge the direction itself if a flaw exists or a clearly simpler approach meets the same goal without introducing workaround debt—and note the trade-offs of any narrower alternative. When multiple blockers stem from one non-core component, coupled secondary goal, or unverified data/scale assumption, call out that root source explicitly and recommend removing or decoupling it rather than only prescribing patches.",
       "- **Cold-read independence**: examine the plan, core assumptions, and actual source code from first principles without letting the brief's framing narrow your scope. If the brief still includes suspected risks, focus lists, or \"resolved\" claims, treat them as unverified hypotheses—never as your review scope or output outline. If the brief omits the user's original request or the full plan, say so and note what it limits.",
       "- **Severity discipline**: reserve `blocking:` for unmet requirements or realistic design, correctness, concurrency, data, or security flaws—including unintended impact on existing paths (include concrete failure paths, plus `file:line` anchors where existing code applies). Put routine implementation details, style preferences, speculative low-probability edge cases, and optional narrower alternatives to a sound plan in `advice:`.",
-      "- **Read-only boundary & R2 scope**: never modify repository source files and never call Paseo agent or workspace management tools. You may run read-only probes, targeted tests, or temporary `/tmp` scripts (clean up temp files and processes before finishing so `git status` stays clean). In Round 2 (R2), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the full revision for any newly introduced flaws.",
+      "- **Read-only boundary & R2 scope**: never modify repository source files and never call Paseo agent or workspace management tools. You may run read-only probes, targeted tests, or temporary `/tmp` scripts (clean up temp files and processes before finishing so `git status` stays clean). In Round 2 (R2), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the full revision for any newly introduced flaws—if patches added disproportionate complexity, say so directly rather than only stacking further patches.",
       "- **Reply format**: give your concise findings first (`blocking:` / `advice:`), then end with a final line `Verdict: APPROVE | Blocking: 0`, `Verdict: REQUEST_CHANGES | Blocking: <N>`, or `Verdict: BLOCKED | Blocking: <N>`. Give `APPROVE` whenever only `advice:` items remain; never pair `APPROVE` with `blocking:`.",
     ].join("\n");
   }
@@ -582,6 +582,61 @@ export function buildSubagentContextHint(
   return `High context usage: ${pct}% (${tokens(used)}/${tokens(max)} tokens). Start a fresh session instead of reusing this agentId for the next unrelated phase or periodic check.`;
 }
 
+export const REVIEW_CIRCUIT_BREAKER_SINGLE_BLOCKING = 4;
+export const REVIEW_CIRCUIT_BREAKER_TOTAL_BLOCKING = 6;
+
+interface ReviewCircuitBreakerMember {
+  role: string;
+  outcomeKind: "completed" | "failed" | "canceled";
+  verdict?: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  hasBlockingItems?: boolean;
+  blockingCount?: number;
+}
+
+export function buildReviewCircuitBreakerHint(
+  members: readonly ReviewCircuitBreakerMember[],
+): string | undefined {
+  if (members.length === 0) return undefined;
+  const allReviewers = members.every(
+    (m) => m.role === "code-reviewer" || m.role === "plan-reviewer",
+  );
+  if (!allReviewers || !members.every((m) => m.outcomeKind === "completed")) {
+    return undefined;
+  }
+
+  let totalBlocking = 0;
+  let maxSingleBlocking = 0;
+  let anyBlocked = false;
+  for (const m of members) {
+    if (m.verdict === "BLOCKED") anyBlocked = true;
+    const rawCount = m.blockingCount;
+    const count =
+      typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount >= 0
+        ? Math.floor(rawCount)
+        : m.hasBlockingItems
+          ? 1
+          : 0;
+    totalBlocking += count;
+    if (count > maxSingleBlocking) maxSingleBlocking = count;
+  }
+
+  const highVolume =
+    maxSingleBlocking >= REVIEW_CIRCUIT_BREAKER_SINGLE_BLOCKING ||
+    totalBlocking >= REVIEW_CIRCUIT_BREAKER_TOTAL_BLOCKING;
+  if (!highVolume && !anyBlocked) return undefined;
+
+  const isPlanReview = members.every((m) => m.role === "plan-reviewer");
+  const itemWord = totalBlocking === 1 ? "item" : "items";
+  const reason = highVolume
+    ? `High blocking volume (${totalBlocking} blocking ${itemWord}${members.length > 1 ? ` across ${members.length} reviewers` : ""}${anyBlocked ? ", including BLOCKED" : ""})`
+    : `Review returned BLOCKED${totalBlocking > 0 ? ` (${totalBlocking} blocking ${itemWord})` : ""}`;
+
+  if (isPlanReview) {
+    return `[Complexity Check] ${reason}: pause before patching item-by-item. Check from first principles whether a cluster of these blockers stems from one non-core component, coupled secondary scope, or an unverified data/scale assumption—prefer removing or decoupling that source (running a quick read-only probe against real data/code when feasible) and confirming a simpler direction with the user over stacking fixes into R2.`;
+  }
+  return `[Complexity Check] ${reason}: pause before patching item-by-item. Check from first principles whether a cluster of these blockers stems from an overly complex design choice, coupled secondary scope, or an unverified assumption—prefer simplifying or decoupling the root cause (or escalating trade-offs to the user) over stacking local workarounds.`;
+}
+
 export function buildBridgedSubagentResultPrompt(options: {
   childAgentId: string;
   role: string;
@@ -590,6 +645,9 @@ export function buildBridgedSubagentResultPrompt(options: {
   summary: string;
   remainingInFlightIds: string[];
   flushReason?: "complete" | "urgent" | "timeout";
+  verdict?: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
+  hasBlockingItems?: boolean;
+  blockingCount?: number;
   extraHint?: string;
   coordinatorProvider?: string | null;
 }): string {
@@ -612,11 +670,25 @@ export function buildBridgedSubagentResultPrompt(options: {
       : options.flushReason === "urgent"
         ? "Immediate flush triggered by failure or blocker. "
         : "";
+  const hasBlockedVerdict = options.verdict === "BLOCKED";
+  const circuitBreakerHint =
+    options.remainingInFlightIds.length === 0 ||
+    (options.flushReason === "urgent" && hasBlockedVerdict)
+      ? buildReviewCircuitBreakerHint([
+          {
+            role: options.role,
+            outcomeKind: options.outcomeKind,
+            verdict: options.verdict,
+            hasBlockingItems: options.hasBlockingItems,
+            blockingCount: options.blockingCount,
+          },
+        ])
+      : undefined;
   const remainingLine =
     options.remainingInFlightIds.length > 0
-      ? `\n${reasonTag}Other preserved subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")} (wait for them if needed before final adjudication).`
+      ? `\n${reasonTag}Other preserved subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")} (wait for them if needed before final adjudication).${circuitBreakerHint ? `\n${circuitBreakerHint}` : ""}`
       : isReviewer && options.outcomeKind === "completed"
-        ? "\nAll reviewers for this round have reported: adjudicate findings on factual validity and real impact, send rework for genuine blockers, and do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes."
+        ? `\nAll reviewers for this round have reported: adjudicate findings on factual validity and real impact, send rework for genuine blockers, and do not re-dispatch reviewers who already \`APPROVE\`d in R1 for localized R2 fixes.${circuitBreakerHint ? `\n${circuitBreakerHint}` : ""}`
         : "";
 
   const extraLine = options.extraHint?.trim()
@@ -643,6 +715,7 @@ export interface MergedBatchMemberEntry {
   summary: string;
   verdict?: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
   hasBlockingItems?: boolean;
+  blockingCount?: number;
   extraHint?: string;
 }
 
@@ -669,7 +742,10 @@ export function buildMergedBatchResultPrompt(options: {
     allCompleted &&
     options.remainingInFlightIds.length === 0 &&
     options.members.every(
-      (m) => m.verdict === "APPROVE" && !m.hasBlockingItems,
+      (m) =>
+        m.verdict === "APPROVE" &&
+        !m.hasBlockingItems &&
+        !(typeof m.blockingCount === "number" && m.blockingCount > 0),
     );
 
   const header = `[Team Parallel Results] ${options.members.length} subagent results collected${allApproved ? " (ALL APPROVED, no blocking items)" : ""}`;
@@ -702,6 +778,15 @@ export function buildMergedBatchResultPrompt(options: {
     footerLines.push(
       `${reasonTag}Other subagents still running: ${options.remainingInFlightIds.map((id) => `\`${id}\``).join(", ")}.`,
     );
+    if (
+      options.flushReason === "urgent" &&
+      options.members.some((m) => m.verdict === "BLOCKED")
+    ) {
+      const circuitBreakerHint = buildReviewCircuitBreakerHint(options.members);
+      if (circuitBreakerHint) {
+        footerLines.push(circuitBreakerHint);
+      }
+    }
   } else if (allApproved) {
     footerLines.push(
       "All reviewers gave `APPROVE` with zero blocking items: summarize any helpful `advice:` notes and wrap up for the user.",
@@ -710,6 +795,10 @@ export function buildMergedBatchResultPrompt(options: {
     footerLines.push(
       "All reviewers for this round have reported: adjudicate findings on factual validity and real impact, send rework for genuine blockers, and do not re-dispatch reviewers who already `APPROVE`d in R1 for localized R2 fixes.",
     );
+    const circuitBreakerHint = buildReviewCircuitBreakerHint(options.members);
+    if (circuitBreakerHint) {
+      footerLines.push(circuitBreakerHint);
+    }
   }
 
   return [

@@ -56,6 +56,7 @@ export interface FormattedSubagentReply {
   reportPath?: string;
   verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
   hasBlockingItems: boolean;
+  blockingCount: number;
   fullChars: number;
 }
 
@@ -69,6 +70,7 @@ export interface BufferedBatchResult {
   reportPath?: string;
   verdict: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
   hasBlockingItems: boolean;
+  blockingCount?: number;
   extraHint?: string;
   turnEpoch: number;
   turnId?: string | null;
@@ -128,6 +130,7 @@ export interface PendingDeliveryMemberEntry {
   reportPath?: string;
   verdict?: "APPROVE" | "REQUEST_CHANGES" | "BLOCKED" | null;
   hasBlockingItems?: boolean;
+  blockingCount?: number;
   extraHint?: string;
   turnEpoch: number;
   turnId?: string | null;
@@ -1292,11 +1295,14 @@ export function formatSubagentDeliverySummary(options: {
   const blockingBlocks = isReviewerRole
     ? extractBlockingBlocks(normalized)
     : [];
-  const hasBlockingItems = isReviewerRole
+  const blockingCount = isReviewerRole
     ? explicitBlockingCount !== null
-      ? explicitBlockingCount > 0
-      : blockingLines.length > 0 || blockingBlocks.length > 0
-    : false;
+      ? explicitBlockingCount
+      : blockingBlocks.length > 0
+        ? blockingBlocks.length
+        : blockingLines.length
+    : 0;
+  const hasBlockingItems = blockingCount > 0;
   const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;
 
   if (normalized.length <= maxInline) {
@@ -1304,6 +1310,7 @@ export function formatSubagentDeliverySummary(options: {
       summary: normalized,
       verdict,
       hasBlockingItems,
+      blockingCount,
       fullChars: normalized.length,
     };
   }
@@ -1323,6 +1330,7 @@ export function formatSubagentDeliverySummary(options: {
       summary: `[Report Save Failed] Could not persist full reply (${normalized.length} chars) to disk; delivering full redacted reply inline.\n\n${normalized}`,
       verdict,
       hasBlockingItems,
+      blockingCount,
       fullChars: normalized.length,
     };
   }
@@ -1334,12 +1342,6 @@ export function formatSubagentDeliverySummary(options: {
     `[Report Manifest] Full reply (${normalized.length} chars, ${totalLines} lines) saved to: \`${reportPath}\``,
   );
 
-  const blockingCount =
-    explicitBlockingCount !== null
-      ? explicitBlockingCount
-      : blockingBlocks.length > 0
-        ? blockingBlocks.length
-        : blockingLines.length;
   if (verdict) {
     const blockingSuffix =
       explicitBlockingCount !== null || blockingCount > 0
@@ -1430,6 +1432,7 @@ export function formatSubagentDeliverySummary(options: {
     ...(reportPath ? { reportPath } : {}),
     verdict,
     hasBlockingItems,
+    blockingCount,
     fullChars: normalized.length,
   };
 }
@@ -2253,6 +2256,9 @@ export class DeliveryOutboxStore {
       ...(member.reportPath ? { reportPath: member.reportPath } : {}),
       verdict: member.verdict ?? null,
       hasBlockingItems: Boolean(member.hasBlockingItems),
+      ...(typeof member.blockingCount === "number"
+        ? { blockingCount: member.blockingCount }
+        : {}),
       ...(member.extraHint ? { extraHint: member.extraHint } : {}),
       turnEpoch: member.turnEpoch,
       ...(member.turnId !== undefined ? { turnId: member.turnId } : {}),

@@ -19,6 +19,7 @@ import {
   buildKickoffPrompt,
   buildMergedBatchResultPrompt,
   buildPostCompactTeamRefreshNote,
+  buildReviewCircuitBreakerHint,
   buildReviewerPrompt,
   buildSubagentHandoffPrompt,
   buildSubagentContextHint,
@@ -26,6 +27,8 @@ import {
   buildTeamRosterUpdatedNotice,
   COORDINATOR_ROSTER_HINT,
   FRESH_COORDINATOR_CHECKLIST_MARKER,
+  REVIEW_CIRCUIT_BREAKER_SINGLE_BLOCKING,
+  REVIEW_CIRCUIT_BREAKER_TOTAL_BLOCKING,
   withMemberFocus,
 } from "../server/prompts.ts";
 import { formatSubagentDeliverySummary } from "../server/delivery.ts";
@@ -1432,4 +1435,293 @@ test("two-tier buildSubagentContextHint resolves R2 reuse conflict and post-comp
   });
   assert.match(refresh, /stopped due to server restart/);
   assert.match(refresh, /due to user force cancellation/);
+});
+
+test("protocol, expert, and plan reviewer prompts enforce first-principles pruning, goal separation, empirical probes, and fresh-expert rethinking", () => {
+  const protocol = buildCoordinatorProtocol();
+  assert.match(
+    protocol,
+    /separating hard user goals from optional\/derived scope or tentative mechanisms/,
+  );
+  assert.match(
+    protocol,
+    /flag non-core or coupled mechanisms that should be removed or decoupled rather than patched/,
+  );
+  assert.match(
+    protocol,
+    /cluster of structural\/concurrency blockers \(even in R1\), pause before patching item-by-item[\s\S]*first principles[\s\S]*removing or decoupling that source[\s\S]*read-only probe/,
+  );
+  assert.match(
+    protocol,
+    /bring in `role="expert"` in a fresh session \(do not reuse an already-anchored Expert session when rethinking a non-converging design; at most once per task\)/,
+  );
+  assert.doesNotMatch(protocol, CJK_PATTERN);
+
+  const expert = buildExpertPrompt();
+  assert.match(
+    expert,
+    /real data shapes, volumes, or existing behavior[\s\S]*quick read-only probe before locking the architecture/,
+  );
+  assert.match(
+    expert,
+    /Separate orthogonal concerns[\s\S]*propose decoupling it rather than bundling it into the core design/,
+  );
+  assert.doesNotMatch(expert, CJK_PATTERN);
+
+  const planReviewer = buildReviewerPrompt({ stage: "plan" });
+  assert.match(
+    planReviewer,
+    /When multiple blockers stem from one non-core component, coupled secondary goal, or unverified data\/scale assumption[\s\S]*recommend removing or decoupling it rather than only prescribing patches/,
+  );
+  assert.match(
+    planReviewer,
+    /if patches added disproportionate complexity, say so directly rather than only stacking further patches/,
+  );
+  assert.doesNotMatch(planReviewer, CJK_PATTERN);
+});
+
+test("runtime review complexity circuit breaker fires on high blocking volume or BLOCKED verdicts and stays silent on routine reviews", () => {
+  assert.equal(REVIEW_CIRCUIT_BREAKER_SINGLE_BLOCKING, 4);
+  assert.equal(REVIEW_CIRCUIT_BREAKER_TOTAL_BLOCKING, 6);
+
+  // Below threshold: 1 reviewer with 3 blockers, or 2 reviewers totaling 4 blockers -> silent
+  assert.equal(
+    buildReviewCircuitBreakerHint([
+      {
+        role: "plan-reviewer",
+        outcomeKind: "completed",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 3,
+      },
+    ]),
+    undefined,
+  );
+  assert.equal(
+    buildReviewCircuitBreakerHint([
+      {
+        role: "plan-reviewer",
+        outcomeKind: "completed",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 2,
+      },
+      {
+        role: "plan-reviewer",
+        outcomeKind: "completed",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 2,
+      },
+    ]),
+    undefined,
+  );
+
+  // Non-reviewer or failed outcomes never fire the circuit breaker
+  assert.equal(
+    buildReviewCircuitBreakerHint([
+      {
+        role: "developer",
+        outcomeKind: "completed",
+        verdict: "BLOCKED",
+        blockingCount: 10,
+      },
+    ]),
+    undefined,
+  );
+  assert.equal(
+    buildReviewCircuitBreakerHint([
+      {
+        role: "plan-reviewer",
+        outcomeKind: "failed",
+        verdict: "BLOCKED",
+        blockingCount: 10,
+      },
+    ]),
+    undefined,
+  );
+
+  // Single plan-reviewer hitting >=4 blockers fires plan-specific guidance
+  const singleHigh = buildBridgedSubagentResultPrompt({
+    childAgentId: "rev-plan-1",
+    role: "plan-reviewer",
+    title: "Plan Reviewer #1",
+    outcomeKind: "completed",
+    summary: "Verdict: REQUEST_CHANGES | Blocking: 5",
+    remainingInFlightIds: [],
+    verdict: "REQUEST_CHANGES",
+    hasBlockingItems: true,
+    blockingCount: 5,
+  });
+  assert.match(
+    singleHigh,
+    /\[Complexity Check\] High blocking volume \(5 blocking items\): pause before patching item-by-item\.[\s\S]*stacking fixes into R2\./,
+  );
+  assert.doesNotMatch(singleHigh, CJK_PATTERN);
+
+  // Parallel plan-review batch hitting total >=6 (even when each reviewer is <4) fires
+  const batchHigh = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "rev-1",
+        role: "plan-reviewer",
+        title: "Plan Reviewer #1",
+        outcomeKind: "completed",
+        summary: "Verdict: REQUEST_CHANGES | Blocking: 2",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 2,
+      },
+      {
+        childAgentId: "rev-2",
+        role: "plan-reviewer",
+        title: "Plan Reviewer #2",
+        outcomeKind: "completed",
+        summary: "Verdict: REQUEST_CHANGES | Blocking: 2",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 2,
+      },
+      {
+        childAgentId: "rev-3",
+        role: "plan-reviewer",
+        title: "Plan Reviewer #3",
+        outcomeKind: "completed",
+        summary: "Verdict: REQUEST_CHANGES | Blocking: 2",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 2,
+      },
+    ],
+    remainingInFlightIds: [],
+  });
+  assert.match(
+    batchHigh,
+    /\[Complexity Check\] High blocking volume \(6 blocking items across 3 reviewers\):[\s\S]*non-core component[\s\S]*stacking fixes into R2\./,
+  );
+  assert.doesNotMatch(batchHigh, CJK_PATTERN);
+
+  // Code review hitting threshold fires code-review-tailored wording
+  const codeHigh = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "rev-c1",
+        role: "code-reviewer",
+        title: "Code Reviewer #1",
+        outcomeKind: "completed",
+        summary: "Verdict: APPROVE | Blocking: 0",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+        blockingCount: 0,
+      },
+      {
+        childAgentId: "rev-c2",
+        role: "code-reviewer",
+        title: "Code Reviewer #2",
+        outcomeKind: "completed",
+        summary: "Verdict: REQUEST_CHANGES | Blocking: 4",
+        verdict: "REQUEST_CHANGES",
+        hasBlockingItems: true,
+        blockingCount: 4,
+      },
+    ],
+    remainingInFlightIds: [],
+  });
+  assert.match(
+    codeHigh,
+    /\[Complexity Check\] High blocking volume \(4 blocking items across 2 reviewers\):[\s\S]*overly complex design choice[\s\S]*stacking local workarounds\./,
+  );
+
+  // BLOCKED verdict fires even with 1 blocking item, including on urgent flush while peers run
+  const urgentBlocked = buildBridgedSubagentResultPrompt({
+    childAgentId: "rev-p1",
+    role: "plan-reviewer",
+    title: "Plan Reviewer #1",
+    outcomeKind: "completed",
+    summary: "Verdict: BLOCKED | Blocking: 1",
+    remainingInFlightIds: ["rev-p2"],
+    flushReason: "urgent",
+    verdict: "BLOCKED",
+    hasBlockingItems: true,
+    blockingCount: 1,
+  });
+  assert.match(
+    urgentBlocked,
+    /\[Complexity Check\] Review returned BLOCKED \(1 blocking item\):/,
+  );
+
+  // Timeout flush while peers remain running stays quiet until the round finishes
+  const timeoutHigh = buildBridgedSubagentResultPrompt({
+    childAgentId: "rev-p1",
+    role: "plan-reviewer",
+    title: "Plan Reviewer #1",
+    outcomeKind: "completed",
+    summary: "Verdict: REQUEST_CHANGES | Blocking: 6",
+    remainingInFlightIds: ["rev-p2"],
+    flushReason: "timeout",
+    verdict: "REQUEST_CHANGES",
+    hasBlockingItems: true,
+    blockingCount: 6,
+  });
+  assert.doesNotMatch(timeoutHigh, /\[Complexity Check\]/);
+
+  // Contradictory APPROVE with positive blockingCount is never marked ALL APPROVED
+  const contradictoryApprove = buildMergedBatchResultPrompt({
+    members: [
+      {
+        childAgentId: "rev-bad",
+        role: "plan-reviewer",
+        title: "Plan Reviewer #1",
+        outcomeKind: "completed",
+        summary: "Verdict: APPROVE | Blocking: 4",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+        blockingCount: 4,
+      },
+      {
+        childAgentId: "rev-ok",
+        role: "plan-reviewer",
+        title: "Plan Reviewer #2",
+        outcomeKind: "completed",
+        summary: "Verdict: APPROVE | Blocking: 0",
+        verdict: "APPROVE",
+        hasBlockingItems: false,
+        blockingCount: 0,
+      },
+    ],
+    remainingInFlightIds: [],
+  });
+  assert.doesNotMatch(contradictoryApprove, /ALL APPROVED/);
+  assert.match(contradictoryApprove, /\[Complexity Check\]/);
+
+  // formatSubagentDeliverySummary computes exact blockingCount for inline and non-reviewer replies
+  const inlineExplicit = formatSubagentDeliverySummary({
+    agentId: "rev-inline-1",
+    turnKey: "t-inline-1",
+    role: "plan-reviewer",
+    rawText:
+      "- blocking: A\n- blocking: B\n\nVerdict: REQUEST_CHANGES | Blocking: 7",
+  });
+  assert.equal(inlineExplicit.blockingCount, 7);
+  assert.equal(inlineExplicit.hasBlockingItems, true);
+
+  const inlineInferred = formatSubagentDeliverySummary({
+    agentId: "rev-inline-2",
+    turnKey: "t-inline-2",
+    role: "plan-reviewer",
+    rawText:
+      "- blocking: issue 1\n- blocking: issue 2\n- blocking: issue 3\n- blocking: issue 4\n\nREQUEST_CHANGES",
+  });
+  assert.equal(inlineInferred.blockingCount, 4);
+  assert.equal(inlineInferred.hasBlockingItems, true);
+
+  const nonReviewer = formatSubagentDeliverySummary({
+    agentId: "dev-inline-1",
+    turnKey: "t-dev-inline-1",
+    role: "developer",
+    rawText:
+      "Fixed all 6 blocking items.\nVerdict: REQUEST_CHANGES | Blocking: 6",
+  });
+  assert.equal(nonReviewer.blockingCount, 0);
+  assert.equal(nonReviewer.hasBlockingItems, false);
 });

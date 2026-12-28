@@ -1865,6 +1865,11 @@ export class CoordinatorFailoverManager {
         summary: m.summary,
         remainingInFlightIds: options.remainingInFlightIds,
         ...(options.flushReason ? { flushReason: options.flushReason } : {}),
+        verdict: m.verdict,
+        hasBlockingItems: m.hasBlockingItems,
+        ...(typeof m.blockingCount === "number"
+          ? { blockingCount: m.blockingCount }
+          : {}),
         ...(m.extraHint ? { extraHint: m.extraHint } : {}),
         coordinatorProvider: options.coordinatorProvider,
       });
@@ -1878,6 +1883,9 @@ export class CoordinatorFailoverManager {
         summary: m.summary,
         verdict: m.verdict,
         hasBlockingItems: m.hasBlockingItems,
+        ...(typeof m.blockingCount === "number"
+          ? { blockingCount: m.blockingCount }
+          : {}),
         ...(m.extraHint ? { extraHint: m.extraHint } : {}),
       })),
       remainingInFlightIds: options.remainingInFlightIds,
@@ -2078,6 +2086,9 @@ export class CoordinatorFailoverManager {
                   ...(m.reportPath ? { reportPath: m.reportPath } : {}),
                   verdict: m.verdict ?? null,
                   hasBlockingItems: Boolean(m.hasBlockingItems),
+                  ...(typeof m.blockingCount === "number"
+                    ? { blockingCount: m.blockingCount }
+                    : {}),
                   ...(m.extraHint ? { extraHint: m.extraHint } : {}),
                   turnEpoch: m.turnEpoch,
                   ...(m.turnId !== undefined ? { turnId: m.turnId } : {}),
@@ -2636,6 +2647,9 @@ export class CoordinatorFailoverManager {
         ...(item.reportPath ? { reportPath: item.reportPath } : {}),
         verdict: item.verdict,
         hasBlockingItems: item.hasBlockingItems,
+        ...(typeof item.blockingCount === "number"
+          ? { blockingCount: item.blockingCount }
+          : {}),
         ...(item.extraHint ? { extraHint: item.extraHint } : {}),
         turnEpoch: item.turnEpoch,
         ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
@@ -3595,6 +3609,7 @@ export class CoordinatorFailoverManager {
           ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
           verdict: formatted.verdict,
           hasBlockingItems: formatted.hasBlockingItems,
+          blockingCount: formatted.blockingCount,
           ...(extraHint ? { extraHint } : {}),
           turnEpoch,
           ...(turnId !== undefined ? { turnId } : {}),
@@ -3665,6 +3680,9 @@ export class CoordinatorFailoverManager {
       ...(currentItem.reportPath ? { reportPath: currentItem.reportPath } : {}),
       verdict: currentItem.verdict,
       hasBlockingItems: currentItem.hasBlockingItems,
+      ...(typeof currentItem.blockingCount === "number"
+        ? { blockingCount: currentItem.blockingCount }
+        : {}),
       ...(currentItem.extraHint ? { extraHint: currentItem.extraHint } : {}),
       turnEpoch: currentItem.turnEpoch,
       turnId: currentItem.turnId ?? turnId,
@@ -3969,6 +3987,7 @@ export class CoordinatorFailoverManager {
         agentId: agent.id,
         turnKey,
         rawText: rawReply,
+        role,
         configDir: this.configDir,
         nowMs: this.now(),
         inlineMaxChars: effectiveInlineMaxChars,
@@ -3983,6 +4002,7 @@ export class CoordinatorFailoverManager {
         ...(formatted.reportPath ? { reportPath: formatted.reportPath } : {}),
         verdict: formatted.verdict,
         hasBlockingItems: formatted.hasBlockingItems,
+        blockingCount: formatted.blockingCount,
         ...(extraHint ? { extraHint } : {}),
         turnEpoch: capturedEpoch,
         ...(turnId !== undefined ? { turnId } : {}),
