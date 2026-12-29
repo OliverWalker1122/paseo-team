@@ -9358,3 +9358,102 @@ test("failover bridges blockingCount end-to-end and triggers [Complexity Check] 
     /\[Complexity Check\] High blocking volume \(4 blocking items\): pause before patching item-by-item\./,
   );
 });
+
+test("Paseo 0.23 backgroundPaseo: delivery retry timers outlive a disposed ephemeral RPC context.paseo", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-bg-paseo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const deliveredViaBg: Array<{ id: string; text: string }> = [];
+  const bgPaseo = {
+    agents: {
+      ref(id: string) {
+        return {
+          async refresh() {
+            return {
+              agent: {
+                id,
+                provider: "claude",
+                status: "idle",
+                metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+              },
+            };
+          },
+          async send(text: string) {
+            deliveredViaBg.push({ id, text });
+            return { ok: true };
+          },
+        };
+      },
+    },
+  } as unknown as Parameters<
+    CoordinatorFailoverManager["notifyCoordinator"]
+  >[0];
+
+  let rpcDisposed = false;
+  let rpcCallsAfterDispose = 0;
+  const ephemeralRpcPaseo = {
+    agents: {
+      ref(id: string) {
+        return {
+          async refresh() {
+            if (rpcDisposed) {
+              rpcCallsAfterDispose += 1;
+              throw new Error("Plugin call scope ended");
+            }
+            return {
+              agent: {
+                id,
+                provider: "claude",
+                status: "idle",
+                metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+              },
+            };
+          },
+          async send() {
+            if (rpcDisposed) {
+              rpcCallsAfterDispose += 1;
+              throw new Error("Plugin call scope ended");
+            }
+            throw new Error("Transient send error during RPC");
+          },
+        };
+      },
+    },
+  } as unknown as Parameters<
+    CoordinatorFailoverManager["notifyCoordinator"]
+  >[0];
+
+  const outbox = new DeliveryOutboxStore({ configDir: dir });
+  outbox.upsertPendingDelivery({
+    deliveryId: "paseo-team:swapped:sub-1:sub-2",
+    messageId: "paseo-team:swapped:sub-1:sub-2",
+    targetCoordinatorId: "coord-1",
+    sourceAgentId: "sub-1",
+    prompt: "Subagent swapped to fallback model.",
+    treeKey: "coord-1",
+    attempts: 0,
+    createdAt: "2026-12-29T04:00:00.000Z",
+  });
+
+  const manager = new CoordinatorFailoverManager({
+    configDir: dir,
+    backgroundPaseo: bgPaseo,
+    deliveryRetryBaseMs: 20,
+  });
+  t.after(() => manager.dispose());
+
+  // Simulate a flush invoked with an ephemeral RPC context.paseo that fails
+  // transiently on attempt 1, then immediately closes as the RPC returns.
+  await manager.flushPendingDeliveries(ephemeralRpcPaseo, "coord-1");
+  rpcDisposed = true;
+
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(
+    rpcCallsAfterDispose,
+    0,
+    "retry timer must never touch disposed RPC context.paseo",
+  );
+  assert.equal(deliveredViaBg.length, 1);
+  assert.equal(deliveredViaBg[0].id, "coord-1");
+  assert.match(deliveredViaBg[0].text, /Subagent swapped/);
+});

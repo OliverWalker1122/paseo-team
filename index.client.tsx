@@ -2,10 +2,9 @@ import {
   type PluginClientContext,
   type PluginSidebarItemProps,
   type PluginWorkspaceRowBadgeItemProps,
-  useSubscription,
 } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { TeamComposerToggle } from "./client/composer-item.tsx";
 import { registerTeamComposerPills } from "./client/composer-pill.tsx";
 import {
@@ -38,12 +37,15 @@ import {
   WorkspaceConversationGraphPanel,
 } from "./client/TeamGraphPanel.tsx";
 import {
-  type AgentTreeSnapshotDto,
+  createWorkspaceBadgeStore,
+  type WorkspaceBadgeSnapshot,
+  type WorkspaceBadgeStore,
+} from "./client/workspace-badges.ts";
+import {
   handoffCoordinatorRpc,
   relayCoordinatorRpc,
   setConversationPresetRpc,
   startTeamTaskRpc,
-  watchConversationGraphSubscription,
 } from "./shared/contracts.ts";
 import { UI_TEXT } from "./shared/i18n.ts";
 
@@ -82,49 +84,53 @@ function TeamSidebarHeaderItem({
   );
 }
 
-function TeamWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
-  const [tree, setTree] = useState<AgentTreeSnapshotDto | null>(null);
-  const lang = useUiLanguage();
-  const graphInput = useMemo(
-    () => ({ workspaceId, language: lang }),
-    [workspaceId, lang],
-  );
-
-  useSubscription(watchConversationGraphSubscription, graphInput, (event) => {
-    setTree(event.tree);
-  });
-
-  if (!tree) return null;
-  const t = UI_TEXT[lang];
-
-  if (tree.recovery?.phase === "waiting_reset") {
-    return (
-      <WorkspaceRowBadge
-        icon="Clock"
-        label={t.statusWaitingReset}
-        tone="warning"
-      />
+function createTeamWorkspaceBadgeComponent(badgeStore: WorkspaceBadgeStore) {
+  return function TeamWorkspaceBadge({
+    workspaceId,
+  }: PluginWorkspaceRowBadgeItemProps) {
+    const lang = useUiLanguage();
+    const [badge, setBadge] = useState<WorkspaceBadgeSnapshot | null>(() =>
+      badgeStore.getSnapshot(workspaceId),
     );
-  }
-  if (tree.attentionCount > 0) {
-    return (
-      <WorkspaceRowBadge
-        icon="AlertTriangle"
-        label={t.badgeAttention(tree.attentionCount)}
-        tone="warning"
-      />
-    );
-  }
-  if (tree.runningCount > 0) {
-    return (
-      <WorkspaceRowBadge
-        icon="Users"
-        label={t.badgeRunning(tree.runningCount)}
-        tone="info"
-      />
-    );
-  }
-  return null;
+    useEffect(() => {
+      setBadge(badgeStore.getSnapshot(workspaceId));
+      return badgeStore.subscribe(workspaceId, () => {
+        setBadge(badgeStore.getSnapshot(workspaceId));
+      });
+    }, [workspaceId]);
+
+    if (!badge) return null;
+    const t = UI_TEXT[lang];
+
+    if (badge.waitingReset) {
+      return (
+        <WorkspaceRowBadge
+          icon="Clock"
+          label={t.statusWaitingReset}
+          tone="warning"
+        />
+      );
+    }
+    if (badge.attentionCount > 0) {
+      return (
+        <WorkspaceRowBadge
+          icon="AlertTriangle"
+          label={t.badgeAttention(badge.attentionCount)}
+          tone="warning"
+        />
+      );
+    }
+    if (badge.runningCount > 0) {
+      return (
+        <WorkspaceRowBadge
+          icon="Users"
+          label={t.badgeRunning(badge.runningCount)}
+          tone="info"
+        />
+      );
+    }
+    return null;
+  };
 }
 
 export default function contribute(client: PluginClientContext) {
@@ -183,6 +189,11 @@ export default function contribute(client: PluginClientContext) {
       Component: WorkspaceConversationGraphPanel,
     }),
   );
+
+  const workspaceBadgeStore = createWorkspaceBadgeStore(client);
+  cleanups.push(() => workspaceBadgeStore.dispose());
+  const TeamWorkspaceBadge =
+    createTeamWorkspaceBadgeComponent(workspaceBadgeStore);
 
   cleanups.push(
     client.addWorkspaceRowBadgeItem({

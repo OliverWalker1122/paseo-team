@@ -15,6 +15,10 @@ import type {
   AgentTreeSnapshotDto,
   ConfigBundleDto,
 } from "../shared/contracts.ts";
+import {
+  buildWorkspaceBadgeMap,
+  createWorkspaceBadgeStore,
+} from "../client/workspace-badges.ts";
 
 process.env.SKIP_DOTENV = "true";
 process.env.DOTENV_CONFIG_PATH = "/dev/null";
@@ -140,6 +144,9 @@ function createClientMock(options?: {
     screenId: string;
     params?: Record<string, string>;
   }> = [];
+  const pluginSubscriptions = new Map<string, Set<(event: unknown) => void>>();
+  let pluginSubscribeCalls = 0;
+  let pluginUnsubscribeCalls = 0;
   const clientRpcCalls: Array<{ name: string; input: unknown }> = [];
   type PillBehaviorLike =
     | { kind: "action"; onPress: () => void | Promise<void> }
@@ -369,6 +376,31 @@ function createClientMock(options?: {
     openScreen(input: { screenId: string; params?: Record<string, string> }) {
       openedScreens.push(input);
     },
+    subscribe(
+      contract: { name: string },
+      _input: unknown,
+      onEvent: (event: unknown) => void,
+    ) {
+      pluginSubscribeCalls += 1;
+      let listeners = pluginSubscriptions.get(contract.name);
+      if (!listeners) {
+        listeners = new Set();
+        pluginSubscriptions.set(contract.name, listeners);
+      }
+      listeners.add(onEvent);
+      let closed = false;
+      const release = () => {
+        if (closed) return;
+        closed = true;
+        pluginUnsubscribeCalls += 1;
+        listeners?.delete(onEvent);
+      };
+      const handle = Object.assign(release, {
+        ready: Promise.resolve(),
+        release: async () => release(),
+      });
+      return handle;
+    },
   };
 
   return {
@@ -389,6 +421,17 @@ function createClientMock(options?: {
     pills,
     clientRpcCalls,
     isStreamReleased: () => released,
+    getPluginSubscribeStats: () => ({
+      subscribeCalls: pluginSubscribeCalls,
+      unsubscribeCalls: pluginUnsubscribeCalls,
+    }),
+    emitPluginSubscription(name: string, event: unknown) {
+      const listeners = pluginSubscriptions.get(name);
+      if (!listeners) return;
+      for (const listener of [...listeners]) {
+        listener(event);
+      }
+    },
     pushAgentSnapshot(agents: Array<Record<string, unknown>>) {
       agentSubCallbacks!.snapshot({
         entries: agents.map((agent) => ({ agent })),
@@ -695,7 +738,8 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
     targetModel: "codex/gpt-6.2-astra",
   });
 
-  // Workspace badge renders running & attention states cleanly
+  // Workspace badge renders running & attention states cleanly via the shared
+  // active-trees subscription (one subscription for the entire sidebar).
   const BadgeComp = mock.rowBadges[0].Component as (p: unknown) => unknown;
   uiSandbox.renderer.render({
     __vnode: true,
@@ -706,18 +750,29 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
       layout: { compact: false },
     },
   });
-  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
-    viewerAgentId: null,
-    rootAgentId: "coord-1",
-    tree: sampleTree({ runningCount: 2, attentionCount: 0 }),
+  assert.equal(mock.getPluginSubscribeStats().subscribeCalls, 1);
+  mock.emitPluginSubscription("paseo_team.trees.watch", {
+    timestamp: "2026-12-29T04:00:00.000Z",
+    trees: [
+      sampleTree({
+        workspaceId: "wks_demo",
+        runningCount: 2,
+        attentionCount: 0,
+      }),
+    ],
   });
   uiSandbox.renderer.rerender();
   assert.match(collectText(uiSandbox.renderer.root), /团队 · 2 运行中/);
 
-  uiSandbox.emitSubscription("paseo_team.conversation.watch", {
-    viewerAgentId: null,
-    rootAgentId: "coord-1",
-    tree: sampleTree({ runningCount: 0, attentionCount: 1 }),
+  mock.emitPluginSubscription("paseo_team.trees.watch", {
+    timestamp: "2026-12-29T04:00:05.000Z",
+    trees: [
+      sampleTree({
+        workspaceId: "wks_demo",
+        runningCount: 0,
+        attentionCount: 1,
+      }),
+    ],
   });
   uiSandbox.renderer.rerender();
   assert.match(collectText(uiSandbox.renderer.root), /团队 · 1 待处理/);
@@ -725,6 +780,7 @@ test("client registration, pure Paseo composer pills (labels + team toggle), and
   cleanup();
   assert.equal(mock.composerItems.length, 0);
   assert.equal(mock.isStreamReleased(), true);
+  assert.equal(mock.getPluginSubscribeStats().unsubscribeCalls, 1);
 });
 
 test("Fresh locks only the submitting RPC and retries without a handoff event", async () => {
@@ -4523,4 +4579,150 @@ test("TeamConfigView drags code and plan reviewers to reorder, mirrors shared se
     latest.teams.A.codeReviewers.map((r) => r.model),
     ["main/preferred", "main/first", "other/other-model"],
   );
+});
+
+test("createWorkspaceBadgeStore shares one active-trees subscription across workspaces and notifies only changed rows", () => {
+  let openCalls = 0;
+  let releaseCalls = 0;
+  let pushEvent:
+    | ((ev: { trees: AgentTreeSnapshotDto[]; timestamp: string }) => void)
+    | null = null;
+
+  const fakeClient = {
+    subscribe(
+      _contract: unknown,
+      _input: unknown,
+      onEvent: (ev: {
+        trees: AgentTreeSnapshotDto[];
+        timestamp: string;
+      }) => void,
+    ) {
+      openCalls += 1;
+      pushEvent = onEvent;
+      const handle = (() => {
+        releaseCalls += 1;
+        pushEvent = null;
+      }) as (() => void) & {
+        readonly ready: Promise<void>;
+        release: () => Promise<void>;
+      };
+      Object.defineProperty(handle, "ready", { value: Promise.resolve() });
+      handle.release = async () => {
+        handle();
+      };
+      return handle;
+    },
+  };
+
+  const store = createWorkspaceBadgeStore(
+    fakeClient as unknown as Parameters<typeof createWorkspaceBadgeStore>[0],
+    { retryDelayMs: -1 },
+  );
+
+  let aChanges = 0;
+  let bChanges = 0;
+  let cChanges = 0;
+  const unsubA = store.subscribe("wks_a", () => {
+    aChanges += 1;
+  });
+  const unsubB = store.subscribe("wks_b", () => {
+    bChanges += 1;
+  });
+  const unsubC = store.subscribe("wks_c", () => {
+    cChanges += 1;
+  });
+
+  // Three mounted sidebar workspace rows must open only ONE daemon subscription.
+  assert.equal(openCalls, 1);
+  assert.equal(store.getSnapshot("wks_a"), null);
+
+  // Two live trees in wks_a aggregate cleanly; wks_b and wks_c receive zero notifications.
+  pushEvent!({
+    timestamp: "2026-12-29T04:00:00.000Z",
+    trees: [
+      sampleTree({
+        rootAgentId: "r1",
+        workspaceId: "wks_a",
+        runningCount: 2,
+        attentionCount: 0,
+      }),
+      sampleTree({
+        rootAgentId: "r2",
+        workspaceId: "wks_a",
+        runningCount: 1,
+        attentionCount: 1,
+      }),
+      sampleTree({
+        rootAgentId: "r3",
+        workspaceId: "wks_b",
+        runningCount: 0,
+        attentionCount: 0,
+      }),
+    ],
+  });
+
+  assert.equal(aChanges, 1);
+  assert.equal(bChanges, 0);
+  assert.equal(cChanges, 0);
+  assert.deepEqual(store.getSnapshot("wks_a"), {
+    waitingReset: false,
+    attentionCount: 1,
+    runningCount: 3,
+  });
+  assert.equal(store.getSnapshot("wks_b"), null);
+
+  // Identical state emits zero spurious re-renders.
+  const prevSnapA = store.getSnapshot("wks_a");
+  pushEvent!({
+    timestamp: "2026-12-29T04:00:05.000Z",
+    trees: [
+      sampleTree({
+        rootAgentId: "r1",
+        workspaceId: "wks_a",
+        runningCount: 2,
+        attentionCount: 0,
+      }),
+      sampleTree({
+        rootAgentId: "r2",
+        workspaceId: "wks_a",
+        runningCount: 1,
+        attentionCount: 1,
+      }),
+    ],
+  });
+  assert.equal(aChanges, 1);
+  assert.equal(store.getSnapshot("wks_a"), prevSnapA);
+
+  // Pure helper also preserves waiting_reset priority flag.
+  const waitingMap = buildWorkspaceBadgeMap([
+    sampleTree({
+      rootAgentId: "rw",
+      workspaceId: "wks_w",
+      runningCount: 0,
+      attentionCount: 0,
+      recovery: {
+        agentId: "rw",
+        role: "coordinator",
+        phase: "waiting_reset",
+        strategy: "wait_reset",
+        reason: "quota",
+        updatedAt: "2026-12-29T04:00:00.000Z",
+      },
+    }),
+  ]);
+  assert.deepEqual(waitingMap.get("wks_w"), {
+    waitingReset: true,
+    attentionCount: 0,
+    runningCount: 0,
+  });
+
+  // Unsubscribing all workspace rows releases the shared subscription cleanly.
+  unsubA();
+  unsubB();
+  assert.equal(releaseCalls, 0);
+  unsubC();
+  assert.equal(releaseCalls, 1);
+  assert.equal(store.getSnapshot("wks_a"), null);
+
+  store.dispose();
 });

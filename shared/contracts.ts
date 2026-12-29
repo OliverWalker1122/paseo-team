@@ -341,16 +341,71 @@ export type ConversationGraphPayloadDto = z.infer<
   typeof ConversationGraphPayloadSchema
 >;
 
-export const getConfigBundleRpc = defineRpc({
+export const DAEMON_PERMISSIONS = [
+  "daemon.read",
+  "daemon.manage",
+  "tunnel.manage",
+  "access.manage",
+  "workspace.read",
+  "workspace.write",
+  "workspace.manage",
+  "automation.manage",
+  "hub.execute",
+] as const;
+
+export type DaemonPermission = (typeof DAEMON_PERMISSIONS)[number];
+
+/**
+ * Wraps `defineRpc` / `defineSubscription` to attach Paseo 0.23+ `permissions`
+ * while keeping `@getpaseo/plugin@0.17.3` type compatibility (`0.17.3` spreads
+ * extra fields at runtime; `0.23.0+` validates and enforces `permissions`).
+ */
+function defineTeamRpc<
+  InputSchema extends z.ZodType,
+  OutputSchema extends z.ZodType,
+>(definition: {
+  name: string;
+  permissions: readonly DaemonPermission[];
+  input: InputSchema;
+  output: OutputSchema;
+}) {
+  return defineRpc(
+    definition as Parameters<typeof defineRpc<InputSchema, OutputSchema>>[0],
+  ) as ReturnType<typeof defineRpc<InputSchema, OutputSchema>> & {
+    readonly permissions: readonly DaemonPermission[];
+  };
+}
+
+function defineTeamSubscription<
+  InputSchema extends z.ZodType,
+  EventSchema extends z.ZodType,
+>(definition: {
+  name: string;
+  permissions: readonly DaemonPermission[];
+  input: InputSchema;
+  event: EventSchema;
+}) {
+  return defineSubscription(
+    definition as Parameters<
+      typeof defineSubscription<InputSchema, EventSchema>
+    >[0],
+  ) as ReturnType<typeof defineSubscription<InputSchema, EventSchema>> & {
+    readonly permissions: readonly DaemonPermission[];
+  };
+}
+
+export const getConfigBundleRpc = defineTeamRpc({
   name: "paseo_team.config.get",
+  permissions: ["daemon.read", "workspace.read"],
   input: z.object({
     cwd: z.string().optional(),
   }),
   output: ConfigBundleSchema,
 });
 
-export const saveConfigRpc = defineRpc({
+export const saveConfigRpc = defineTeamRpc({
   name: "paseo_team.config.save",
+  permissions: ["daemon.manage"],
   input: z.object({
     config: PaseoTeamConfigSchema,
     expectedRevision: z.string().optional(),
@@ -359,8 +414,9 @@ export const saveConfigRpc = defineRpc({
   output: ConfigBundleSchema,
 });
 
-export const startTeamTaskRpc = defineRpc({
+export const startTeamTaskRpc = defineTeamRpc({
   name: "paseo_team.start",
+  permissions: ["workspace.write"],
   input: z.object({
     cwd: z.string().min(1),
     workspaceId: z.string().optional(),
@@ -375,8 +431,9 @@ export const startTeamTaskRpc = defineRpc({
   }),
 });
 
-export const setConversationPresetRpc = defineRpc({
+export const setConversationPresetRpc = defineTeamRpc({
   name: "paseo_team.conversation.set_preset",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
     cwd: z.string().optional(),
@@ -391,8 +448,9 @@ export const setConversationPresetRpc = defineRpc({
   }),
 });
 
-export const handoffCoordinatorRpc = defineRpc({
+export const handoffCoordinatorRpc = defineTeamRpc({
   name: "paseo_team.coordinator.handoff",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
     targetModel: z.string().min(1).optional(),
@@ -407,8 +465,9 @@ export const handoffCoordinatorRpc = defineRpc({
   }),
 });
 
-export const relayCoordinatorRpc = defineRpc({
+export const relayCoordinatorRpc = defineTeamRpc({
   name: "paseo_team.coordinator.relay",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
     targetModel: z.string().min(1).optional(),
@@ -423,8 +482,9 @@ export const relayCoordinatorRpc = defineRpc({
   }),
 });
 
-export const controlCoordinatorRecoveryRpc = defineRpc({
+export const controlCoordinatorRecoveryRpc = defineTeamRpc({
   name: "paseo_team.coordinator.recovery.control",
+  permissions: ["workspace.write"],
   input: z.object({
     agentId: z.string().min(1),
     action: z.enum(["cancel", "resume_now", "handoff_now"]),
@@ -437,8 +497,9 @@ export const controlCoordinatorRecoveryRpc = defineRpc({
   }),
 });
 
-export const watchConversationGraphSubscription = defineSubscription({
+export const watchConversationGraphSubscription = defineTeamSubscription({
   name: "paseo_team.conversation.watch",
+  permissions: ["workspace.read"],
   input: z.object({
     agentId: z.string().optional(),
     workspaceId: z.string().optional(),
@@ -449,8 +510,9 @@ export const watchConversationGraphSubscription = defineSubscription({
   }),
 });
 
-export const watchActiveTreesSubscription = defineSubscription({
+export const watchActiveTreesSubscription = defineTeamSubscription({
   name: "paseo_team.trees.watch",
+  permissions: ["workspace.read"],
   input: z.object({
     language: UiLanguageSchema.optional(),
   }),
@@ -470,8 +532,9 @@ export const HistoryTreesPageSchema = z.object({
   truncated: z.boolean(),
 });
 export type HistoryTreesPageDto = z.infer<typeof HistoryTreesPageSchema>;
-export const listHistoryTreesRpc = defineRpc({
+export const listHistoryTreesRpc = defineTeamRpc({
   name: "paseo_team.history.list",
+  permissions: ["workspace.read"],
   input: z.object({
     language: UiLanguageSchema.optional(),
     cursor: z.string().optional(),

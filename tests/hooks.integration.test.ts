@@ -23,6 +23,7 @@ import {
 import {
   type ConversationGraphPayloadDto,
   controlCoordinatorRecoveryRpc,
+  DAEMON_PERMISSIONS,
   getConfigBundleRpc,
   listHistoryTreesRpc,
   HistoryTreesPageSchema,
@@ -53,6 +54,7 @@ type RpcHandler = (
   input: unknown,
   context: {
     paseo: unknown;
+    origin?: { sessionId?: string };
     push?: (ev: unknown) => Promise<void>;
     signal?: AbortSignal;
   },
@@ -3905,4 +3907,265 @@ test("Paseo 0.23 blocking agent.permission.before delivers post-registration que
     0,
     "persisted notifiedCoordinatorId prevents duplicate question notices across reloads",
   );
+});
+
+test("Paseo 0.23 contract permissions: every RPC and subscription declares valid least-privilege DaemonPermissions", () => {
+  const valid = new Set<string>(DAEMON_PERMISSIONS);
+  const expected: Array<
+    [{ name: string; permissions?: readonly string[] }, readonly string[]]
+  > = [
+    [getConfigBundleRpc, ["daemon.read", "workspace.read"]],
+    [saveConfigRpc, ["daemon.manage"]],
+    [startTeamTaskRpc, ["workspace.write"]],
+    [setConversationPresetRpc, ["workspace.write"]],
+    [handoffCoordinatorRpc, ["workspace.write"]],
+    [relayCoordinatorRpc, ["workspace.write"]],
+    [controlCoordinatorRecoveryRpc, ["workspace.write"]],
+    [watchConversationGraphSubscription, ["workspace.read"]],
+    [watchActiveTreesSubscription, ["workspace.read"]],
+    [listHistoryTreesRpc, ["workspace.read"]],
+  ];
+
+  for (const [contract, perms] of expected) {
+    assert.ok(
+      Array.isArray(contract.permissions) && contract.permissions.length > 0,
+      `${contract.name} must declare explicit permissions`,
+    );
+    for (const perm of contract.permissions) {
+      assert.ok(
+        valid.has(perm),
+        `${contract.name} permission ${perm} must be in DAEMON_PERMISSIONS`,
+      );
+    }
+    assert.deepEqual(
+      contract.permissions,
+      perms,
+      `${contract.name} permissions`,
+    );
+  }
+});
+
+test("Paseo 0.23 liveAgentHubs: coalesces per-subscription scoped clients by origin.sessionId, hits history cache, isolates sessions, and migrates stream on abort", async (t) => {
+  const h = createServerHarness(t);
+  h.agentDirectory.set("coord-s1", {
+    id: "coord-s1",
+    workspaceId: "wks_1",
+    cwd: h.workspaceDir,
+    status: "idle",
+    provider: "claude",
+    model: "claude-opus-5-6",
+    title: "Session 1 Team",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    createdAt: "2026-12-29T01:00:00.000Z",
+    updatedAt: "2026-12-29T01:00:00.000Z",
+  });
+
+  // Helper creating an independent Paseo 0.23 caller-scoped client wrapper
+  // with its own stream-list counter and scope-disposal switch.
+  const makeScopedClient = (
+    entriesMap: Map<string, Record<string, unknown>>,
+  ) => {
+    let disposed = false;
+    let streamListCalls = 0;
+    let plainListCalls = 0;
+    let releaseCalls = 0;
+    const observers: Array<{
+      update?: (msg: {
+        type: string;
+        payload: { kind: string; agent?: unknown; agentId?: string };
+      }) => void;
+    }> = [];
+    const assertOpen = () => {
+      if (disposed) throw new Error("Plugin call scope ended");
+    };
+    const paseo = {
+      agents: {
+        async list(opts?: { subscribe?: unknown; archived?: boolean }) {
+          assertOpen();
+          const entries = [...entriesMap.values()].map((agent) => ({ agent }));
+          if (opts?.subscribe) {
+            streamListCalls += 1;
+            return {
+              entries,
+              subscription: {
+                subscribe(obs: (typeof observers)[number]) {
+                  observers.push(obs);
+                  return () => {
+                    const idx = observers.indexOf(obs);
+                    if (idx >= 0) observers.splice(idx, 1);
+                  };
+                },
+                async release() {
+                  releaseCalls += 1;
+                },
+              },
+            };
+          }
+          plainListCalls += 1;
+          return { entries };
+        },
+        ref(id: string) {
+          return {
+            async refresh() {
+              assertOpen();
+              const agent = entriesMap.get(id);
+              return agent ? { agent } : {};
+            },
+          };
+        },
+      },
+    };
+    return {
+      paseo,
+      dispose() {
+        disposed = true;
+      },
+      emitUpsert(agent: Record<string, unknown>) {
+        entriesMap.set(String(agent.id), agent);
+        for (const obs of [...observers]) {
+          obs.update?.({
+            type: "agent_update",
+            payload: { kind: "upsert", agent },
+          });
+        }
+      },
+      stats: () => ({ streamListCalls, plainListCalls, releaseCalls }),
+    };
+  };
+
+  // Session 1 opens two subscriptions with DISTINCT scoped paseo clients (Paseo 0.23 behavior)
+  const s1Sub1 = makeScopedClient(h.agentDirectory);
+  const s1Sub2 = makeScopedClient(h.agentDirectory);
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const convEvents: Array<{
+    rootAgentId: string | null;
+    tree: { totalAgents: number } | null;
+  }> = [];
+  const treeEvents: Array<{
+    trees: Array<{ rootAgentId: string; totalAgents: number }>;
+  }> = [];
+
+  h.rpcs.get(watchConversationGraphSubscription.name)!(
+    { agentId: "coord-s1", workspaceId: "wks_1", language: "zh" },
+    {
+      paseo: s1Sub1.paseo,
+      origin: { sessionId: "sess-owner-1" },
+      push: async (ev: unknown) => {
+        convEvents.push(ev as (typeof convEvents)[number]);
+      },
+      signal: ac1.signal,
+    },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  h.rpcs.get(watchActiveTreesSubscription.name)!(
+    { language: "zh" },
+    {
+      paseo: s1Sub2.paseo,
+      origin: { sessionId: "sess-owner-1" },
+      push: async (ev: unknown) => {
+        treeEvents.push(ev as (typeof treeEvents)[number]);
+      },
+      signal: ac2.signal,
+    },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Coalesced: ONLY 1 stream opened for sess-owner-1, s1Sub2 reused the warm hub!
+  assert.equal(s1Sub1.stats().streamListCalls, 1);
+  assert.equal(s1Sub2.stats().streamListCalls, 0);
+  assert.equal(convEvents.length, 1);
+  assert.equal(treeEvents.length, 1);
+  assert.equal(treeEvents[0].trees[0].rootAgentId, "coord-s1");
+
+  // Short-lived RPC on the SAME session hits the warm hub cache without fetching live agents!
+  const s1HistoryRpc = makeScopedClient(h.agentDirectory);
+  const historyRes = (await h.rpcs.get(listHistoryTreesRpc.name)!(
+    { language: "zh" },
+    {
+      paseo: s1HistoryRpc.paseo,
+      origin: { sessionId: "sess-owner-1" },
+    },
+  )) as { trees: unknown[] };
+  assert.ok(Array.isArray(historyRes.trees));
+  assert.equal(
+    s1HistoryRpc.stats().plainListCalls,
+    1,
+    "listHistoryTreesRpc should only fetch archived list, reusing warm liveMap from sess-owner-1 hub",
+  );
+  assert.equal(s1HistoryRpc.stats().streamListCalls, 0);
+
+  // Separate collaborator session MUST remain isolated (separate hub, separate liveMap)
+  const collabDirectory = new Map<string, Record<string, unknown>>([
+    [
+      "coord-collab",
+      {
+        id: "coord-collab",
+        workspaceId: "wks_collab",
+        cwd: h.workspaceDir,
+        status: "idle",
+        provider: "claude",
+        model: "claude-opus-5-6",
+        title: "Collab Only Team",
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+        createdAt: "2026-12-29T01:05:00.000Z",
+        updatedAt: "2026-12-29T01:05:00.000Z",
+      },
+    ],
+  ]);
+  const s2Collab = makeScopedClient(collabDirectory);
+  const acCollab = new AbortController();
+  const collabEvents: Array<{ trees: Array<{ rootAgentId: string }> }> = [];
+  h.rpcs.get(watchActiveTreesSubscription.name)!(
+    { language: "zh" },
+    {
+      paseo: s2Collab.paseo,
+      origin: { sessionId: "sess-collab-2" },
+      push: async (ev: unknown) => {
+        collabEvents.push(ev as (typeof collabEvents)[number]);
+      },
+      signal: acCollab.signal,
+    },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(s2Collab.stats().streamListCalls, 1);
+  assert.deepEqual(
+    collabEvents[0].trees.map((tree) => tree.rootAgentId),
+    ["coord-collab"],
+    "collaborator session must never see owner session hub data",
+  );
+
+  // When s1Sub1 aborts and Paseo disposes s1Sub1.paseo, hub seamlessly migrates stream to s1Sub2.paseo!
+  s1Sub1.dispose();
+  ac1.abort();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(s1Sub1.stats().releaseCalls, 1);
+  assert.equal(
+    s1Sub2.stats().streamListCalls,
+    1,
+    "hub should migrate stream to remaining live subscriber s1Sub2",
+  );
+
+  // Live updates through s1Sub2 still flow to treeEvents!
+  s1Sub2.emitUpsert({
+    id: "dev-s1",
+    workspaceId: "wks_1",
+    cwd: h.workspaceDir,
+    status: "running",
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    title: "Dev S1",
+    labels: {
+      "paseo.parent-agent-id": "coord-s1",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    createdAt: "2026-12-29T01:10:00.000Z",
+    updatedAt: "2026-12-29T01:10:00.000Z",
+  });
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(treeEvents.at(-1)?.trees[0].totalAgents, 2);
+
+  ac2.abort();
+  acCollab.abort();
 });

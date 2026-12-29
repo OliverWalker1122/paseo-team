@@ -188,8 +188,16 @@ type LiveMapListener = (liveMap: Map<string, LiveAgentRecord>) => void;
 
 const ACTIVE_RECONCILE_INTERVAL_MS = 15_000;
 
+interface HubSubscriber {
+  readonly listener: LiveMapListener;
+  readonly paseo: PaseoApi;
+}
+
 interface SharedAgentHub {
-  listeners: Set<LiveMapListener>;
+  readonly key: string;
+  readonly subscribers: Set<HubSubscriber>;
+  streamPaseo: PaseoApi;
+  streamGeneration: number;
   liveMap: Map<string, LiveAgentRecord> | null;
   debounce: ReturnType<typeof setTimeout> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
@@ -199,6 +207,14 @@ interface SharedAgentHub {
   unsubConfig: (() => void) | null;
   releaseStream: (() => Promise<void>) | null;
   disposed: boolean;
+}
+
+function readOriginSessionId(context: unknown): string | null {
+  if (!context || typeof context !== "object") return null;
+  const origin = (context as { origin?: { sessionId?: unknown } }).origin;
+  if (typeof origin?.sessionId !== "string") return null;
+  const trimmed = origin.sessionId.trim();
+  return trimmed ? trimmed : null;
 }
 
 function hasActiveAgents(
@@ -220,22 +236,33 @@ function hasActiveAgents(
 
 /**
  * Maintains ONE ref-counted daemon `agents.list({ subscribe: {} })` stream per
- * `PaseoApi` instance. Note: `paseo.agents.subscribe()` alone only listens to
- * locally-forwarded events and never opens a daemon subscription on its own —
- * opening `agents.list({ subscribe: {} })` is what actually streams live
- * `agent_update` (upsert/remove) and reconnect `snapshot` events from Paseo.
+ * caller session (`origin.sessionId` in Paseo 0.23+, or per `PaseoApi` instance
+ * on older hosts). Coalescing by caller session preserves full Account /
+ * SessionScope isolation while avoiding one duplicate agent stream per mounted
+ * UI subscription, and lets short-lived RPCs (such as `listHistoryTreesRpc`)
+ * reuse their own session's warm `liveMap` cache.
  */
 function createLiveAgentHubManager() {
-  const hubs = new Map<PaseoApi, SharedAgentHub>();
+  const hubs = new Map<string, SharedAgentHub>();
+  const apiKeyIds = new WeakMap<PaseoApi, number>();
+  let nextApiKeyId = 1;
 
-  const teardownHub = (paseo: PaseoApi, hub: SharedAgentHub) => {
-    if (hub.disposed) return;
-    hub.disposed = true;
-    hubs.delete(paseo);
-    if (hub.debounce) {
-      clearTimeout(hub.debounce);
-      hub.debounce = null;
+  const resolveHubKey = (
+    paseo: PaseoApi,
+    sessionId?: string | null,
+  ): string => {
+    const trimmed = sessionId?.trim();
+    if (trimmed) return `session:${trimmed}`;
+    let id = apiKeyIds.get(paseo);
+    if (!id) {
+      id = nextApiKeyId++;
+      apiKeyIds.set(paseo, id);
     }
+    return `api:${id}`;
+  };
+
+  const stopStreamHandles = (hub: SharedAgentHub) => {
+    hub.streamGeneration += 1;
     if (hub.retryTimer) {
       clearTimeout(hub.retryTimer);
       hub.retryTimer = null;
@@ -248,27 +275,46 @@ function createLiveAgentHubManager() {
     hub.unsubStream = null;
     hub.unsubLocal?.();
     hub.unsubLocal = null;
-    hub.unsubConfig?.();
-    hub.unsubConfig = null;
     const release = hub.releaseStream;
     hub.releaseStream = null;
     if (release) {
       void release().catch(() => {});
     }
-    hub.listeners.clear();
   };
 
-  const syncReconcileTimer = (paseo: PaseoApi, hub: SharedAgentHub) => {
+  const teardownHub = (hub: SharedAgentHub) => {
+    if (hub.disposed) return;
+    hub.disposed = true;
+    hubs.delete(hub.key);
+    if (hub.debounce) {
+      clearTimeout(hub.debounce);
+      hub.debounce = null;
+    }
+    stopStreamHandles(hub);
+    hub.unsubConfig?.();
+    hub.unsubConfig = null;
+    hub.subscribers.clear();
+  };
+
+  const syncReconcileTimer = (hub: SharedAgentHub) => {
     if (hub.disposed) return;
     const needsReconcile =
-      hub.listeners.size > 0 && hasActiveAgents(hub.liveMap);
+      hub.subscribers.size > 0 && hasActiveAgents(hub.liveMap);
     if (needsReconcile && !hub.reconcileTimer) {
+      const gen = hub.streamGeneration;
+      const streamPaseo = hub.streamPaseo;
       const timer = setInterval(() => {
-        if (hub.disposed || hub.listeners.size === 0) return;
-        void fetchLiveAgentMapOrNull(paseo).then((fresh) => {
-          if (hub.disposed || !fresh) return;
+        if (
+          hub.disposed ||
+          hub.streamGeneration !== gen ||
+          hub.subscribers.size === 0
+        ) {
+          return;
+        }
+        void fetchLiveAgentMapOrNull(streamPaseo).then((fresh) => {
+          if (hub.disposed || hub.streamGeneration !== gen || !fresh) return;
           hub.liveMap = fresh;
-          broadcastNow(paseo, hub);
+          broadcastNow(hub);
         });
       }, ACTIVE_RECONCILE_INTERVAL_MS);
       if (typeof timer.unref === "function") timer.unref();
@@ -279,60 +325,64 @@ function createLiveAgentHubManager() {
     }
   };
 
-  const broadcastNow = (paseo: PaseoApi, hub: SharedAgentHub) => {
+  const broadcastNow = (hub: SharedAgentHub) => {
     if (hub.disposed || !hub.liveMap) return;
-    syncReconcileTimer(paseo, hub);
+    syncReconcileTimer(hub);
     const snapshot = hub.liveMap;
-    for (const listener of hub.listeners) {
+    for (const subscriber of hub.subscribers) {
       try {
-        listener(snapshot);
+        subscriber.listener(snapshot);
       } catch {
         // Ignore individual listener failure
       }
     }
   };
 
-  const scheduleBroadcast = (paseo: PaseoApi, hub: SharedAgentHub) => {
+  const scheduleBroadcast = (hub: SharedAgentHub) => {
     if (hub.disposed || hub.debounce) return;
     hub.debounce = setTimeout(() => {
       hub.debounce = null;
-      broadcastNow(paseo, hub);
+      broadcastNow(hub);
     }, 80);
   };
 
-  const startHubStream = (paseo: PaseoApi, hub: SharedAgentHub) => {
+  const openHubStream = (hub: SharedAgentHub) => {
+    if (hub.disposed) return;
+    const gen = hub.streamGeneration;
+    const paseo = hub.streamPaseo;
+
     const applyUpdate = (payload: {
       kind?: string;
       agent?: unknown;
       agentId?: string;
     }) => {
-      if (hub.disposed) return;
+      if (hub.disposed || hub.streamGeneration !== gen) return;
       if (!hub.liveMap) hub.liveMap = new Map();
       if (payload.kind === "upsert") {
         const rec = toLiveAgentRecord(payload.agent);
         if (rec) {
           hub.liveMap.set(rec.id, rec);
-          scheduleBroadcast(paseo, hub);
+          scheduleBroadcast(hub);
         }
         return;
       }
       if (payload.kind === "remove" && typeof payload.agentId === "string") {
         if (hub.liveMap.delete(payload.agentId)) {
-          scheduleBroadcast(paseo, hub);
+          scheduleBroadcast(hub);
         }
       }
     };
 
     const refreshViaFetch = () => {
       void fetchLiveAgentMapOrNull(paseo).then((fresh) => {
-        if (hub.disposed || !fresh) return;
+        if (hub.disposed || hub.streamGeneration !== gen || !fresh) return;
         hub.liveMap = fresh;
-        broadcastNow(paseo, hub);
+        broadcastNow(hub);
       });
     };
 
     const openSubscription = () => {
-      if (hub.disposed) return;
+      if (hub.disposed || hub.streamGeneration !== gen) return;
       void listWorkspaceAgents(paseo, {
         page: { limit: 200 },
         subscribe: {},
@@ -360,13 +410,13 @@ function createLiveAgentHubManager() {
             }
           ).subscription;
 
-          if (hub.disposed) {
+          if (hub.disposed || hub.streamGeneration !== gen) {
             if (maybeSub?.release) void maybeSub.release().catch(() => {});
             return;
           }
 
           hub.liveMap = parseAgentEntriesToMap(res.entries);
-          broadcastNow(paseo, hub);
+          broadcastNow(hub);
 
           if (maybeSub && typeof maybeSub.subscribe === "function") {
             hub.releaseStream = maybeSub.release
@@ -374,9 +424,9 @@ function createLiveAgentHubManager() {
               : null;
             hub.unsubStream = maybeSub.subscribe({
               snapshot: (snap) => {
-                if (hub.disposed) return;
+                if (hub.disposed || hub.streamGeneration !== gen) return;
                 hub.liveMap = parseAgentEntriesToMap(snap?.entries);
-                broadcastNow(paseo, hub);
+                broadcastNow(hub);
               },
               update: (msg) => {
                 if (msg?.type === "agent_update" && msg.payload) {
@@ -402,9 +452,21 @@ function createLiveAgentHubManager() {
           }
         })
         .catch((err) => {
-          if (hub.disposed) return;
+          if (hub.disposed || hub.streamGeneration !== gen) return;
           const msg = err instanceof Error ? err.message : String(err);
-          if (!/Daemon client closed/i.test(msg)) {
+          const scopeEnded = /Plugin call scope ended/i.test(msg);
+          if (scopeEnded) {
+            const replacement = [...hub.subscribers].find(
+              (sub) => sub.paseo !== paseo,
+            );
+            if (replacement) {
+              stopStreamHandles(hub);
+              hub.streamPaseo = replacement.paseo;
+              openHubStream(hub);
+              return;
+            }
+          }
+          if (!/Daemon client closed|Plugin call scope ended/i.test(msg)) {
             console.error("[paseo-team] agents.list subscribe failed:", err);
           }
           refreshViaFetch();
@@ -417,28 +479,29 @@ function createLiveAgentHubManager() {
         });
     };
 
-    hub.unsubConfig = subscribeConfigChanges(() => {
-      if (hub.liveMap) broadcastNow(paseo, hub);
-      else refreshViaFetch();
-    });
-
     openSubscription();
   };
 
   return {
-    peek(paseo: PaseoApi) {
-      return hubs.get(paseo)?.liveMap;
+    peek(paseo: PaseoApi, sessionId?: string | null) {
+      return hubs.get(resolveHubKey(paseo, sessionId))?.liveMap;
     },
     subscribe(
       paseo: PaseoApi,
       signal: AbortSignal,
       listener: LiveMapListener,
+      sessionId?: string | null,
     ): void {
       if (signal.aborted) return;
-      let hub = hubs.get(paseo);
+      const key = resolveHubKey(paseo, sessionId);
+      const subscriber: HubSubscriber = { listener, paseo };
+      let hub = hubs.get(key);
       if (!hub) {
         hub = {
-          listeners: new Set(),
+          key,
+          subscribers: new Set([subscriber]),
+          streamPaseo: paseo,
+          streamGeneration: 0,
           liveMap: null,
           debounce: null,
           retryTimer: null,
@@ -449,11 +512,25 @@ function createLiveAgentHubManager() {
           releaseStream: null,
           disposed: false,
         };
-        hubs.set(paseo, hub);
-        hub.listeners.add(listener);
-        startHubStream(paseo, hub);
+        hubs.set(key, hub);
+        hub.unsubConfig = subscribeConfigChanges(() => {
+          if (hub!.disposed) return;
+          if (hub!.liveMap) {
+            broadcastNow(hub!);
+          } else {
+            const gen = hub!.streamGeneration;
+            void fetchLiveAgentMapOrNull(hub!.streamPaseo).then((fresh) => {
+              if (hub!.disposed || hub!.streamGeneration !== gen || !fresh) {
+                return;
+              }
+              hub!.liveMap = fresh;
+              broadcastNow(hub!);
+            });
+          }
+        });
+        openHubStream(hub);
       } else {
-        hub.listeners.add(listener);
+        hub.subscribers.add(subscriber);
         if (hub.liveMap) {
           listener(hub.liveMap);
         }
@@ -462,11 +539,32 @@ function createLiveAgentHubManager() {
       signal.addEventListener(
         "abort",
         () => {
-          const current = hubs.get(paseo);
+          const current = hubs.get(key);
           if (!current) return;
-          current.listeners.delete(listener);
-          if (current.listeners.size === 0) {
-            teardownHub(paseo, current);
+          current.subscribers.delete(subscriber);
+          if (current.subscribers.size === 0) {
+            teardownHub(current);
+            return;
+          }
+          // In Paseo 0.23+, each subscription receives its own scoped `paseo`
+          // which the daemon disposes when that subscription closes. If the
+          // leaving subscriber owned the shared hub's stream, migrate it to a
+          // remaining live subscriber without dropping the warm `liveMap`.
+          if (subscriber.paseo === current.streamPaseo) {
+            let stillBackedBySameApi = false;
+            let replacement: HubSubscriber | null = null;
+            for (const sub of current.subscribers) {
+              if (sub.paseo === subscriber.paseo) {
+                stillBackedBySameApi = true;
+                break;
+              }
+              if (!replacement) replacement = sub;
+            }
+            if (!stillBackedBySameApi && replacement) {
+              stopStreamHandles(current);
+              current.streamPaseo = replacement.paseo;
+              openHubStream(current);
+            }
           }
         },
         { once: true },
@@ -475,8 +573,9 @@ function createLiveAgentHubManager() {
     async refreshForTarget(
       paseo: PaseoApi,
       agentId?: string,
+      sessionId?: string | null,
     ): Promise<Map<string, LiveAgentRecord> | null> {
-      const hub = hubs.get(paseo);
+      const hub = hubs.get(resolveHubKey(paseo, sessionId));
       const fresh = await fetchLiveAgentMapOrNull(paseo);
       let nextMap: Map<string, LiveAgentRecord> | null = fresh
         ? new Map(fresh)
@@ -499,13 +598,13 @@ function createLiveAgentHubManager() {
 
       if (hub && !hub.disposed && nextMap) {
         hub.liveMap = nextMap;
-        broadcastNow(paseo, hub);
+        broadcastNow(hub);
       }
       return nextMap;
     },
     disposeAll(): void {
-      for (const [paseo, hub] of [...hubs.entries()]) {
-        teardownHub(paseo, hub);
+      for (const hub of [...hubs.values()]) {
+        teardownHub(hub);
       }
     },
   };
@@ -689,6 +788,7 @@ export default function contribute(
   cleanups.push(() => liveAgentHubs.disposeAll());
 
   const failover = new CoordinatorFailoverManager({
+    backgroundPaseo: serverPaseo,
     onStateChange: () => notifyConfigChanges(),
   });
   cleanups.push(() => failover.dispose());
@@ -708,12 +808,14 @@ export default function contribute(
 
   const historyPager = createHistoryTreePager();
   cleanups.push(() => historyPager.dispose());
-  server.handle(listHistoryTreesRpc, (input, { paseo }) =>
-    historyPager.listHistoryTrees(paseo, input, () => ({
-      liveMap: liveAgentHubs.peek(paseo),
+  server.handle(listHistoryTreesRpc, (input, context) => {
+    const { paseo } = context;
+    const sessionId = readOriginSessionId(context);
+    return historyPager.listHistoryTrees(paseo, input, () => ({
+      liveMap: liveAgentHubs.peek(paseo, sessionId),
       recoveryStates: failover.getAllRecoveryStates(),
-    })),
-  );
+    }));
+  });
 
   server.handle(getConfigBundleRpc, async ({ cwd }, { paseo }) => {
     return buildConfigBundle(paseo, cwd);
@@ -760,133 +862,142 @@ export default function contribute(
     return failover.controlRecovery(paseo, input);
   });
 
-  server.handle(
-    watchConversationGraphSubscription,
-    (input, { paseo, push, signal }) => {
-      let pushing = false;
-      let pendingMap: Map<string, LiveAgentRecord> | null = null;
-      let lastSerialized: string | null = null;
-      let didSelfHealRefresh = false;
+  server.handle(watchConversationGraphSubscription, (input, context) => {
+    const { paseo, push, signal } = context;
+    const sessionId = readOriginSessionId(context);
+    let pushing = false;
+    let pendingMap: Map<string, LiveAgentRecord> | null = null;
+    let lastSerialized: string | null = null;
+    let didSelfHealRefresh = false;
 
-      const deliver = async (initialMap: Map<string, LiveAgentRecord>) => {
-        if (signal.aborted) return;
-        if (pushing) {
-          pendingMap = initialMap;
-          return;
-        }
-        pushing = true;
-        let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
-        try {
-          while (currentMap && !signal.aborted) {
-            let payload = buildConversationGraphFromMap(
-              currentMap,
-              input,
-              failover.getAllRecoveryStates(),
+    const deliver = async (initialMap: Map<string, LiveAgentRecord>) => {
+      if (signal.aborted) return;
+      if (pushing) {
+        pendingMap = initialMap;
+        return;
+      }
+      pushing = true;
+      let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
+      try {
+        while (currentMap && !signal.aborted) {
+          let payload = buildConversationGraphFromMap(
+            currentMap,
+            input,
+            failover.getAllRecoveryStates(),
+          );
+          // Self-heal once per subscription if an explicitly requested agent
+          // is missing or unresolved in the cached hub map (e.g. relay/reconnect).
+          if (
+            !payload.tree &&
+            !didSelfHealRefresh &&
+            (input.agentId?.trim() || input.workspaceId?.trim())
+          ) {
+            didSelfHealRefresh = true;
+            const healed = await liveAgentHubs.refreshForTarget(
+              paseo,
+              input.agentId,
+              sessionId,
             );
-            // Self-heal once per subscription if an explicitly requested agent
-            // is missing or unresolved in the cached hub map (e.g. relay/reconnect).
-            if (
-              !payload.tree &&
-              !didSelfHealRefresh &&
-              (input.agentId?.trim() || input.workspaceId?.trim())
-            ) {
-              didSelfHealRefresh = true;
-              const healed = await liveAgentHubs.refreshForTarget(
-                paseo,
-                input.agentId,
+            if (signal.aborted) return;
+            if (healed) {
+              currentMap = healed;
+              payload = buildConversationGraphFromMap(
+                healed,
+                input,
+                failover.getAllRecoveryStates(),
               );
-              if (signal.aborted) return;
-              if (healed) {
-                currentMap = healed;
-                payload = buildConversationGraphFromMap(
-                  healed,
-                  input,
-                  failover.getAllRecoveryStates(),
-                );
-              }
-              if (!payload.tree && input.agentId?.trim()) {
-                const rec = currentMap.get(input.agentId.trim());
-                console.warn(
-                  "[paseo-team] conversation graph unresolved:",
-                  JSON.stringify({
-                    agentId: input.agentId,
-                    workspaceId: input.workspaceId ?? null,
-                    liveMapSize: currentMap.size,
-                    found: Boolean(rec),
-                    foundWs: rec?.workspaceId ?? null,
-                    isTeamEnabled: rec?.isTeamEnabled ?? null,
-                  }),
-                );
-              }
             }
-            const serialized = JSON.stringify(payload);
-            if (serialized !== lastSerialized) {
-              await push({
-                ...payload,
-                timestamp: new Date().toISOString(),
-              });
-              lastSerialized = serialized;
+            if (!payload.tree && input.agentId?.trim()) {
+              const rec = currentMap.get(input.agentId.trim());
+              console.warn(
+                "[paseo-team] conversation graph unresolved:",
+                JSON.stringify({
+                  agentId: input.agentId,
+                  workspaceId: input.workspaceId ?? null,
+                  liveMapSize: currentMap.size,
+                  found: Boolean(rec),
+                  foundWs: rec?.workspaceId ?? null,
+                  isTeamEnabled: rec?.isTeamEnabled ?? null,
+                }),
+              );
             }
-            currentMap = pendingMap;
-            pendingMap = null;
           }
-        } catch {
-          // Ignore push errors after disconnect
-        } finally {
-          pushing = false;
-        }
-      };
-
-      liveAgentHubs.subscribe(paseo, signal, (liveMap) => {
-        void deliver(liveMap);
-      });
-    },
-  );
-
-  server.handle(
-    watchActiveTreesSubscription,
-    (input, { paseo, push, signal }) => {
-      let pushing = false;
-      let pendingMap: Map<string, LiveAgentRecord> | null = null;
-      let lastSerialized: string | null = null;
-
-      const deliver = async (initialMap: Map<string, LiveAgentRecord>) => {
-        if (signal.aborted) return;
-        if (pushing) {
-          pendingMap = initialMap;
-          return;
-        }
-        pushing = true;
-        let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
-        try {
-          while (currentMap && !signal.aborted) {
-            const trees = listActiveTreesFromMap(currentMap, {
-              ...input,
-              recoveryStates: failover.getAllRecoveryStates(),
+          const serialized = JSON.stringify(payload);
+          if (serialized !== lastSerialized) {
+            await push({
+              ...payload,
+              timestamp: new Date().toISOString(),
             });
-            const serialized = JSON.stringify(trees);
-            if (serialized !== lastSerialized) {
-              await push({
-                trees,
-                timestamp: new Date().toISOString(),
-              });
-              lastSerialized = serialized;
-            }
-            currentMap = pendingMap;
-            pendingMap = null;
+            lastSerialized = serialized;
           }
-        } catch {
-          // Ignore push errors after disconnect
-        } finally {
-          pushing = false;
+          currentMap = pendingMap;
+          pendingMap = null;
         }
-      };
+      } catch {
+        // Ignore push errors after disconnect
+      } finally {
+        pushing = false;
+      }
+    };
 
-      liveAgentHubs.subscribe(paseo, signal, (liveMap) => {
+    liveAgentHubs.subscribe(
+      paseo,
+      signal,
+      (liveMap) => {
         void deliver(liveMap);
-      });
-    },
-  );
+      },
+      sessionId,
+    );
+  });
+
+  server.handle(watchActiveTreesSubscription, (input, context) => {
+    const { paseo, push, signal } = context;
+    const sessionId = readOriginSessionId(context);
+    let pushing = false;
+    let pendingMap: Map<string, LiveAgentRecord> | null = null;
+    let lastSerialized: string | null = null;
+
+    const deliver = async (initialMap: Map<string, LiveAgentRecord>) => {
+      if (signal.aborted) return;
+      if (pushing) {
+        pendingMap = initialMap;
+        return;
+      }
+      pushing = true;
+      let currentMap: Map<string, LiveAgentRecord> | null = initialMap;
+      try {
+        while (currentMap && !signal.aborted) {
+          const trees = listActiveTreesFromMap(currentMap, {
+            ...input,
+            recoveryStates: failover.getAllRecoveryStates(),
+          });
+          const serialized = JSON.stringify(trees);
+          if (serialized !== lastSerialized) {
+            await push({
+              trees,
+              timestamp: new Date().toISOString(),
+            });
+            lastSerialized = serialized;
+          }
+          currentMap = pendingMap;
+          pendingMap = null;
+        }
+      } catch {
+        // Ignore push errors after disconnect
+      } finally {
+        pushing = false;
+      }
+    };
+
+    liveAgentHubs.subscribe(
+      paseo,
+      signal,
+      (liveMap) => {
+        void deliver(liveMap);
+      },
+      sessionId,
+    );
+  });
 
   const rosterTool = createRosterTool({
     getProviderCooldowns: () => failover.getProviderCooldowns(),

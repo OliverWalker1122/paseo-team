@@ -20,6 +20,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -31,25 +32,122 @@ const PASEO_HOME =
 const TIMEOUT_MS = Number(process.env.PASEO_E2E_TIMEOUT_MS || 420_000);
 const POLL_MS = 4_000;
 
-function resolveCliClientPath() {
+function resolvePaseoBinaryRealpath() {
+  const paseoBin = execFileSync("which", ["paseo"], {
+    encoding: "utf8",
+  }).trim();
+  return realpathSync(paseoBin);
+}
+
+function readDaemonStatus() {
+  const env = process.env.PASEO_E2E_HOME
+    ? { ...process.env, PASEO_HOME }
+    : undefined;
+  const raw = execFileSync("paseo", ["daemon", "status", "--json"], {
+    encoding: "utf8",
+    ...(env ? { env } : {}),
+  });
+  return JSON.parse(raw);
+}
+
+async function importClientNodeModule(cliRealpath) {
+  const cliRequire = createRequire(cliRealpath);
+  try {
+    const resolved = cliRequire.resolve("@getpaseo/client/node");
+    return await import(pathToFileURL(resolved).href);
+  } catch {
+    // Fall back to local node_modules or direct sibling layout
+  }
+  const cliDist = path.dirname(cliRealpath);
+  for (const candidate of [
+    path.join(
+      cliDist,
+      "..",
+      "node_modules",
+      "@getpaseo",
+      "client",
+      "dist",
+      "node",
+      "index.js",
+    ),
+    path.join(
+      cliDist,
+      "..",
+      "..",
+      "@getpaseo",
+      "client",
+      "dist",
+      "node",
+      "index.js",
+    ),
+  ]) {
+    if (existsSync(candidate)) {
+      return await import(pathToFileURL(candidate).href);
+    }
+  }
+  return await import("@getpaseo/client/node");
+}
+
+function resolveLegacyCliClientPath(cliRealpath) {
   if (
     process.env.PASEO_CLI_CLIENT &&
     existsSync(process.env.PASEO_CLI_CLIENT)
   ) {
     return process.env.PASEO_CLI_CLIENT;
   }
-  const paseoBin = execFileSync("which", ["paseo"], {
-    encoding: "utf8",
-  }).trim();
-  const pkgDist = path.dirname(realpathSync(paseoBin));
+  const pkgDist = path.dirname(cliRealpath);
   for (const candidate of [
     path.join(pkgDist, "utils", "client.js"),
     path.join(pkgDist, "..", "dist", "utils", "client.js"),
   ]) {
     if (existsSync(candidate)) return candidate;
   }
+  return null;
+}
+
+async function connectLiveDaemon() {
+  const cliRealpath = resolvePaseoBinaryRealpath();
+  if (process.env.PASEO_CLI_CLIENT) {
+    const legacyPath = resolveLegacyCliClientPath(cliRealpath);
+    if (!legacyPath) {
+      throw new Error(
+        `PASEO_CLI_CLIENT not found: ${process.env.PASEO_CLI_CLIENT}`,
+      );
+    }
+    const clientMod = await import(pathToFileURL(legacyPath).href);
+    return await clientMod.connectToDaemon({
+      target: { kind: "instance", home: PASEO_HOME },
+    });
+  }
+
+  const status = readDaemonStatus();
+  const endpoint =
+    process.env.PASEO_E2E_ENDPOINT?.trim() ||
+    status?.ownerEndpoint ||
+    status?.listen;
+  if (endpoint) {
+    const clientNode = await importClientNodeModule(cliRealpath);
+    if (typeof clientNode.createHostClient === "function") {
+      const client = clientNode.createHostClient(String(endpoint), {
+        clientId: "paseo-team-e2e",
+        clientType: "cli",
+        reconnect: { enabled: false },
+      });
+      await client.connect();
+      return client;
+    }
+  }
+
+  // Fallback for pre-0.23 @getpaseo/cli layouts without ownerEndpoint support
+  const legacyPath = resolveLegacyCliClientPath(cliRealpath);
+  if (legacyPath) {
+    const clientMod = await import(pathToFileURL(legacyPath).href);
+    return await clientMod.connectToDaemon({
+      target: { kind: "instance", home: PASEO_HOME },
+    });
+  }
   throw new Error(
-    "Could not locate @getpaseo/cli client helper; set PASEO_CLI_CLIENT.",
+    "Could not connect to Paseo daemon; ensure `paseo daemon status --json` succeeds or set PASEO_E2E_ENDPOINT.",
   );
 }
 
@@ -103,10 +201,7 @@ test(
       "Set PASEO_E2E_CWD to an existing workspace",
     );
 
-    const clientMod = await import(pathToFileURL(resolveCliClientPath()).href);
-    const client = await clientMod.connectToDaemon({
-      target: { kind: "instance", home: PASEO_HOME },
-    });
+    const client = await connectLiveDaemon();
     const workspaceId = await resolveWorkspaceId(client, cwd);
     const probeFile = path.join(cwd, `.paseo-team-l3-${Date.now()}.txt`);
     writeFileSync(probeFile, "before=v7\n", "utf8");
@@ -142,7 +237,10 @@ test(
       let children = [];
       let done = false;
       while (Date.now() < deadline) {
-        const listed = await client.fetchAgents({ filter: { cwd }, limit: 50 });
+        const listed = await client.fetchAgents({
+          filter: { cwd },
+          page: { limit: 50 },
+        });
         const all = (listed?.entries ?? listed?.agents ?? [])
           .map((e) => e?.agent ?? e)
           .filter(Boolean);

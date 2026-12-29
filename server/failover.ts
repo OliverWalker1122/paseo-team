@@ -299,6 +299,7 @@ interface WaitRuntimeState {
 }
 
 export interface FailoverManagerOptions {
+  backgroundPaseo?: PaseoApi;
   now?: () => number;
   random?: () => number;
   resetGraceMs?: number;
@@ -611,6 +612,7 @@ function isTeamCoordinatorSnapshot(agent: {
  * quota-reset auto-resume.
  */
 export class CoordinatorFailoverManager {
+  private readonly backgroundPaseo?: PaseoApi;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly resetGraceMs: number;
@@ -675,6 +677,7 @@ export class CoordinatorFailoverManager {
   private disposed = false;
 
   constructor(options: FailoverManagerOptions = {}) {
+    this.backgroundPaseo = options.backgroundPaseo;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.resetGraceMs = options.resetGraceMs ?? RESET_GRACE_MS;
@@ -707,6 +710,15 @@ export class CoordinatorFailoverManager {
     } catch {
       // Ignore observer failure
     }
+  }
+
+  /**
+   * Background timers (retries, batch timeouts, quota reset checks) may outlive
+   * a caller-scoped RPC `context.paseo` (which Paseo 0.23+ disposes as soon as
+   * the RPC returns). Prefer the plugin's long-lived `server.paseo` when bound.
+   */
+  private resolveBackgroundPaseo(fallback: PaseoApi): PaseoApi {
+    return this.backgroundPaseo ?? fallback;
   }
 
   private setRecoveryState(
@@ -1998,6 +2010,7 @@ export class CoordinatorFailoverManager {
       .listPendingDeliveries()
       .find((item) => item.deliveryId === deliveryId);
     if (!rec || rec.attempts >= MAX_DELIVERY_RETRY_ATTEMPTS) return;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo);
     const delayMs = Math.min(
       60_000,
       this.deliveryRetryBaseMs * 2 ** Math.max(0, rec.attempts - 1),
@@ -2011,7 +2024,7 @@ export class CoordinatorFailoverManager {
       if (!latest || this.outbox.hasDelivered(deliveryId)) return;
       void this.withTreeLock(latest.treeKey, async () => {
         if (this.disposed || this.outbox.hasDelivered(deliveryId)) return;
-        await this.attemptPendingDeliveryLocked(paseo, latest);
+        await this.attemptPendingDeliveryLocked(bgPaseo, latest);
       }).catch(() => {});
     }, delayMs);
     if (typeof timer.unref === "function") timer.unref();
@@ -2044,12 +2057,13 @@ export class CoordinatorFailoverManager {
   ): void {
     const existing = this.pendingCompactTimers.get(agentId);
     if (existing) clearTimeout(existing);
+    const bgPaseo = this.resolveBackgroundPaseo(paseo);
     const timer = setTimeout(() => {
       this.pendingCompactTimers.delete(agentId);
       if (this.disposed) return;
       if (this.pendingAutoCompacts.get(agentId) !== pending) return;
       this.pendingAutoCompacts.delete(agentId);
-      void this.flushPendingDeliveries(paseo, agentId).catch(() => {});
+      void this.flushPendingDeliveries(bgPaseo, agentId).catch(() => {});
     }, AUTO_COMPACT_PENDING_TTL_MS + 1_000);
     if (typeof timer.unref === "function") timer.unref();
     this.pendingCompactTimers.set(agentId, timer);
@@ -2580,6 +2594,7 @@ export class CoordinatorFailoverManager {
   private armBatchFlushTimer(batchKey: string, paseo: PaseoApi): void {
     if (this.disposed || this.batchFlushTimers.has(batchKey)) return;
     if (this.parallelWaitTimeoutMs <= 0) return;
+    const bgPaseo = this.resolveBackgroundPaseo(paseo);
     const timer = setTimeout(() => {
       this.batchFlushTimers.delete(batchKey);
       if (this.disposed) return;
@@ -2587,7 +2602,7 @@ export class CoordinatorFailoverManager {
       if (!batch) return;
       void this.withTreeLock(batch.treeKey, async () => {
         if (this.disposed) return;
-        await this.flushBufferedBatchLocked(paseo, batchKey, "timeout");
+        await this.flushBufferedBatchLocked(bgPaseo, batchKey, "timeout");
       }).catch(() => {});
     }, this.parallelWaitTimeoutMs);
     if (typeof timer.unref === "function") timer.unref();
@@ -6671,6 +6686,7 @@ export class CoordinatorFailoverManager {
   ): void {
     if (this.disposed) return;
     if (runtime.timer) clearTimeout(runtime.timer);
+    const bgPaseo = this.resolveBackgroundPaseo(paseo);
     const generation = runtime.generation;
     runtime.publicState = {
       ...runtime.publicState,
@@ -6681,10 +6697,10 @@ export class CoordinatorFailoverManager {
 
     const timer = setTimeout(() => {
       runtime.timer = null;
-      void this.runWaitCheck(paseo, runtime.agentId, generation).catch(() => {
+      void this.runWaitCheck(bgPaseo, runtime.agentId, generation).catch(() => {
         const cur = this.waitStates.get(runtime.agentId);
         if (!cur || cur.generation !== generation || this.disposed) return;
-        this.scheduleWaitCheck(paseo, cur, this.fallbackCheckIntervalMs);
+        this.scheduleWaitCheck(bgPaseo, cur, this.fallbackCheckIntervalMs);
       });
     }, delayMs);
     if (typeof timer.unref === "function") timer.unref();
