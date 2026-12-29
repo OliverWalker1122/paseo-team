@@ -4,6 +4,7 @@ import { z } from "zod";
 export const TEAM_ENABLED_METADATA_KEY = "paseo-team.enabled";
 export const TEAM_SUBAGENT_METADATA_KEY = "paseo-team.subagent";
 export const TEAM_DISPATCHED_METADATA_KEY = "paseo-team.dispatchedByPlugin";
+export const TEAM_LAUNCH_MODE_METADATA_KEY = "paseo-team.launchMode";
 export const TEAM_ROLE_LABEL_KEY = "paseo-team.role";
 export const TEAM_SLOT_LABEL_KEY = "paseo-team.slot";
 export const TEAM_SCOPE_LABEL_KEY = "paseo-team.scope";

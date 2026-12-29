@@ -86,6 +86,7 @@ import {
 import {
   buildBridgedSubagentResultPrompt,
   buildCoordinatorHandoffPrompt,
+  buildCoordinatorSubagentPermissionNotice,
   buildCoordinatorSubagentQuestionNotice,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
@@ -115,6 +116,7 @@ import {
   type TimelineEntryLike,
   type TimelinePageLike,
 } from "./quota.ts";
+import { extractPermissionNoticeDetails } from "./redaction.ts";
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
 const DEFAULT_CONTINUE_PROMPT = "Continue the unfinished task.";
@@ -658,6 +660,7 @@ export class CoordinatorFailoverManager {
   private readonly providerCooldownUntil = new Map<string, number>();
   private readonly handledNotices = new Map<string, string>();
   private readonly inFlightQuestionNotices = new Set<string>();
+  private readonly inFlightApprovalNotices = new Set<string>();
   private readonly agentLatestTurnEndArrival = new Map<
     string,
     { seq: number; turnId: string | null }
@@ -701,7 +704,10 @@ export class CoordinatorFailoverManager {
       this.outbox.listDeferredTurns().length > 0 ||
       this.outbox
         .listInteractiveRequests()
-        .some((req) => req.kind === "question" && !req.notifiedCoordinatorId);
+        .some((req) => req.kind === "question" && !req.notifiedCoordinatorId) ||
+      this.outbox
+        .listPendingApprovals()
+        .some((req) => !req.notifiedCoordinatorId);
   }
 
   private emitStateChange(): void {
@@ -1336,6 +1342,320 @@ export class CoordinatorFailoverManager {
   }
 
   /**
+   * Persists a pending non-question manual approval card (`tool`/`other`/`plan`/`mode`)
+   * so startup self-healing can still notify the active coordinator across reloads.
+   */
+  trackPendingApproval(options: {
+    agentId: string;
+    requestId: string;
+    kind: "tool" | "other" | "plan" | "mode";
+    toolName?: string | null;
+    description?: string | null;
+    inputSummary?: string | null;
+  }): void {
+    if (this.disposed || !options.agentId.trim() || !options.requestId.trim()) {
+      return;
+    }
+    this.outbox.trackPendingApproval(options);
+  }
+
+  clearPendingApproval(agentId: string, requestId: string): void {
+    if (!agentId.trim() || !requestId.trim()) return;
+    this.outbox.removePendingApproval(agentId, requestId);
+  }
+
+  /**
+   * Confirms a manual approval card (`tool`/`other`/`plan`/`mode`) is still
+   * pending on Paseo and notifies the active coordinator at most once per
+   * `(subagentId, requestId, activeCoordinatorId)`. Shared by live 10s watches
+   * and post-reload startup self-healing.
+   */
+  async notifySubagentApproval(options: {
+    paseo: PaseoApi;
+    subagentId: string;
+    requestId: string;
+    kind?: "tool" | "other" | "plan" | "mode";
+    parentAgentIdHint?: string | null;
+    titleHint?: string | null;
+    toolName?: string | null;
+    request?: unknown;
+    descriptionHint?: string | null;
+    inputSummaryHint?: string | null;
+    subagentSnapshot?: {
+      id?: string;
+      parentAgentId?: string | null;
+      title?: string | null;
+      status?: string;
+      archivedAt?: string | null;
+      labels?: Record<string, string>;
+      pendingPermissions?: unknown[];
+    } | null;
+    shouldAbort?: () => boolean;
+  }): Promise<"sent" | "already_notified" | "not_pending" | "skipped"> {
+    if (this.disposed || options.shouldAbort?.()) return "skipped";
+    const subagentId = options.subagentId.trim();
+    const requestId = options.requestId.trim();
+    if (!subagentId || !requestId) return "skipped";
+
+    type ApprovalSnap = {
+      id?: string;
+      parentAgentId?: string | null;
+      title?: string | null;
+      status?: string;
+      archivedAt?: string | null;
+      labels?: Record<string, string>;
+      pendingPermissions?: unknown[];
+    };
+
+    let childSnap: ApprovalSnap | null =
+      options.subagentSnapshot &&
+      Array.isArray(options.subagentSnapshot.pendingPermissions)
+        ? options.subagentSnapshot
+        : null;
+    if (!childSnap) {
+      const refreshed = await refreshAgentSafe(options.paseo, subagentId);
+      if (!refreshed.ok) return "skipped";
+      childSnap = (refreshed.agent as ApprovalSnap | null) ?? null;
+    }
+    if (this.disposed || options.shouldAbort?.()) return "skipped";
+    if (!childSnap || childSnap.archivedAt || childSnap.status === "closed") {
+      this.outbox.removePendingApproval(subagentId, requestId);
+      return "not_pending";
+    }
+
+    const pendingList = Array.isArray(childSnap.pendingPermissions)
+      ? childSnap.pendingPermissions
+      : [];
+    const matched = pendingList.find(
+      (p): p is Record<string, unknown> =>
+        Boolean(p && typeof p === "object") &&
+        (p as Record<string, unknown>).id === requestId,
+    );
+    if (!matched) {
+      this.outbox.removePendingApproval(subagentId, requestId);
+      return "not_pending";
+    }
+
+    const rawParentId =
+      options.parentAgentIdHint?.trim() ||
+      childSnap.parentAgentId ||
+      childSnap.labels?.["paseo.parent-agent-id"] ||
+      null;
+    if (!rawParentId) return "skipped";
+
+    const activeCoordId = await this.resolveCurrentCoordinatorId(
+      options.paseo,
+      rawParentId,
+    );
+    if (
+      this.disposed ||
+      options.shouldAbort?.() ||
+      !activeCoordId ||
+      activeCoordId === subagentId
+    ) {
+      return "skipped";
+    }
+
+    if (
+      this.outbox.isPendingApprovalNotified(
+        subagentId,
+        requestId,
+        activeCoordId,
+      )
+    ) {
+      return "already_notified";
+    }
+    const dedupKey = `${subagentId}:${requestId}:${activeCoordId}`;
+    if (this.inFlightApprovalNotices.has(dedupKey)) {
+      return "already_notified";
+    }
+    this.inFlightApprovalNotices.add(dedupKey);
+    try {
+      const coordSnap = (
+        await options.paseo.agents
+          .ref(activeCoordId)
+          .refresh()
+          .catch(() => null)
+      )?.agent as
+        | {
+            id?: string;
+            provider?: string;
+            title?: string | null;
+            status?: string;
+            archivedAt?: string | null;
+            capabilities?: { supportsSessionPersistence?: boolean };
+            persistence?: {
+              sessionId?: string | null;
+              nativeHandle?: string | null;
+            };
+          }
+        | undefined;
+      if (this.disposed || options.shouldAbort?.()) return "skipped";
+      if (
+        !coordSnap ||
+        coordSnap.archivedAt ||
+        (coordSnap.status === "closed" && !isResumableClosedAgent(coordSnap))
+      ) {
+        return "skipped";
+      }
+      if (
+        coordSnap.provider &&
+        this.getProviderCooldowns().has(coordSnap.provider)
+      ) {
+        return "skipped";
+      }
+
+      // Secondary exact-match verification right before sending so a request
+      // resolved or swapped during the awaits above never emits a stale alert.
+      const finalRefresh = await refreshAgentSafe(options.paseo, subagentId);
+      if (this.disposed || options.shouldAbort?.()) return "skipped";
+      const finalSnap = finalRefresh.ok
+        ? ((finalRefresh.agent as ApprovalSnap | null) ?? null)
+        : childSnap;
+      if (!finalSnap || finalSnap.archivedAt) {
+        this.outbox.removePendingApproval(subagentId, requestId);
+        return "not_pending";
+      }
+      const finalPending = Array.isArray(finalSnap.pendingPermissions)
+        ? finalSnap.pendingPermissions
+        : [];
+      const finalMatched = finalPending.find(
+        (p): p is Record<string, unknown> =>
+          Boolean(p && typeof p === "object") &&
+          (p as Record<string, unknown>).id === requestId,
+      );
+      if (!finalMatched) {
+        this.outbox.removePendingApproval(subagentId, requestId);
+        return "not_pending";
+      }
+      if (
+        this.outbox.isPendingApprovalNotified(
+          subagentId,
+          requestId,
+          activeCoordId,
+        )
+      ) {
+        return "already_notified";
+      }
+
+      const role =
+        inferTeamRole({
+          labels: finalSnap.labels,
+          title: finalSnap.title?.trim() || options.titleHint?.trim(),
+        }) ?? "subagent";
+      const matchedName =
+        typeof finalMatched.toolName === "string" && finalMatched.toolName
+          ? finalMatched.toolName
+          : typeof finalMatched.name === "string" && finalMatched.name
+            ? finalMatched.name
+            : null;
+      const resolvedToolName = options.toolName?.trim() || matchedName || null;
+      const details = extractPermissionNoticeDetails({
+        pendingItem: finalMatched,
+        request: options.request,
+        toolName: resolvedToolName,
+      });
+      const description =
+        details.description ?? options.descriptionHint ?? null;
+      const inputSummary =
+        details.inputSummary ?? options.inputSummaryHint ?? null;
+      const notice = buildCoordinatorSubagentPermissionNotice({
+        role,
+        agentId: subagentId,
+        title: finalSnap.title?.trim() || options.titleHint?.trim() || role,
+        requestId,
+        toolName: resolvedToolName,
+        description,
+        inputSummary,
+        coordinatorProvider: coordSnap.provider,
+      });
+      await this.notifyCoordinator(
+        options.paseo,
+        activeCoordId,
+        subagentId,
+        notice,
+        `paseo-team:permission:${subagentId}:${requestId}`,
+        coordSnap.provider,
+      );
+      this.outbox.markPendingApprovalNotified({
+        agentId: subagentId,
+        requestId,
+        coordinatorId: activeCoordId,
+        kind: options.kind ?? "tool",
+        toolName: resolvedToolName,
+        description,
+        inputSummary,
+      });
+      return "sent";
+    } finally {
+      this.inFlightApprovalNotices.delete(dedupKey);
+    }
+  }
+
+  /**
+   * Cross-restart self-healing for persisted non-question manual approvals
+   * (`tool`/`other`/`plan`/`mode`): notifies the active coordinator for any
+   * still-pending unnotified approval card and prunes stale entries.
+   */
+  private async reconcilePendingApprovals(paseo: PaseoApi): Promise<void> {
+    if (this.disposed) return;
+    const trackedApprovals = this.outbox.listPendingApprovals();
+    if (trackedApprovals.length === 0) return;
+
+    const byAgent = new Map<string, typeof trackedApprovals>();
+    for (const req of trackedApprovals) {
+      const list = byAgent.get(req.agentId) ?? [];
+      list.push(req);
+      byAgent.set(req.agentId, list);
+    }
+
+    for (const [subagentId, reqs] of byAgent.entries()) {
+      if (this.disposed) return;
+      const refreshed = await refreshAgentSafe(paseo, subagentId);
+      if (!refreshed.ok) continue;
+      const snap = refreshed.agent as {
+        id?: string;
+        parentAgentId?: string | null;
+        title?: string | null;
+        status?: string;
+        archivedAt?: string | null;
+        labels?: Record<string, string>;
+        pendingPermissions?: unknown[];
+      } | null;
+      if (!snap || snap.archivedAt || snap.status === "closed") {
+        for (const req of reqs) {
+          this.outbox.removePendingApproval(subagentId, req.requestId);
+        }
+        continue;
+      }
+      const pendingList = Array.isArray(snap.pendingPermissions)
+        ? snap.pendingPermissions
+        : [];
+      for (const req of reqs) {
+        const matched = pendingList.find(
+          (p): p is Record<string, unknown> =>
+            Boolean(p && typeof p === "object") &&
+            (p as Record<string, unknown>).id === req.requestId,
+        );
+        if (!matched) {
+          this.outbox.removePendingApproval(subagentId, req.requestId);
+          continue;
+        }
+        await this.notifySubagentApproval({
+          paseo,
+          subagentId,
+          requestId: req.requestId,
+          kind: req.kind,
+          toolName: req.toolName,
+          descriptionHint: req.description,
+          inputSummaryHint: req.inputSummary,
+          subagentSnapshot: snap,
+        }).catch(() => {});
+      }
+    }
+  }
+
+  /**
    * Registers a post-turn interactive permission card (`question` or `plan`)
    * bound to the subagent's current persisted turn epoch.
    */
@@ -1733,6 +2053,11 @@ export class CoordinatorFailoverManager {
   ): Promise<void> {
     if (this.disposed) return;
     const { agent, requestId, resolution } = event;
+    const trimmedRequestId =
+      typeof requestId === "string" ? requestId.trim() : "";
+    if (trimmedRequestId) {
+      this.outbox.removePendingApproval(agent.id, trimmedRequestId);
+    }
     if (agent.background) return;
     if (!extractParentAgentId(agent)) return;
 
@@ -1743,7 +2068,7 @@ export class CoordinatorFailoverManager {
       await this.handlePermissionResolvedLocked({
         paseo,
         subagentId: agent.id,
-        requestId: typeof requestId === "string" ? requestId.trim() : "",
+        requestId: trimmedRequestId,
         endSeqAtResolution,
         treeKey,
         behavior: resolution?.behavior === "allow" ? "allow" : "deny",
@@ -1815,6 +2140,7 @@ export class CoordinatorFailoverManager {
     this.turnRosterStates.delete(agentId);
     this.outbox.deleteDeferredTurn(agentId);
     this.outbox.clearInteractiveRequestsForAgent(agentId);
+    this.outbox.clearPendingApprovalsForAgent(agentId);
     this.outbox.deleteTurnFence(agentId);
     this.outbox.deleteLastSeenRoster(agentId);
     for (const rec of this.outbox.listPendingDeliveries()) {
@@ -1964,6 +2290,7 @@ export class CoordinatorFailoverManager {
       this.recoverOutbox = false;
       await this.reconcileDeferredTurns(paseo);
       await this.reconcilePendingQuestions(paseo);
+      await this.reconcilePendingApprovals(paseo);
     }
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (

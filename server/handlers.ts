@@ -44,6 +44,7 @@ import {
   TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_LAUNCH_MODE_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
@@ -2579,6 +2580,9 @@ export function createTeamDispatchTool(
             metadata: {
               [TEAM_SUBAGENT_METADATA_KEY]: true,
               [TEAM_DISPATCHED_METADATA_KEY]: true,
+              ...(launch.config.modeId
+                ? { [TEAM_LAUNCH_MODE_METADATA_KEY]: launch.config.modeId }
+                : {}),
               ...(explicitPreset
                 ? {
                     [TEAM_DIRECTIVES_METADATA_KEY]: {
@@ -2835,6 +2839,10 @@ export interface TeamAnswerToolOptions {
     | Promise<{ hasPendingTurnReport: boolean } | void>
     | { hasPendingTurnReport: boolean }
     | void;
+  onApprovalResolved?: (options: {
+    subagentId: string;
+    requestId: string;
+  }) => void;
   confirmDelaysMs?: readonly number[];
 }
 
@@ -2884,12 +2892,16 @@ async function confirmQuestionResolved(
 }
 
 /**
- * Plugin-owned question-card responder (`paseo_team_answer`):
+ * Plugin-owned question & safe deny-and-steer responder (`paseo_team_answer`):
  * - Uses fixed ASCII parameter keys + an ordered `answers` string array so models
  *   never construct dynamic object keys (`"Question 1"`, full question text, etc.).
- * - Validates coordinator fencing, team subagent lineage (including post-handoff
- *   subagents), and `kind === "question"` (never approves tool permissions).
- * - Maps answers to the exact provider payload shape and verifies card closure.
+ * - Validates coordinator fencing and team subagent lineage (including post-handoff
+ *   subagents).
+ * - NEVER allows `behavior: "allow"` on non-question permissions (`tool`/`other`/
+ *   `plan`/`mode`); DOES allow `behavior: "deny"` with an optional steering
+ *   `message` on non-question cards so the coordinator can unblock a stuck
+ *   subagent safely without granting extra permissions.
+ * - Maps question answers to the exact provider payload shape and verifies closure.
  */
 export function createTeamAnswerTool(
   options?: TeamAnswerToolOptions,
@@ -2901,37 +2913,39 @@ export function createTeamAnswerTool(
     name: "paseo_team_answer",
     title: "Answer Paseo Team Subagent Question",
     description:
-      "Formally answer (or dismiss) a pending question card raised by one of your Paseo Team subagents. Pass ordered answer strings matching `questions` in the card; never approves tool permissions.",
+      "Formally answer (or dismiss) a pending question card raised by one of your Paseo Team subagents, or deny-and-steer a blocked tool/plan/mode approval card with `behavior: 'deny'` and a steering `message`. Never approves non-question permissions.",
     input: z.object({
       agentId: z
         .string()
         .min(1)
         .describe(
-          "Subagent ID (full ID or unique 6+ char prefix) that raised the pending question.",
+          "Subagent ID (full ID or unique 6+ char prefix) that raised the pending question or approval request.",
         ),
       requestId: z
         .string()
         .min(1)
         .describe(
-          "Pending question requestId from the [Team Subagent Question] notice.",
+          "Pending requestId from the [Team Subagent Question] or [Team Subagent Awaiting Approval] notice.",
         ),
       answers: z
         .array(z.string())
         .min(1)
         .optional()
         .describe(
-          "Ordered answer strings matching each entry in `questions` (for multi-select questions, join selected labels with ', '). Required when `behavior` is omitted or 'allow'.",
+          "Ordered answer strings matching each entry in `questions` (for multi-select questions, join selected labels with ', '). Required when answering a question card (`behavior` omitted or 'allow').",
         ),
       behavior: z
         .enum(["allow", "deny"])
         .optional()
         .describe(
-          "Defaults to 'allow' to submit `answers`; pass 'deny' only to dismiss/cancel the question card.",
+          "Defaults to 'allow' to submit `answers` to a question card; pass 'deny' to dismiss a question or safely deny-and-steer a blocked tool/plan/mode permission card.",
         ),
       message: z
         .string()
         .optional()
-        .describe("Optional dismissal reason when `behavior` is 'deny'."),
+        .describe(
+          "Optional dismissal reason or steering instruction when `behavior` is 'deny' (e.g. tell the subagent which safer alternative command or path to use).",
+        ),
     }),
     async execute(args, context) {
       const caller = context?.agent;
@@ -3121,19 +3135,33 @@ export function createTeamAnswerTool(
           const pending = pendingList.find((p) => p?.id === requestId);
           const behavior = args.behavior ?? "allow";
           if (!pending) {
-            const otherQuestions = pendingList
-              .filter(
-                (p) => p?.kind === "question" && typeof p?.id === "string",
-              )
-              .map((p) => `\`${String(p.id)}\``);
-            if (otherQuestions.length > 0) {
-              return {
-                text: `Question \`${requestId}\` was not found on \`${targetId}\`. Pending question requestId(s): ${otherQuestions.join(", ")}.`,
-                isError: true,
-              };
+            if (behavior === "deny") {
+              const otherPending = pendingList
+                .filter((p) => typeof p?.id === "string")
+                .map(
+                  (p) => `\`${String(p.id)}\` (${String(p.kind ?? "unknown")})`,
+                );
+              if (otherPending.length > 0) {
+                return {
+                  text: `Request \`${requestId}\` was not found on \`${targetId}\`. Pending requestId(s): ${otherPending.join(", ")}.`,
+                  isError: true,
+                };
+              }
+            } else {
+              const otherQuestions = pendingList
+                .filter(
+                  (p) => p?.kind === "question" && typeof p?.id === "string",
+                )
+                .map((p) => `\`${String(p.id)}\``);
+              if (otherQuestions.length > 0) {
+                return {
+                  text: `Question \`${requestId}\` was not found on \`${targetId}\`. Pending question requestId(s): ${otherQuestions.join(", ")}.`,
+                  isError: true,
+                };
+              }
             }
             return {
-              text: `Question \`${requestId}\` on \`${targetId}\` is no longer pending (it may already have been answered or dismissed). Stop without re-sending.`,
+              text: `Request \`${requestId}\` on \`${targetId}\` is no longer pending (it may already have been answered, approved, or dismissed). Stop without re-sending.`,
               structuredContent: {
                 agentId: targetId,
                 requestId,
@@ -3143,9 +3171,10 @@ export function createTeamAnswerTool(
             };
           }
 
-          if (pending.kind !== "question") {
+          const isQuestionCard = pending.kind === "question";
+          if (!isQuestionCard && behavior !== "deny") {
             return {
-              text: `Refused: request \`${requestId}\` on \`${targetId}\` has kind \`${String(pending.kind ?? "unknown")}\`, not \`question\`. Only formal question cards can be answered via \`paseo_team_answer\`; ask the user to approve or deny tool permissions in Paseo.`,
+              text: `Refused: request \`${requestId}\` on \`${targetId}\` has kind \`${String(pending.kind ?? "unknown")}\`, not \`question\`. \`paseo_team_answer\` NEVER approves tool/plan/mode permissions. Pass \`behavior: "deny"\` with a steering \`message\` to unblock the subagent onto a safe alternative, or ask the user to approve it in Paseo.`,
               isError: true,
             };
           }
@@ -3192,12 +3221,16 @@ export function createTeamAnswerTool(
             };
           }
 
+          const requestLabel = isQuestionCard
+            ? "question"
+            : `${String(pending.kind ?? "permission")} permission`;
+
           try {
             await targetRef.respondToPermission({ requestId, response });
           } catch (err) {
             const detail = err instanceof Error ? err.message : String(err);
             return {
-              text: `Failed to submit question response for \`${requestId}\` on \`${targetId}\`: ${detail}`,
+              text: `Failed to submit response for ${requestLabel} \`${requestId}\` on \`${targetId}\`: ${detail}`,
               isError: true,
             };
           }
@@ -3209,24 +3242,34 @@ export function createTeamAnswerTool(
           );
           if (!confirmation.resolved) {
             return {
-              text: `Submitted response for question \`${requestId}\` on \`${targetId}\`, but the card is still pending on Paseo. Check the question options/format or ask the user to answer it directly in Paseo.`,
+              text: `Submitted response for ${requestLabel} \`${requestId}\` on \`${targetId}\`, but the card is still pending on Paseo. Check the request format or ask the user to resolve it directly in Paseo.`,
               isError: true,
             };
           }
 
-          const resolvedInfo = await options?.onQuestionResolved?.({
-            paseo,
-            coordinatorId: caller.id,
-            subagentId: targetId,
-            requestId,
-            behavior,
-            // A fast reply may finish before the closure check. For an answer
-            // keep the identity of the turn that actually held the question.
-            subagentSnapshot:
-              behavior === "allow" && record?.activeTurn
-                ? record
-                : (confirmation.snapshot ?? null),
-          });
+          if (!isQuestionCard) {
+            options?.onApprovalResolved?.({
+              subagentId: targetId,
+              requestId,
+            });
+          }
+
+          const resolvedInfo =
+            isQuestionCard || pending.kind === "plan"
+              ? await options?.onQuestionResolved?.({
+                  paseo,
+                  coordinatorId: caller.id,
+                  subagentId: targetId,
+                  requestId,
+                  behavior,
+                  // A fast reply may finish before the closure check. For an answer
+                  // keep the identity of the turn that actually held the question.
+                  subagentSnapshot:
+                    behavior === "allow" && record?.activeTurn
+                      ? record
+                      : (confirmation.snapshot ?? null),
+                })
+              : undefined;
           const hasPendingTurnReport = Boolean(
             resolvedInfo &&
             typeof resolvedInfo === "object" &&
@@ -3242,6 +3285,24 @@ export function createTeamAnswerTool(
             "paseo_team_dispatch",
             caller.provider,
           );
+
+          if (!isQuestionCard) {
+            return {
+              text: hasPendingTurnReport
+                ? `Denied ${requestLabel} \`${requestId}\` on \`${targetId}\`. Its completed turn report is queued for delivery; end your turn now and wait for \`[Team Subagent Result]\` before deciding whether to send a follow-up.`
+                : deniedAndIdle
+                  ? `Denied ${requestLabel} \`${requestId}\` on \`${targetId}\`. The subagent is now idle (no new turn started); send a follow-up via \`${dispatchToolName}\` with \`agentId\` if it should continue, or ask the user if approval is required.`
+                  : `Denied ${requestLabel} \`${requestId}\` on \`${targetId}\` with steering feedback. End your turn now and wait for the subagent's report without polling or setting timers.`,
+              structuredContent: {
+                agentId: targetId,
+                requestId,
+                kind: pending.kind ?? "unknown",
+                behavior,
+                status: "denied",
+                ...(hasPendingTurnReport ? { pendingTurnReport: true } : {}),
+              },
+            };
+          }
 
           return {
             text:

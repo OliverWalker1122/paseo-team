@@ -1,6 +1,13 @@
 import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -36,6 +43,7 @@ import {
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_LAUNCH_MODE_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
   watchActiveTreesSubscription,
@@ -120,6 +128,11 @@ function createServerHarness(
     requestId: string;
     behavior?: string;
     updatedInput?: unknown;
+  }> = [];
+  const permissionMessages: Array<{
+    agentId: string;
+    requestId: string;
+    message: string;
   }> = [];
   const subCallbacks: Array<() => void> = [];
   let streamReleased = 0;
@@ -255,7 +268,11 @@ function createServerHarness(
           },
           async respondToPermission(opts: {
             requestId: string;
-            response?: { behavior?: string; updatedInput?: unknown };
+            response?: {
+              behavior?: string;
+              message?: string;
+              updatedInput?: unknown;
+            };
           }) {
             permissionResponses.push({
               agentId,
@@ -267,6 +284,13 @@ function createServerHarness(
                 ? { updatedInput: opts.response.updatedInput }
                 : {}),
             });
+            if (opts.response?.message !== undefined) {
+              permissionMessages.push({
+                agentId,
+                requestId: opts.requestId,
+                message: opts.response.message,
+              });
+            }
             const existing = agentDirectory.get(agentId);
             if (existing && Array.isArray(existing.pendingPermissions)) {
               existing.pendingPermissions = existing.pendingPermissions.filter(
@@ -362,6 +386,7 @@ function createServerHarness(
     timelines,
     createdAgents,
     permissionResponses,
+    permissionMessages,
     agentDirectory,
     backgroundWorkspaces,
     sdk,
@@ -4200,4 +4225,246 @@ test("Paseo 0.23 liveAgentHubs: coalesces per-subscription scoped clients by ori
 
   ac2.abort();
   acCollab.abort();
+});
+
+test("Claude worktree layered permission governance: safe auto-allow, fail-closed ask/redline alerts, reload survival, and coordinator deny-and-steer", async (t) => {
+  const { clearWorktreePermissionCaches } =
+    await import("../server/worktree-permissions.ts");
+  const sharedRoot = realpathSync(
+    mkdtempSync(path.join(os.tmpdir(), "paseo-wt-integ-")),
+  );
+  t.after(() => {
+    clearWorktreePermissionCaches();
+    rmSync(sharedRoot, { recursive: true, force: true });
+  });
+
+  const mainRepo = path.join(sharedRoot, "repo");
+  const worktree = path.join(mainRepo, ".worktrees", "wt-live");
+  mkdirSync(mainRepo, { recursive: true });
+  writeFileSync(path.join(mainRepo, "README.md"), "# Demo\n");
+  mkdirSync(path.join(mainRepo, ".claude"), { recursive: true });
+  writeFileSync(
+    path.join(mainRepo, ".claude", "settings.json"),
+    JSON.stringify({
+      permissions: { ask: ["Bash(echo TRIGGER_ASK *)"] },
+    }),
+  );
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  execFileSync("git", ["init", "-b", "main"], { cwd: mainRepo, env: gitEnv });
+  execFileSync("git", ["add", "."], { cwd: mainRepo, env: gitEnv });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: mainRepo, env: gitEnv });
+  execFileSync("git", ["worktree", "add", "-b", "feat/wt", worktree, "HEAD"], {
+    cwd: mainRepo,
+    env: gitEnv,
+  });
+
+  const h = createServerHarness(t, {
+    configRoot: sharedRoot,
+    permissionNotifyDelayMs: 25,
+    startupRecoveryDelayMs: -1,
+    exposeServerPaseo: true,
+    supportsPermissionDecisionHook: true,
+  });
+
+  const coord = {
+    id: "coord-wt",
+    workspaceId: "wks_wt",
+    cwd: worktree,
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "/paseo-team Worktree Test",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  const claudeDev = {
+    id: "claude-dev-wt",
+    workspaceId: "wks_wt",
+    parentAgentId: coord.id,
+    cwd: worktree,
+    provider: "claude",
+    model: "claude-opus-5-6",
+    currentModeId: "bypassPermissions",
+    title: "Developer",
+    status: "running",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+      [TEAM_LAUNCH_MODE_METADATA_KEY]: "bypassPermissions",
+    },
+    pendingPermissions: [] as Array<Record<string, unknown>>,
+  };
+  h.agentDirectory.set(coord.id, coord);
+  h.agentDirectory.set(claudeDev.id, claudeDev);
+
+  // 1. Safe compound Bash & cross-worktree main-repo Read auto-allow natively
+  const safeBashDecision = await h.invokeHook("agent.permission.before", {
+    agent: claudeDev,
+    request: {
+      id: "perm-safe-bash",
+      kind: "tool",
+      name: "Bash",
+      input: { command: `cd ${worktree} && echo ok | cat` },
+    },
+  });
+  assert.deepEqual(safeBashDecision, { type: "allow" });
+
+  const safeMainReadDecision = await h.invokeHook("agent.permission.before", {
+    agent: claudeDev,
+    request: {
+      id: "perm-safe-read",
+      kind: "tool",
+      name: "Read",
+      input: { file_path: path.join(mainRepo, "README.md") },
+    },
+  });
+  assert.deepEqual(safeMainReadDecision, { type: "allow" });
+
+  // 2. Runtime mode downgrade (`currentModeId: "auto"`) stops auto-allow immediately
+  claudeDev.currentModeId = "auto";
+  const downgradedDecision = await h.invokeHook("agent.permission.before", {
+    agent: claudeDev,
+    request: {
+      id: "perm-downgraded",
+      kind: "tool",
+      name: "Bash",
+      input: { command: `cd ${worktree} && echo ok | cat` },
+    },
+  });
+  assert.equal(downgradedDecision, undefined);
+  // Restore bypassPermissions for remaining checks and clear watch
+  claudeDev.currentModeId = "bypassPermissions";
+  await h.invokeHook("agent.permission.after", {
+    agent: claudeDev,
+    request: { id: "perm-downgraded", kind: "tool", name: "Bash" },
+    response: { behavior: "deny" },
+  });
+
+  // 3. Project `.claude/settings.json` ask rule MUST NOT auto-allow;
+  //    notifies Coordinator with requestId & deny-and-steer guidance.
+  const askReq = {
+    id: "perm-ask-rule-1",
+    kind: "tool",
+    name: "Bash",
+    description: "Claude asked for permission",
+    input: { command: `cd ${worktree} && echo TRIGGER_ASK 1` },
+  };
+  claudeDev.pendingPermissions = [askReq];
+  const askDecision = await h.invokeHook("agent.permission.before", {
+    agent: claudeDev,
+    request: askReq,
+  });
+  assert.equal(
+    askDecision,
+    undefined,
+    "project ask rule must never be auto-approved",
+  );
+
+  await h.waitForCondition(() => h.sentMessages.length >= 1);
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].agentId, coord.id);
+  assert.match(h.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
+  assert.match(h.sentMessages[0].text, /perm-ask-rule-1/);
+  assert.match(h.sentMessages[0].text, /behavior: "deny"/);
+
+  // 4. Coordinator `paseo_team_answer`:
+  //    - `allow` on tool card is STILL hard-refused
+  //    - `deny` with steering `message` unblocks cleanly & closes card!
+  const openRes = (await h.invokeHook("agent.open.before", {
+    agent: coord,
+    request: {
+      purpose: "interactive",
+      reason: "create",
+      title: coord.title,
+      labels: {},
+      metadata: coord.metadata,
+      appendSystemPrompt: [],
+      tools: [],
+    },
+  })) as { tools?: AgentToolDefinition[] } | undefined;
+  const answerTool = openRes?.tools?.find(
+    (tool) => tool.name === "paseo_team_answer",
+  );
+  assert.ok(answerTool, "expected paseo_team_answer tool");
+
+  const allowRefused = await answerTool.execute(
+    {
+      agentId: claudeDev.id,
+      requestId: "perm-ask-rule-1",
+      answers: ["yes"],
+    },
+    { paseo: h.paseo, agent: coord } as never,
+  );
+  assert.equal(allowRefused.isError, true);
+  assert.match(allowRefused.text ?? "", /not `question`/);
+
+  const steerMsg = "Avoid TRIGGER_ASK; run `echo SAFE_OK` instead.";
+  const denySuccess = await answerTool.execute(
+    {
+      agentId: claudeDev.id,
+      requestId: "perm-ask-rule-1",
+      behavior: "deny",
+      message: steerMsg,
+    },
+    { paseo: h.paseo, agent: coord } as never,
+  );
+  assert.notEqual(denySuccess.isError, true);
+  assert.match(
+    denySuccess.text ?? "",
+    /Denied tool permission `perm-ask-rule-1`/,
+  );
+  assert.equal(claudeDev.pendingPermissions.length, 0);
+  assert.equal(h.permissionResponses.length, 1);
+  assert.deepEqual(h.permissionResponses[0], {
+    agentId: claudeDev.id,
+    requestId: "perm-ask-rule-1",
+    behavior: "deny",
+  });
+  assert.deepEqual(h.permissionMessages[0], {
+    agentId: claudeDev.id,
+    requestId: "perm-ask-rule-1",
+    message: steerMsg,
+  });
+
+  // 5. Cross-reload persistence: track an unnotified approval, dispose plugin,
+  //    reload new harness with startupRecoveryDelayMs=5 -> Coordinator gets notified ONCE!
+  const reloadReq = {
+    id: "perm-reload-survive-1",
+    kind: "tool",
+    name: "Bash",
+    description: "guard-secrets hook requires confirmation",
+    input: { command: "echo secret-check" },
+  };
+  claudeDev.pendingPermissions = [reloadReq];
+  // Fire permission.before with long delay? Instead fire and immediately dispose before 25ms timer!
+  await h.invokeHook("agent.permission.before", {
+    agent: claudeDev,
+    request: reloadReq,
+  });
+  h.dispose();
+
+  const h2 = createServerHarness(t, {
+    configRoot: sharedRoot,
+    permissionNotifyDelayMs: 25,
+    startupRecoveryDelayMs: 5,
+    exposeServerPaseo: true,
+    supportsPermissionDecisionHook: true,
+  });
+  h2.agentDirectory.set(coord.id, coord);
+  h2.agentDirectory.set(claudeDev.id, claudeDev);
+
+  await h2.waitForCondition(() => h2.sentMessages.length >= 1);
+  assert.equal(h2.sentMessages.length, 1);
+  assert.match(h2.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
+  assert.match(h2.sentMessages[0].text, /perm-reload-survive-1/);
 });

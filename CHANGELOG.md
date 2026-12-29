@@ -6,9 +6,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Added layered Git worktree permission governance for Claude Team subagents running in `bypassPermissions`: verified safe worktree false positives (compound Bash commands/pipelines, cross-worktree main-repo reads, and Developer/DevOps edits strictly inside the worktree root) are auto-approved natively while strictly preserving every user/project `permissions.ask`/`deny` rule, `PreToolUse` hook, secret path, and destructive/git-mutation redline.
 - Setup now offers speed choices for each role and backup, including Coordinator backups. New sessions use the selected provider tier or Fast toggle. Existing presets keep the host default until you choose a speed.
 
 ### Fixed
+
+- Shortened subagent manual approval alerts from 30s to 10s, persisted pending approval watches across plugin reloads in the delivery outbox, included `requestId` in `[Team Subagent Awaiting Approval]` notices, and allowed Coordinators to safely unblock stalled non-question approval cards via `paseo_team_answer(..., behavior: "deny", message: "...")` while keeping `behavior: "allow"` strictly forbidden for non-question permissions.
 
 - Coordinators now receive the final report when a subagent continues in the same turn after the Coordinator or user answers its question.
 - Subagent question cards now forward reliably under Paseo 0.23.0 blocking `agent.permission.before` hooks, and deferred turns or plugin reloads self-heal any unnotified pending questions instead of stalling silently.

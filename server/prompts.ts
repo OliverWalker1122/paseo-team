@@ -429,9 +429,11 @@ export function buildCoordinatorSubagentPermissionNotice(options: {
   role: string;
   agentId: string;
   title: string;
+  requestId?: string | null;
   toolName?: string | null;
   description?: string | null;
   inputSummary?: string | null;
+  coordinatorProvider?: string | null;
 }): string {
   const toolPart = options.toolName?.trim()
     ? ` (blocked on tool \`${options.toolName.trim()}\`)`
@@ -444,18 +446,35 @@ export function buildCoordinatorSubagentPermissionNotice(options: {
     options.inputSummary,
     PERMISSION_INPUT_SUMMARY_MAX_CHARS,
   );
+  const requestId = options.requestId?.trim() || "";
   const lines = [
     `[Team Subagent Awaiting Approval] \`${options.agentId}\` (${options.role} · ${options.title}) is paused waiting for manual permission approval${toolPart}.`,
   ];
+  if (requestId) {
+    lines.push(`- Request ID: \`${requestId}\``);
+  }
   if (description) {
     lines.push(`- Reason: ${description}`);
   }
   if (inputSummary) {
     lines.push(`- Input: ${inputSummary}`);
   }
-  lines.push(
-    "- Please notify the user to approve/deny it in that tab, or archive and replace the subagent instead of waiting indefinitely.",
-  );
+  if (requestId) {
+    const answerTool = formatPaseoToolName(
+      "paseo_team_answer",
+      options.coordinatorProvider,
+    );
+    lines.push(
+      `- If the blocked action is unnecessary or off-plan (e.g., Plan Mode, an avoidable cleanup, or a path outside the worktree), unblock the subagent directly via \`${answerTool}({ agentId: "${options.agentId}", requestId: "${requestId}", behavior: "deny", message: "<clear alternative instruction>" })\` and end your turn to wait.`,
+    );
+    lines.push(
+      "- Otherwise (if the blocked action itself is genuinely required and needs human sign-off), notify the user to approve/deny it in that tab (do not try to `allow` tool/plan permissions via `paseo_team_answer`).",
+    );
+  } else {
+    lines.push(
+      "- Please notify the user to approve/deny it in that tab, or archive and replace the subagent instead of waiting indefinitely.",
+    );
+  }
   return lines.join("\n");
 }
 

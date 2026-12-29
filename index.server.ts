@@ -19,6 +19,7 @@ import {
   TEAM_ENABLED_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
+  TEAM_LAUNCH_MODE_METADATA_KEY,
   TEAM_SUBAGENT_METADATA_KEY,
   watchActiveTreesSubscription,
   watchConversationGraphSubscription,
@@ -34,7 +35,6 @@ import {
   createTeamDispatchTool,
   fetchLiveAgentMapOrNull,
   inferTeamRole,
-  isResumableClosedAgent,
   listActiveTreesFromMap,
   type LiveAgentRecord,
   notifyConfigChanges,
@@ -49,7 +49,6 @@ import {
 } from "./server/handlers.ts";
 import {
   buildCoordinatorRosterHint,
-  buildCoordinatorSubagentPermissionNotice,
   buildDeveloperPrompt,
   buildDevopsPrompt,
   buildExpertPrompt,
@@ -61,6 +60,7 @@ import {
   extractToolInput,
 } from "./server/redaction.ts";
 import { formatPaseoToolName } from "./server/tool-names.ts";
+import { evaluateClaudeWorktreeBypassPermission } from "./server/worktree-permissions.ts";
 
 export { extractPermissionNoticeDetails, extractToolInput };
 
@@ -153,10 +153,9 @@ const CLAUDE_SUBAGENT_DISALLOWED_TOOLS = [
   "mcp__paseo__respond_to_permission",
 ] as const;
 
-const SUBAGENT_PERMISSION_NOTIFY_DELAY_MS = 30_000;
+const SUBAGENT_PERMISSION_NOTIFY_DELAY_MS = 10_000;
 const DEFAULT_QUESTION_NOTIFY_DELAYS_MS = [10, 50, 200, 1_000, 3_000] as const;
 const DEFAULT_STARTUP_RECOVERY_DELAY_MS = 100;
-const MAX_NOTIFIED_PERMISSIONS = 200;
 
 export interface ContributeOptions {
   permissionNotifyDelayMs?: number;
@@ -618,43 +617,6 @@ interface PendingPermissionWatch {
   cancelled: boolean;
 }
 
-interface PendingPermissionSnapshotItem {
-  id?: string;
-  kind?: string;
-  name?: string;
-  toolName?: string;
-  title?: string;
-  description?: string;
-  input?: Record<string, unknown>;
-  detail?: unknown;
-}
-
-interface PendingPermissionSnapshot {
-  id?: string;
-  parentAgentId?: string | null;
-  title?: string | null;
-  status?: string;
-  archivedAt?: string | null;
-  labels?: Record<string, string>;
-  pendingPermissions?: PendingPermissionSnapshotItem[];
-}
-
-function findExactPendingPermission(
-  snap: PendingPermissionSnapshot | null | undefined,
-  requestId: string,
-): { pending: boolean; matched?: PendingPermissionSnapshotItem } {
-  if (!snap || snap.archivedAt || snap.status === "closed") {
-    return { pending: false };
-  }
-  if (Array.isArray(snap.pendingPermissions)) {
-    const matched = snap.pendingPermissions.find(
-      (p) => typeof p?.id === "string" && p.id === requestId,
-    );
-    return { pending: Boolean(matched), matched };
-  }
-  return { pending: snap.status === "awaiting_permission" };
-}
-
 export default function contribute(
   server: PluginServerContext,
   options?: ContributeOptions,
@@ -675,7 +637,6 @@ export default function contribute(
     options?.startupRecoveryDelayMs ?? DEFAULT_STARTUP_RECOVERY_DELAY_MS;
   const permissionWatches = new Map<string, PendingPermissionWatch>();
   const questionWatches = new Map<string, PendingPermissionWatch>();
-  const notifiedPermissions = new Set<string>();
 
   const cancelWatchFromMap = (
     map: Map<string, PendingPermissionWatch>,
@@ -781,7 +742,6 @@ export default function contribute(
     }
     permissionWatches.clear();
     questionWatches.clear();
-    notifiedPermissions.clear();
   });
 
   const liveAgentHubs = createLiveAgentHubManager();
@@ -1028,17 +988,38 @@ export default function contribute(
       failover.resolveCurrentCoordinatorId(paseo, subagentId),
     onQuestionResolved: (opts) =>
       failover.onSubagentQuestionResolvedLocked(opts),
+    onApprovalResolved: ({ subagentId, requestId }) => {
+      cancelPermissionWatch(subagentId, requestId);
+      failover.clearPendingApproval(subagentId, requestId);
+    },
     confirmDelaysMs: options?.questionConfirmDelaysMs,
   });
 
   cleanups.push(
     server.addHook("agent.create.before", async ({ request }) => {
-      if (request.config?.provider !== "claude") {
-        return undefined;
-      }
       const isTeamSub =
         request.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
         request.metadata?.[TEAM_DISPATCHED_METADATA_KEY] === true;
+      const modeId =
+        typeof request.config?.modeId === "string" &&
+        request.config.modeId.trim()
+          ? request.config.modeId.trim()
+          : undefined;
+      const needsLaunchModeStamp =
+        isTeamSub &&
+        Boolean(modeId) &&
+        request.metadata?.[TEAM_LAUNCH_MODE_METADATA_KEY] !== modeId;
+
+      if (request.config?.provider !== "claude") {
+        if (!needsLaunchModeStamp) return undefined;
+        return {
+          ...request,
+          metadata: {
+            ...(request.metadata ?? {}),
+            [TEAM_LAUNCH_MODE_METADATA_KEY]: modeId!,
+          },
+        };
+      }
       const isTeamCoord =
         !isTeamSub &&
         (request.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
@@ -1063,6 +1044,14 @@ export default function contribute(
       ];
       return {
         ...request,
+        ...(needsLaunchModeStamp
+          ? {
+              metadata: {
+                ...(request.metadata ?? {}),
+                [TEAM_LAUNCH_MODE_METADATA_KEY]: modeId!,
+              },
+            }
+          : {}),
         config: {
           ...request.config,
           providerOptions: {
@@ -1606,15 +1595,87 @@ export default function contribute(
             }
           }
 
+          // Layered worktree governance for Claude `bypassPermissions` subagents:
+          // auto-approve ONLY verified safe worktree false positives (compound Bash
+          // commands/pipelines, cross-worktree main-repo reads, developer writes
+          // strictly inside `worktreeRoot`), while fail-closing on all user/project
+          // `permissions.ask`/`deny` rules, PreToolUse hooks, secrets, and redlines.
+          if (
+            isTeamSubagent &&
+            agent.provider === "claude" &&
+            request.kind === "tool"
+          ) {
+            const liveSnap = (
+              await paseo.agents
+                .ref(agent.id)
+                .refresh()
+                .catch(() => null)
+            )?.agent as
+              | {
+                  cwd?: string | null;
+                  currentModeId?: string | null;
+                  config?: { modeId?: string | null };
+                  labels?: Record<string, string>;
+                  title?: string | null;
+                }
+              | undefined;
+            const liveModeId =
+              liveSnap?.currentModeId ??
+              liveSnap?.config?.modeId ??
+              (typeof agent.metadata?.[TEAM_LAUNCH_MODE_METADATA_KEY] ===
+              "string"
+                ? (agent.metadata[TEAM_LAUNCH_MODE_METADATA_KEY] as string)
+                : null);
+            const subRole = inferTeamRole({
+              labels: liveSnap?.labels,
+              title: liveSnap?.title?.trim() || agent.title?.trim(),
+            });
+            const worktreeDecision = evaluateClaudeWorktreeBypassPermission({
+              isTeamSubagent: true,
+              provider: agent.provider,
+              modeId: liveModeId,
+              role: subRole,
+              cwd: liveSnap?.cwd ?? agent.cwd,
+              request: request as {
+                kind?: string;
+                name?: string;
+                toolName?: string;
+                title?: string;
+                description?: string;
+                mcp?: unknown;
+                input?: unknown;
+                metadata?: Record<string, unknown>;
+              },
+              toolName,
+            });
+            if (worktreeDecision.allow) {
+              return await decidePermission(paseo, agent.id, request, {
+                behavior: "allow",
+              });
+            }
+          }
+
           // If a Team subagent hits a manual approval prompt (`tool`, `other`,
-          // `plan`, or `mode`), arm a cancellable watch to notify the active
-          // coordinator after a short grace period so nobody stalls blindly.
+          // `plan`, or `mode`), persist it in the outbox (for reload survival)
+          // and arm a cancellable watch to notify the active coordinator after
+          // a short grace period so nobody stalls blindly.
           if (isTeamSubagent && permissionNotifyDelayMs >= 0) {
+            const approvalKind: "tool" | "other" | "plan" | "mode" =
+              request.kind;
+            const initialDetails = extractPermissionNoticeDetails({
+              request,
+              toolName,
+            });
+            failover.trackPendingApproval({
+              agentId: agent.id,
+              requestId: request.id,
+              kind: approvalKind,
+              toolName,
+              description: initialDetails.description,
+              inputSummary: initialDetails.inputSummary,
+            });
             const permKey = `${agent.id}:${request.id}`;
-            if (
-              !permissionWatches.has(permKey) &&
-              !notifiedPermissions.has(permKey)
-            ) {
+            if (!permissionWatches.has(permKey)) {
               const bgPaseo = serverPaseo ?? paseo;
               const watch: PendingPermissionWatch = {
                 permKey,
@@ -1625,156 +1686,37 @@ export default function contribute(
               };
               const timer = setTimeout(() => {
                 watch.timer = null;
-                if (
-                  watch.cancelled ||
-                  pluginDisposed ||
-                  notifiedPermissions.has(permKey)
-                ) {
+                if (watch.cancelled || pluginDisposed) {
                   if (permissionWatches.get(permKey) === watch) {
                     permissionWatches.delete(permKey);
                   }
                   return;
                 }
-                void (async () => {
-                  try {
-                    const snap = (
-                      await bgPaseo.agents
-                        .ref(agent.id)
-                        .refresh()
-                        .catch(() => null)
-                    )?.agent as PendingPermissionSnapshot | undefined;
-                    if (watch.cancelled || pluginDisposed) return;
-
-                    const initialCheck = findExactPendingPermission(
-                      snap,
-                      request.id,
+                void failover
+                  .notifySubagentApproval({
+                    paseo: bgPaseo,
+                    subagentId: agent.id,
+                    requestId: request.id,
+                    kind: approvalKind,
+                    parentAgentIdHint: agent.parentAgentId,
+                    titleHint: agent.title,
+                    toolName,
+                    request,
+                    descriptionHint: initialDetails.description,
+                    inputSummaryHint: initialDetails.inputSummary,
+                    shouldAbort: () => watch.cancelled || pluginDisposed,
+                  })
+                  .catch((err) => {
+                    console.error(
+                      "[paseo-team] subagent approval notify error:",
+                      err,
                     );
-                    if (!initialCheck.pending || !snap) return;
-
-                    const rawParentId =
-                      agent.parentAgentId ||
-                      snap.parentAgentId ||
-                      snap.labels?.["paseo.parent-agent-id"] ||
-                      null;
-                    if (!rawParentId) return;
-
-                    const activeCoordId =
-                      await failover.resolveCurrentCoordinatorId(
-                        bgPaseo,
-                        rawParentId,
-                      );
-                    if (
-                      watch.cancelled ||
-                      pluginDisposed ||
-                      !activeCoordId ||
-                      activeCoordId === agent.id
-                    ) {
-                      return;
-                    }
-
-                    const coordSnap = (
-                      await bgPaseo.agents
-                        .ref(activeCoordId)
-                        .refresh()
-                        .catch(() => null)
-                    )?.agent as
-                      | {
-                          id?: string;
-                          provider?: string;
-                          title?: string | null;
-                          status?: string;
-                          archivedAt?: string | null;
-                          capabilities?: {
-                            supportsSessionPersistence?: boolean;
-                          };
-                          persistence?: {
-                            sessionId?: string | null;
-                            nativeHandle?: string | null;
-                          };
-                        }
-                      | undefined;
-                    if (
-                      watch.cancelled ||
-                      pluginDisposed ||
-                      !coordSnap ||
-                      coordSnap.archivedAt ||
-                      (coordSnap.status === "closed" &&
-                        !isResumableClosedAgent(coordSnap))
-                    ) {
-                      return;
-                    }
-                    if (
-                      coordSnap.provider &&
-                      failover.getProviderCooldowns().has(coordSnap.provider)
-                    ) {
-                      return;
-                    }
-
-                    // Secondary exact-match verification right before sending so
-                    // a request resolved or swapped to request B during the awaits
-                    // above can never leak a stale alert for request A.
-                    const finalSnap = (
-                      await bgPaseo.agents
-                        .ref(agent.id)
-                        .refresh()
-                        .catch(() => null)
-                    )?.agent as PendingPermissionSnapshot | undefined;
-                    if (
-                      watch.cancelled ||
-                      pluginDisposed ||
-                      notifiedPermissions.has(permKey)
-                    ) {
-                      return;
-                    }
-                    const finalCheck = findExactPendingPermission(
-                      finalSnap,
-                      request.id,
-                    );
-                    if (!finalCheck.pending || !finalSnap) return;
-
-                    notifiedPermissions.add(permKey);
-                    if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
-                      const first = notifiedPermissions.values().next().value;
-                      if (first) notifiedPermissions.delete(first);
-                    }
-
-                    const role =
-                      inferTeamRole({
-                        labels: finalSnap.labels,
-                        title: finalSnap.title?.trim() || agent.title?.trim(),
-                      }) ?? "subagent";
-                    const resolvedToolName =
-                      toolName ?? extractToolName(finalCheck.matched);
-                    const details = extractPermissionNoticeDetails({
-                      pendingItem: finalCheck.matched,
-                      request,
-                      toolName: resolvedToolName,
-                    });
-                    const notice = buildCoordinatorSubagentPermissionNotice({
-                      role,
-                      agentId: agent.id,
-                      title:
-                        finalSnap.title?.trim() || agent.title?.trim() || role,
-                      toolName: resolvedToolName,
-                      description: details.description,
-                      inputSummary: details.inputSummary,
-                    });
-                    await failover
-                      .notifyCoordinator(
-                        bgPaseo,
-                        activeCoordId,
-                        agent.id,
-                        notice,
-                        `paseo-team:permission:${permKey}`,
-                        coordSnap.provider,
-                      )
-                      .catch(() => {});
-                  } finally {
+                  })
+                  .finally(() => {
                     if (permissionWatches.get(permKey) === watch) {
                       permissionWatches.delete(permKey);
                     }
-                  }
-                })();
+                  });
               }, permissionNotifyDelayMs);
               if (typeof timer.unref === "function") timer.unref();
               watch.timer = timer;

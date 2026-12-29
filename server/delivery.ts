@@ -102,6 +102,20 @@ export interface TrackedInteractiveRequest {
   notifiedAt?: string;
 }
 
+export interface TrackedApprovalRequest {
+  requestId: string;
+  agentId: string;
+  kind: "tool" | "other" | "plan" | "mode";
+  toolName?: string;
+  description?: string;
+  inputSummary?: string;
+  createdAt: string;
+  /** Active coordinator ID last notified about this manual approval card. */
+  notifiedCoordinatorId?: string;
+  /** Timestamp when the coordinator notification was dispatched/queued. */
+  notifiedAt?: string;
+}
+
 export interface DeferredTurnRecord {
   childAgentId: string;
   parentId: string;
@@ -186,6 +200,7 @@ interface OutboxFileSchema {
   turnFences?: Record<string, PersistedTurnFence>;
   deferredTurns?: Record<string, DeferredTurnRecord>;
   interactiveRequests?: Record<string, TrackedInteractiveRequest>;
+  pendingApprovals?: Record<string, TrackedApprovalRequest>;
 }
 
 function resolveOutboxPath(configDir = resolveConfigDir()): string {
@@ -1457,6 +1472,7 @@ export class DeliveryOutboxStore {
   private turnFences = new Map<string, PersistedTurnFence>();
   private deferredTurns = new Map<string, DeferredTurnRecord>();
   private interactiveRequests = new Map<string, TrackedInteractiveRequest>();
+  private pendingApprovals = new Map<string, TrackedApprovalRequest>();
 
   constructor(options?: { configDir?: string; now?: () => number }) {
     this.filePath = resolveOutboxPath(options?.configDir);
@@ -1721,6 +1737,62 @@ export class DeliveryOutboxStore {
           if (oldest) this.interactiveRequests.delete(oldest);
         }
       }
+
+      if (
+        parsed.pendingApprovals &&
+        typeof parsed.pendingApprovals === "object"
+      ) {
+        for (const [key, req] of Object.entries(parsed.pendingApprovals)) {
+          if (
+            !key ||
+            !req ||
+            typeof req.requestId !== "string" ||
+            typeof req.agentId !== "string" ||
+            (req.kind !== "tool" &&
+              req.kind !== "other" &&
+              req.kind !== "plan" &&
+              req.kind !== "mode")
+          ) {
+            continue;
+          }
+          const createdMs = Date.parse(req.createdAt ?? "");
+          if (
+            Number.isFinite(createdMs) &&
+            nowMs - createdMs > MAX_PENDING_AGE_MS
+          ) {
+            continue;
+          }
+          this.pendingApprovals.set(key, {
+            requestId: req.requestId,
+            agentId: req.agentId,
+            kind: req.kind,
+            ...(typeof req.toolName === "string" && req.toolName.trim()
+              ? { toolName: req.toolName.trim() }
+              : {}),
+            ...(typeof req.description === "string" && req.description.trim()
+              ? { description: req.description.trim() }
+              : {}),
+            ...(typeof req.inputSummary === "string" && req.inputSummary.trim()
+              ? { inputSummary: req.inputSummary.trim() }
+              : {}),
+            createdAt:
+              typeof req.createdAt === "string"
+                ? req.createdAt
+                : new Date(nowMs).toISOString(),
+            ...(typeof req.notifiedCoordinatorId === "string" &&
+            req.notifiedCoordinatorId.trim()
+              ? { notifiedCoordinatorId: req.notifiedCoordinatorId.trim() }
+              : {}),
+            ...(typeof req.notifiedAt === "string" && req.notifiedAt.trim()
+              ? { notifiedAt: req.notifiedAt.trim() }
+              : {}),
+          });
+        }
+        while (this.pendingApprovals.size > MAX_TRACKED_INTERACTIVE_REQUESTS) {
+          const oldest = this.pendingApprovals.keys().next().value;
+          if (oldest) this.pendingApprovals.delete(oldest);
+        }
+      }
       this.pruneTurnFences();
     } catch {
       // Fresh outbox
@@ -1792,6 +1864,13 @@ export class DeliveryOutboxStore {
           ? {
               interactiveRequests: Object.fromEntries(
                 this.interactiveRequests.entries(),
+              ),
+            }
+          : {}),
+        ...(this.pendingApprovals.size > 0
+          ? {
+              pendingApprovals: Object.fromEntries(
+                this.pendingApprovals.entries(),
               ),
             }
           : {}),
@@ -2192,6 +2271,145 @@ export class DeliveryOutboxStore {
     for (const [key, req] of [...this.interactiveRequests.entries()]) {
       if (req.agentId === agentId) {
         this.interactiveRequests.delete(key);
+        changed = true;
+      }
+    }
+    if (changed) this.persist();
+  }
+
+  trackPendingApproval(options: {
+    agentId: string;
+    requestId: string;
+    kind: "tool" | "other" | "plan" | "mode";
+    toolName?: string | null;
+    description?: string | null;
+    inputSummary?: string | null;
+  }): TrackedApprovalRequest {
+    const agentId = options.agentId.trim();
+    const requestId = options.requestId.trim();
+    const key = this.interactiveRequestKey(agentId, requestId);
+    const existing = this.pendingApprovals.get(key);
+    const next: TrackedApprovalRequest = {
+      requestId,
+      agentId,
+      kind: options.kind,
+      ...(options.toolName?.trim()
+        ? { toolName: options.toolName.trim() }
+        : existing?.toolName
+          ? { toolName: existing.toolName }
+          : {}),
+      ...(options.description?.trim()
+        ? { description: options.description.trim() }
+        : existing?.description
+          ? { description: existing.description }
+          : {}),
+      ...(options.inputSummary?.trim()
+        ? { inputSummary: options.inputSummary.trim() }
+        : existing?.inputSummary
+          ? { inputSummary: existing.inputSummary }
+          : {}),
+      createdAt: existing?.createdAt ?? new Date(this.now()).toISOString(),
+      ...(existing?.notifiedCoordinatorId
+        ? { notifiedCoordinatorId: existing.notifiedCoordinatorId }
+        : {}),
+      ...(existing?.notifiedAt ? { notifiedAt: existing.notifiedAt } : {}),
+    };
+    this.pendingApprovals.set(key, next);
+    while (this.pendingApprovals.size > MAX_TRACKED_INTERACTIVE_REQUESTS) {
+      const oldest = this.pendingApprovals.keys().next().value;
+      if (oldest) this.pendingApprovals.delete(oldest);
+    }
+    this.persist();
+    return next;
+  }
+
+  getPendingApproval(
+    agentId: string,
+    requestId: string,
+  ): TrackedApprovalRequest | undefined {
+    return this.pendingApprovals.get(
+      this.interactiveRequestKey(agentId.trim(), requestId.trim()),
+    );
+  }
+
+  listPendingApprovals(): TrackedApprovalRequest[] {
+    return [...this.pendingApprovals.values()];
+  }
+
+  markPendingApprovalNotified(options: {
+    agentId: string;
+    requestId: string;
+    coordinatorId: string;
+    kind?: "tool" | "other" | "plan" | "mode";
+    toolName?: string | null;
+    description?: string | null;
+    inputSummary?: string | null;
+  }): TrackedApprovalRequest {
+    const agentId = options.agentId.trim();
+    const requestId = options.requestId.trim();
+    const coordinatorId = options.coordinatorId.trim();
+    const key = this.interactiveRequestKey(agentId, requestId);
+    const nowIso = new Date(this.now()).toISOString();
+    const existing = this.pendingApprovals.get(key);
+    const next: TrackedApprovalRequest = {
+      requestId,
+      agentId,
+      kind: existing?.kind ?? options.kind ?? "tool",
+      ...(existing?.toolName || options.toolName?.trim()
+        ? { toolName: existing?.toolName ?? options.toolName!.trim() }
+        : {}),
+      ...(existing?.description || options.description?.trim()
+        ? { description: existing?.description ?? options.description!.trim() }
+        : {}),
+      ...(existing?.inputSummary || options.inputSummary?.trim()
+        ? {
+            inputSummary:
+              existing?.inputSummary ?? options.inputSummary!.trim(),
+          }
+        : {}),
+      createdAt: existing?.createdAt ?? nowIso,
+      notifiedCoordinatorId: coordinatorId,
+      notifiedAt: nowIso,
+    };
+    this.pendingApprovals.set(key, next);
+    while (this.pendingApprovals.size > MAX_TRACKED_INTERACTIVE_REQUESTS) {
+      const oldest = this.pendingApprovals.keys().next().value;
+      if (oldest) this.pendingApprovals.delete(oldest);
+    }
+    this.persist();
+    return next;
+  }
+
+  isPendingApprovalNotified(
+    agentId: string,
+    requestId: string,
+    coordinatorId: string,
+  ): boolean {
+    const rec = this.getPendingApproval(agentId, requestId);
+    return Boolean(
+      rec &&
+      rec.notifiedCoordinatorId &&
+      rec.notifiedCoordinatorId === coordinatorId.trim(),
+    );
+  }
+
+  removePendingApproval(
+    agentId: string,
+    requestId: string,
+  ): TrackedApprovalRequest | undefined {
+    const key = this.interactiveRequestKey(agentId.trim(), requestId.trim());
+    const existing = this.pendingApprovals.get(key);
+    if (!existing) return undefined;
+    this.pendingApprovals.delete(key);
+    this.persist();
+    return existing;
+  }
+
+  clearPendingApprovalsForAgent(agentId: string): void {
+    let changed = false;
+    for (const [key, req] of [...this.pendingApprovals.entries()]) {
+      if (req.agentId === agentId) {
+        this.pendingApprovals.delete(key);
         changed = true;
       }
     }
