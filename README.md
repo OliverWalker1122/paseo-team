@@ -40,19 +40,19 @@ The six roles have fixed responsibilities. The **Coordinator** defines acceptanc
 
 The protocol guides the Coordinator by risk. Explicit requests take priority. These are model instructions, so check the actual assignments in the chat.
 
-| Typical work                         | Suggested workflow                                                      |
-| ------------------------------------ | ----------------------------------------------------------------------- |
-| Small, low-risk or operational tasks | Developer or DevOps alone                                               |
-| Standard changes                     | Developer and one or two Code Reviewers across providers when available |
-| Complex designs or unclear causes    | Expert first, with plan review as needed                                |
+| Typical work                         | Suggested workflow                                                           |
+| ------------------------------------ | ---------------------------------------------------------------------------- |
+| Small, low-risk or operational tasks | Developer or DevOps alone                                                    |
+| Standard changes                     | Developer and one cross-provider Code Reviewer (escalate to 2+ on high risk) |
+| Complex designs or unclear causes    | Expert first, with plan review as needed                                     |
 
 For disjoint file sets, request `2 parallel developers`. Give each a separate write scope and targeted checks. Keep coupled edits sequential, reusing a Developer within the same phase while opening a fresh session for independent phases or DevOps handoffs to avoid context bloat. For a new session, the Coordinator can pass `workspaceId` to `paseo_team_dispatch` to select another active workspace in the same Paseo project or Git repository, including a background workspace. Reusing `agentId` keeps the session in its original workspace.
 
 While a Developer is active in a workspace, dispatch blocks new read-only Expert or Reviewer sessions there by default unless the request uses the same `group` or sets `allowConcurrent: true`.
 
-The protocol calls for blind plan and code reviews in both rounds. The Coordinator shares the original request, exclusions, review target and necessary facts without suggesting likely findings. Each reviewer checks the full scope in round one, separates `blocking:` findings from `advice:` and ends with a verdict and blocking count, such as `Verdict: APPROVE | Blocking: 0`. Other verdicts are `REQUEST_CHANGES` and `BLOCKED`.
+The protocol calls for blind plan and code reviews in both rounds. The Coordinator shares objective facts (the original request, exclusions, operating envelope, review target and passing checks) without suggesting likely findings. Reviewers default to `APPROVE` when requirements are met and reserve `blocking:` for realistic, material defects whose fix is proportionate to the risk, ending with `Verdict: APPROVE | Blocking: 0`, `REQUEST_CHANGES`, or `BLOCKED`.
 
-In round two, reviewers who raised blockers check the accepted fixes and look for new defects in the revision. If serious issues remain, the Coordinator can ask an Expert to rethink the approach once or present the trade-offs to you. The guide calls for your approval before narrowing the requested scope or replacing a shared design with a local workaround.
+The Coordinator adjudicates findings as a human reviewer proxy, rejecting low-probability or over-engineering items directly and closing without round two when small localized fixes are verified by tests and diff. When round two is needed for non-trivial rework, it is strictly scoped to verifying adopted round-one fixes and catching clear regressions rather than mining new edge cases or re-raising settled items. If serious issues still remain, the Coordinator can ask an Expert to rethink the approach once or present the trade-offs to you. The guide calls for your approval before narrowing the requested scope or replacing a shared design with a local workaround.
 
 ### Presets and role instructions
 

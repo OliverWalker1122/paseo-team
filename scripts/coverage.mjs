@@ -12,6 +12,7 @@ const TEST_FILES = [
   "tests/prompts.test.ts",
   "tests/failover.test.ts",
   "tests/handlers.test.ts",
+  "tests/worktree-permissions.test.ts",
   "tests/client-ui.test.ts",
   "tests/hooks.integration.test.ts",
 ];

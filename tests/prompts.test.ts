@@ -61,11 +61,11 @@ test("all LLM-facing prompts are pure English, minimal, and omit out-of-domain r
   assert.match(COORDINATOR_ROSTER_HINT, /paseo_team_roster/);
   assert.match(
     COORDINATOR_ROSTER_HINT,
-    /\/paseo-team.*\[Team Kickoff\].*section="protocol"/,
+    /\/paseo-team.*\[Team Kickoff\].*section: "protocol"/,
   );
   assert.match(
     COORDINATOR_ROSTER_HINT,
-    /Once Team mode is active, dispatch team roles via `paseo_team_dispatch` instead of editing repository files directly/,
+    /Once active, dispatch roles via `paseo_team_dispatch` instead of editing repo files directly/,
   );
   const samples = [
     COORDINATOR_ROSTER_HINT,
@@ -230,34 +230,34 @@ test("coordinator guide and kickoff prompt include user-language rule, anti-bloa
   // 1. Coordinator delegates product code to developer and ops to devops while enabling skills
   assert.match(
     guide,
-    /Coordinator owns goals, scope, and adjudication[\s\S]*Never modify repository product code yourself[\s\S]*line-by-line pseudocode[\s\S]*relevant installed skills/,
+    /\*\*Delegation\*\*[\s\S]*Never modify repository product code yourself[\s\S]*line-by-line pseudocode[\s\S]*installed skills/,
   );
   assert.match(
     guide,
-    /Delegate implementation and verification to `role="developer"`, and delegate remote\/production ops[\s\S]*to `role="devops"`/,
+    /Delegate coding\/tests to `role="developer"`, remote\/prod ops[\s\S]*to `role="devops"`/,
   );
-  // 2. Right-sized collaboration, parallel modules, fresh sessions, and scope approval
+  // 2. Right-sized staffing, 1 cross-provider reviewer default, parallel modules, fresh sessions, and scope approval
   assert.match(
     guide,
-    /Right-sized collaboration & context hygiene[\s\S]*role="expert"[\s\S]*disjoint editable files[\s\S]*parallel Developers[\s\S]*start a fresh session[\s\S]*name concrete features or steps to the user[\s\S]*Ask the user before expanding into time-consuming or out-of-scope work/,
+    /\*\*Staffing & sessions\*\*[\s\S]*1 cross-provider Code Reviewer[\s\S]*role="expert"[\s\S]*disjoint editable files[\s\S]*parallel Developers[\s\S]*fresh session for a new user request or unrelated phases\/modules\/roles \(never reuse a prior request's Reviewer\/Expert\)[\s\S]*name concrete features\/steps to the user[\s\S]*Ask before time-consuming\/out-of-scope work/,
   );
-  // 3. Blind review briefs (R1 & R2), balanced adjudication, and R2 reviewer reuse
+  // 3. Blind review briefs (R1 & R2), materiality triage, fast-track skip R2, and R2 reviewer reuse
   assert.match(
     guide,
-    /Independent review & pragmatic convergence[\s\S]*blind to your own framing in both R1 and R2[\s\S]*original request[\s\S]*Do NOT supply checklists of suspected risks[\s\S]*challenge the direction[\s\S]*verify adopted fixes[\s\S]*independently/,
-  );
-  assert.match(
-    guide,
-    /factual validity, real impact, and trade-offs[\s\S]*even from a single reviewer[\s\S]*reuse R1 reviewers who raised `blocking:` via `agentId` for R2[\s\S]*skip re-dispatching reviewers who already `APPROVE`d/,
+    /\*\*Blind review & fast convergence\*\*[\s\S]*keep R1\/R2 briefs blind to your framing[\s\S]*original request[\s\S]*adopted R1 `blocking:` fixes and settled rejected\/deferred R1 items[\s\S]*Never send suspected risk checklists[\s\S]*challenging flawed\/over-complex direction/,
   );
   assert.match(
     guide,
-    /bring in `role="expert"`[\s\S]*at most once per task[\s\S]*trade-offs to the user/,
+    /factual validity, realistic likelihood, real impact, and complexity cost[\s\S]*even from 1 reviewer[\s\S]*reject low-probability\/low-impact\/over-engineering `blocking:` items[\s\S]*close without R2[\s\S]*reuse R1 reviewers with adopted `blocking:` via `agentId`[\s\S]*skip `APPROVE`d reviewers/,
+  );
+  assert.match(
+    guide,
+    /concise trade-offs; bring in fresh `role="expert"`[\s\S]*max once\/task/,
   );
   // 4. Async dispatch without polling or queuing onto a running subagent
   assert.match(
     guide,
-    /Do not queue a new task onto an already running `agentId`[\s\S]*After sending all intended dispatches for this step, end your turn and wait/,
+    /never queue onto a running `agentId`[\s\S]*After sending all intended dispatches for this step, end your turn and wait/,
   );
   // 5. Avoid over-fitted engineering scar tissue & capability-suppressing rules
   for (const overfit of [
@@ -376,12 +376,12 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   );
   assert.match(
     planPrompt,
-    /relevant installed domain or project skills[\s\S]*Challenge the direction itself/,
+    /Presume APPROVE[\s\S]*relevant installed skills[\s\S]*simpler designs without workaround debt/,
   );
   assert.match(planPrompt, /R2/);
   assert.match(
     planPrompt,
-    /Cold-read independence[\s\S]*never as your review scope or output outline[\s\S]*where existing code applies/,
+    /Cold-read independence[\s\S]*never your scope or outline[\s\S]*where applicable/,
   );
 
   const codePrompt = buildReviewerPrompt({ stage: "code" });
@@ -391,7 +391,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   );
   assert.match(
     codePrompt,
-    /relevant installed domain or project skills[\s\S]*Cold-read independence[\s\S]*claims to verify[\s\S]*never as your review scope or output outline[\s\S]*In Round 2 \(R2\)/,
+    /Presume APPROVE[\s\S]*relevant installed skills[\s\S]*Cold-read independence[\s\S]*unverified claims to check, never your scope or outline[\s\S]*In R2/,
   );
 
   for (const prompt of [planPrompt, codePrompt]) {
@@ -489,7 +489,7 @@ test("bridged subagent result injects pragmatic adjudication anchor only when th
     });
     assert.match(
       finalReviewer,
-      /All reviewers for this round have reported: adjudicate findings on factual validity and real impact[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
+      /All reviewers for this round have reported: adjudicate findings on factual validity, realistic likelihood, real impact, and complexity cost[\s\S]*skip R2 when small localized fixes are verified by tests and diff[\s\S]*do not re-dispatch reviewers who already `APPROVE`d in R1/,
     );
     assert.doesNotMatch(finalReviewer, /fix entropy|downgrade isolated/i);
   }
@@ -697,7 +697,7 @@ test("coordinator delegates runbook reading to devops without restricting source
   const protocol = buildCoordinatorProtocol();
   assert.match(
     protocol,
-    /pass relevant runbook\/config paths, scope, and user authorization rather than copying scripts into briefs/i,
+    /pass runbook\/config paths, scope, and authorization—not pasted scripts/i,
   );
   assert.doesNotMatch(protocol, /never read source|do not read source/i);
 
@@ -784,7 +784,7 @@ test("withMemberFocus adapts guardrails by role, preserves multiline instruction
 test("dispatch protocol and both takeover prompts preserve workspace placement", () => {
   assert.match(
     buildCoordinatorProtocol(),
-    /current Paseo workspace by default.*`workspaceId`.*`agentId`/,
+    /targets the current workspace.*`workspaceId`.*`agentId`/,
   );
   const member = {
     role: "developer",
@@ -877,7 +877,7 @@ test("coordinator protocol embeds static minimal tool signatures and reviewers u
   );
   assert.match(
     agyProtocol,
-    /mcp_paseo_paseo_team_roster\(\{ preset: "\.\.\." \}\).*persists across compactions.*mcp_paseo_paseo_team_dispatch.*one dispatch only/,
+    /persist preset switches via `mcp_paseo_paseo_team_roster\(\{ preset: "\.\.\." \}\)`.*`mcp_paseo_paseo_team_dispatch\(\{ preset \}\)` is one-off only/,
   );
   assert.match(refreshNote, /Active Preset: `Standard`/);
   assert.match(refreshNote, /`dev-48d0fb33`.*workspaceId=`wks_wt1`/);
@@ -886,17 +886,14 @@ test("coordinator protocol embeds static minimal tool signatures and reviewers u
 
 test("plan review, expert, and coordinator prompts balance risk reduction against silent scope narrowing and workaround debt", () => {
   const protocol = buildCoordinatorProtocol();
+  assert.match(protocol, /whether shared paths stay isolated or evolve/);
   assert.match(
     protocol,
-    /whether existing\/shared paths should stay isolated or evolve/,
+    /challenging flawed\/over-complex direction \(keeping user goals\)/,
   );
   assert.match(
     protocol,
-    /challenge the direction when flaws or unnecessary complexity exist \(without dropping user goals\)/,
-  );
-  assert.match(
-    protocol,
-    /accept simplifications that still meet the goal, check with the user before narrowing requested scope or replacing clean shared design with a local workaround/,
+    /accept goal-preserving simplifications, ask before narrowing scope or replacing shared design with a local workaround/,
   );
 
   const expert = buildExpertPrompt();
@@ -908,29 +905,26 @@ test("plan review, expert, and coordinator prompts balance risk reduction agains
   const planReviewer = buildReviewerPrompt({ stage: "plan" });
   assert.match(
     planReviewer,
-    /meets the same goal without introducing workaround debt[\s\S]*note the trade-offs of any narrower alternative/,
+    /simpler designs without workaround debt \(note narrower trade-offs\)/,
   );
   assert.match(
     planReviewer,
-    /including unintended impact on existing paths[\s\S]*optional narrower alternatives to a sound plan in `advice:`/,
+    /including unintended impact on existing paths[\s\S]*optional narrower alternatives/,
   );
 });
 
-test("plan and code review prompts enforce blind unprimed reviews in both R1 and R2", () => {
+test("plan and code review prompts enforce blind unprimed reviews, materiality discipline, and strict R2 convergence ratchets", () => {
   const protocol = buildCoordinatorProtocol();
+  assert.match(protocol, /keep R1\/R2 briefs blind to your framing/i);
   assert.match(
     protocol,
-    /keep plan and code review briefs blind to your own framing in both R1 and R2/i,
+    /Never send suspected risk checklists, focus dimensions, "leads to check", conclusions, or Developer\/Expert rationalizations/,
   );
+  assert.match(protocol, /hold suspicions until reviews return/);
   assert.match(
     protocol,
-    /Do NOT supply checklists of suspected risks, focus dimensions, "leads to check", pre-stated conclusions, or Developer\/Expert rationalizations/,
+    /adopted R1 `blocking:` fixes and settled rejected\/deferred R1 items—do not re-raise—in R2/,
   );
-  assert.match(
-    protocol,
-    /hold your own suspicions aside until reviews return, then cross-check and verify or probe only unaddressed gaps/,
-  );
-  assert.match(protocol, /plus adopted R1 `blocking:` rulings in R2/);
   assert.doesNotMatch(
     protocol,
     /Label suspected risks as|what Developer\/Expert claims to have done/i,
@@ -939,23 +933,37 @@ test("plan and code review prompts enforce blind unprimed reviews in both R1 and
   const planReviewer = buildReviewerPrompt({ stage: "plan" });
   assert.match(
     planReviewer,
-    /Cold-read independence[\s\S]*core assumptions[\s\S]*first principles[\s\S]*never as your review scope or output outline/,
+    /Cold-read independence[\s\S]*assumptions and source from first principles[\s\S]*never your scope or outline/,
   );
   assert.match(
     planReviewer,
-    /In Round 2 \(R2\), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the full revision for any newly introduced flaws/,
+    /Materiality & complexity budget[\s\S]*realistic trigger, concrete impact, and minimal fix[\s\S]*contrived multi-fault\/crash-window scenarios/,
   );
+  assert.match(
+    planReviewer,
+    /In R2, verify adopted R1 `blocking:` fixes and limit `blocking:` strictly to:[\s\S]*Never mine new low-probability edge cases or re-raise rejected\/deferred R1 items/,
+  );
+  assert.match(planReviewer, /`APPROVE`: <=10 lines/);
   assert.doesNotMatch(planReviewer, /Coordinator hints are leads/i);
 
   const codeReviewer = buildReviewerPrompt({ stage: "code" });
   assert.match(
     codeReviewer,
-    /Cold-read independence[\s\S]*actual diff and surrounding code[\s\S]*rationalizations[\s\S]*never as your review scope or output outline/,
+    /Cold-read independence[\s\S]*actual diff and code[\s\S]*rationalizations[\s\S]*never your scope or outline/,
   );
   assert.match(
     codeReviewer,
-    /In Round 2 \(R2\), verify independently whether adopted R1 `blocking:` items are truly resolved and inspect the updated diff for regressions or new defects on affected paths/,
+    /Materiality & complexity budget[\s\S]*realistic trigger, concrete impact, and minimal fix[\s\S]*contrived multi-fault\/crash-window races/,
   );
+  assert.match(
+    codeReviewer,
+    /Skip re-running passing Developer full test suites unless investigating a suspected test gap or reproducing a bug/,
+  );
+  assert.match(
+    codeReviewer,
+    /In R2, verify adopted R1 `blocking:` fixes and limit `blocking:` strictly to:[\s\S]*clear P0\/P1 defects or regressions in the change \(even if missed in R1\)[\s\S]*Never mine new low-probability edge cases[\s\S]*re-raise rejected\/deferred R1 items/,
+  );
+  assert.match(codeReviewer, /`APPROVE`: <=10 lines/);
   assert.doesNotMatch(codeReviewer, /Coordinator hints are leads/i);
 });
 
@@ -1424,7 +1432,7 @@ test("two-tier buildSubagentContextHint resolves R2 reuse conflict and post-comp
   const protocol = buildCoordinatorProtocol({ provider: "antigravity" });
   assert.match(
     protocol,
-    /reuse R1 reviewers who raised `blocking:` via `agentId` for R2 unless a high-context warning instructs you not to reuse/,
+    /reuse R1 reviewers with adopted `blocking:` via `agentId` unless high-context warning says start fresh/,
   );
 
   // Post-compact refresh covers both server restart and user force cancellation notices
@@ -1441,19 +1449,16 @@ test("protocol, expert, and plan reviewer prompts enforce first-principles pruni
   const protocol = buildCoordinatorProtocol();
   assert.match(
     protocol,
-    /separating hard user goals from optional\/derived scope or tentative mechanisms/,
+    /hard user goals vs optional\/derived scope or tentative mechanisms/,
+  );
+  assert.match(protocol, /removing\/decoupling non-core mechanisms/);
+  assert.match(
+    protocol,
+    /clustered structural\/concurrency blockers \(even R1\), pause before patching[\s\S]*remove\/decouple or run a quick read-only probe[\s\S]*reviewer severity inflation/,
   );
   assert.match(
     protocol,
-    /flag non-core or coupled mechanisms that should be removed or decoupled rather than patched/,
-  );
-  assert.match(
-    protocol,
-    /cluster of structural\/concurrency blockers \(even in R1\), pause before patching item-by-item[\s\S]*first principles[\s\S]*removing or decoupling that source[\s\S]*read-only probe/,
-  );
-  assert.match(
-    protocol,
-    /bring in `role="expert"` in a fresh session \(do not reuse an already-anchored Expert session when rethinking a non-converging design; at most once per task\)/,
+    /bring in fresh `role="expert"` \(never reuse anchored Expert; max once\/task\)/,
   );
   assert.doesNotMatch(protocol, CJK_PATTERN);
 
@@ -1471,12 +1476,9 @@ test("protocol, expert, and plan reviewer prompts enforce first-principles pruni
   const planReviewer = buildReviewerPrompt({ stage: "plan" });
   assert.match(
     planReviewer,
-    /When multiple blockers stem from one non-core component, coupled secondary goal, or unverified data\/scale assumption[\s\S]*recommend removing or decoupling it rather than only prescribing patches/,
+    /When multiple blockers stem from one non-core\/coupled component or unverified assumption, recommend removing\/decoupling it rather than stacking patches/,
   );
-  assert.match(
-    planReviewer,
-    /if patches added disproportionate complexity, say so directly rather than only stacking further patches/,
-  );
+  assert.match(planReviewer, /disproportionate complexity added by R2/);
   assert.doesNotMatch(planReviewer, CJK_PATTERN);
 });
 
@@ -1555,7 +1557,7 @@ test("runtime review complexity circuit breaker fires on high blocking volume or
   });
   assert.match(
     singleHigh,
-    /\[Complexity Check\] High blocking volume \(5 blocking items\): pause before patching item-by-item\.[\s\S]*stacking fixes into R2\./,
+    /\[Complexity Check\] High blocking volume \(5 blocking items\): pause before patching item-by-item\.[\s\S]*stacking fixes into R2;[\s\S]*reviewer severity inflation/,
   );
   assert.doesNotMatch(singleHigh, CJK_PATTERN);
 
@@ -1597,7 +1599,7 @@ test("runtime review complexity circuit breaker fires on high blocking volume or
   });
   assert.match(
     batchHigh,
-    /\[Complexity Check\] High blocking volume \(6 blocking items across 3 reviewers\):[\s\S]*non-core component[\s\S]*stacking fixes into R2\./,
+    /\[Complexity Check\] High blocking volume \(6 blocking items across 3 reviewers\):[\s\S]*non-core component[\s\S]*stacking fixes into R2;[\s\S]*reviewer severity inflation/,
   );
   assert.doesNotMatch(batchHigh, CJK_PATTERN);
 
@@ -1629,7 +1631,7 @@ test("runtime review complexity circuit breaker fires on high blocking volume or
   });
   assert.match(
     codeHigh,
-    /\[Complexity Check\] High blocking volume \(4 blocking items across 2 reviewers\):[\s\S]*overly complex design choice[\s\S]*stacking local workarounds\./,
+    /\[Complexity Check\] High blocking volume \(4 blocking items across 2 reviewers\):[\s\S]*overly complex design choice[\s\S]*stacking local workarounds;[\s\S]*reviewer severity inflation/,
   );
 
   // BLOCKED verdict fires even with 1 blocking item, including on urgent flush while peers run

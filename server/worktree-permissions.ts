@@ -69,9 +69,10 @@ const WRITE_FILE_TOOLS = new Set(["Edit", "Write", "MultiEdit"]);
 const EXPLICIT_POLICY_ASK_RE =
   /\b(?:hook|PreToolUse|guard-secrets|matchedAskRule|ask rule|configured\b[^.\n]*\bask|org_ask_ceiling|outside_reads_blocked|requires approval|requires confirmation|denied by|policy)\b/i;
 
-// High-risk deployment / live-trading / destructive script keywords.
+// General-purpose high-risk deployment, publishing, and destructive script patterns.
+// Project-specific rules belong in `.claude/settings.json` (`permissions.ask`/`deny`).
 const HIGH_RISK_COMMAND_TEXT_RE =
-  /(?:deploy-vps-scp|deploy-rust-production|trade-v3-live-smoke|trade:v3:live-smoke|rust:live-smoke|rust-live-smoke|pm-rust-live-smoke|predictfun-.*live|drop:redis|reset:position-reconciliation|migrate:[^\s]*--apply|prune-releases[^\n]*--delete|\bnpm\s+run\s+vps\b|\bdeploy\/vps\.js\b|\bcargo\s+clean\b|\b(?:npm|pnpm|yarn|cargo|twine)\s+publish\b)/i;
+  /(?:\bdeploy\S*(?:prod(?:uction)?|vps|release|live)\b|\b(?:npm|pnpm|yarn)\s+run\s+(?:deploy|vps|release|prod)\b|\blive[-_:]smoke\b|\bdrop[:_-]?(?:db|database|redis|schema|table)\b|migrate:[^\s]*--apply|prune-releases[^\n]*--delete|\bcargo\s+clean\b|\b(?:npm|pnpm|yarn|cargo|twine)\s+publish\b)/i;
 
 const BLOCKED_SHELL_BINARIES = new Set([
   "sudo",

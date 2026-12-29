@@ -13,8 +13,8 @@ import type { UiLanguage } from "../shared/i18n.ts";
 import { resolveConfigDir } from "./config-store.ts";
 import { redactSensitiveText } from "./redaction.ts";
 
-export const INLINE_FULL_REPLY_MAX_CHARS = 14_000;
-export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 12_000;
+export const INLINE_FULL_REPLY_MAX_CHARS = 6_000;
+export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 4_000;
 const THIN_MANIFEST_ABSTRACT_MAX_CHARS = 360;
 const THIN_MANIFEST_BLOCKING_ITEM_MAX_CHARS = 200;
 const THIN_MANIFEST_BLOCKING_TOTAL_MAX_CHARS = 900;
@@ -727,175 +727,8 @@ function isEmptyBlockingPlaceholder(text: string): boolean {
   return !cleaned || EMPTY_BLOCKING_VALUE_RE.test(cleaned);
 }
 
-function flushBlockingSection(
-  sectionLines: string[],
-  sectionLevel: number,
-  out: string[],
-  seen: Set<string>,
-): void {
-  const structured: string[] = [];
-  const listItems: string[] = [];
-  for (const raw of sectionLines) {
-    const trimmed = raw.trim();
-    if (!trimmed || /^[-=]{3,}$/.test(trimmed) || /^\|/.test(trimmed)) {
-      continue;
-    }
-    const subheading = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-    if (subheading && subheading[1].length > sectionLevel) {
-      if (!isEmptyBlockingPlaceholder(subheading[2])) {
-        structured.push(raw.trimEnd());
-      }
-      continue;
-    }
-    if (/^\*\*\d+[.)、]\s+\S/.test(trimmed)) {
-      structured.push(raw.trimEnd());
-      continue;
-    }
-    const listMatch = /^(?:[-*+]|\d+[.)])\s+(.+)$/.exec(trimmed);
-    if (listMatch && !/^\s{2,}/.test(raw)) {
-      const value = listMatch[1].replace(
-        /^(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*/i,
-        "",
-      );
-      if (!isEmptyBlockingPlaceholder(value)) {
-        listItems.push(raw.trimEnd());
-      }
-    }
-  }
-  const chosen = structured.length > 0 ? structured : listItems;
-  for (const line of chosen) {
-    if (!seen.has(line)) {
-      seen.add(line);
-      out.push(line);
-    }
-  }
-}
-
 export function extractBlockingLines(text: string): string[] {
-  const lines = text.split("\n");
-  const out: string[] = [];
-  const seen = new Set<string>();
-  let inFence = false;
-  let inInlineBlocking = false;
-  let activeSectionLevel: number | null = null;
-  let activeSectionLines: string[] = [];
-
-  const pushUnique = (line: string) => {
-    const trimmedEnd = line.trimEnd();
-    if (!seen.has(trimmedEnd)) {
-      seen.add(trimmedEnd);
-      out.push(trimmedEnd);
-    }
-  };
-
-  const closeSection = () => {
-    if (activeSectionLevel !== null) {
-      flushBlockingSection(activeSectionLines, activeSectionLevel, out, seen);
-      activeSectionLevel = null;
-      activeSectionLines = [];
-    }
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^```/.test(trimmed)) {
-      inFence = !inFence;
-      inInlineBlocking = false;
-      continue;
-    }
-    if (inFence) continue;
-
-    // 1. Heading-prefixed explicit blocking item (`### blocking: 1. ...`)
-    const headingItem = HEADING_BLOCKING_ITEM_RE.exec(trimmed);
-    if (headingItem) {
-      inInlineBlocking = false;
-      const lvl = /^#+/.exec(trimmed)?.[0].length ?? 6;
-      if (activeSectionLevel !== null) {
-        if (lvl <= activeSectionLevel) {
-          closeSection();
-        } else {
-          activeSectionLines.push(line);
-          continue;
-        }
-      }
-      if (!isEmptyBlockingPlaceholder(headingItem[1])) {
-        pushUnique(line);
-      }
-      continue;
-    }
-
-    // 2. Markdown section heading (`## blocking:`, `## 必须修改（blocking）`, `## 一、阻断项`)
-    const secHeading = SECTION_HEADING_RE.exec(trimmed);
-    if (secHeading) {
-      inInlineBlocking = false;
-      const level = secHeading[1].length;
-      const headingBody = secHeading[2].replace(/[*_`]+/g, "").trim();
-      if (activeSectionLevel !== null && level <= activeSectionLevel) {
-        closeSection();
-      }
-      if (
-        activeSectionLevel === null &&
-        !BLOCKING_SECTION_EXCLUDE_RE.test(headingBody) &&
-        BLOCKING_SECTION_MATCH_RE.test(headingBody)
-      ) {
-        activeSectionLevel = level;
-        activeSectionLines = [];
-        continue;
-      }
-      if (activeSectionLevel !== null) {
-        activeSectionLines.push(line);
-        continue;
-      }
-      continue;
-    }
-
-    if (activeSectionLevel !== null) {
-      if (EXPLICIT_VERDICT_RE.test(normalizeVerdictLine(trimmed))) {
-        closeSection();
-        continue;
-      }
-      activeSectionLines.push(line);
-      continue;
-    }
-
-    // 3. Inline `blocking:` bullet or line (outside a blocking section)
-    const inlineMatch = INLINE_BLOCKING_RE.exec(trimmed);
-    if (inlineMatch) {
-      if (isEmptyBlockingPlaceholder(inlineMatch[1])) {
-        inInlineBlocking = false;
-      } else {
-        inInlineBlocking = true;
-        pushUnique(line);
-      }
-      continue;
-    }
-
-    if (inInlineBlocking) {
-      if (!trimmed) {
-        inInlineBlocking = false;
-        continue;
-      }
-      if (
-        /^(?:[-*+]\s+|\d+\.\s+|#+\s+)/.test(trimmed) &&
-        !/^\s{2,}/.test(line)
-      ) {
-        inInlineBlocking = false;
-        continue;
-      }
-      if (
-        /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
-          trimmed,
-        )
-      ) {
-        inInlineBlocking = false;
-        continue;
-      }
-      pushUnique(line);
-    }
-  }
-
-  closeSection();
-  return out;
+  return extractBlockingBlocks(text).map((block) => block.header);
 }
 
 function extractVerificationLines(text: string): string[] {
@@ -1273,7 +1106,7 @@ function formatCompactTocLines(entries: MarkdownTocEntry[]): string[] {
 
 /**
  * Bimodal delivery formatting:
- * - Replies <= threshold (14,000 chars single / 12,000 chars parallel member)
+ * - Replies <= threshold (6,000 chars single / 4,000 chars parallel member)
  *   are delivered 100% verbatim inline with zero disk spill.
  * - Longer replies save the full redacted text to `reports/reply-*.md` and
  *   return a compact Thin Manifest (~1.5k–2k chars): Verdict + blocking count
@@ -1310,16 +1143,13 @@ export function formatSubagentDeliverySummary(options: {
   const explicitBlockingCount = isReviewerRole
     ? detected.explicitBlockingCount
     : null;
-  const blockingLines = isReviewerRole ? extractBlockingLines(normalized) : [];
   const blockingBlocks = isReviewerRole
     ? extractBlockingBlocks(normalized)
     : [];
   const blockingCount = isReviewerRole
     ? explicitBlockingCount !== null
       ? explicitBlockingCount
-      : blockingBlocks.length > 0
-        ? blockingBlocks.length
-        : blockingLines.length
+      : blockingBlocks.length
     : 0;
   const hasBlockingItems = blockingCount > 0;
   const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;

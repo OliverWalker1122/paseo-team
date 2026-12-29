@@ -920,9 +920,11 @@ function formatRosterLines(options: {
   activePlanReviewers.forEach((spec, idx) => {
     const tierNote =
       planReviewerCount === undefined &&
-      activePlanReviewers.length > 2 &&
-      idx >= 2
-        ? " · complex/high-risk tasks or all-review only"
+      activePlanReviewers.length > 1 &&
+      idx >= 1
+        ? idx >= 2
+          ? " · complex/high-risk tasks or all-review only"
+          : " · high-risk, escalation, or multi-review"
         : "";
     lines.push(
       `- Plan Reviewer #${idx + 1} (Independent full-scope plan review${tierNote}): ${formatLine("plan-reviewer", spec, idx)}`,
@@ -936,9 +938,11 @@ function formatRosterLines(options: {
   activeCodeReviewers.forEach((spec, idx) => {
     const tierNote =
       codeReviewerCount === undefined &&
-      activeCodeReviewers.length > 2 &&
-      idx >= 2
-        ? " · complex/high-risk tasks or all-review only"
+      activeCodeReviewers.length > 1 &&
+      idx >= 1
+        ? idx >= 2
+          ? " · complex/high-risk tasks or all-review only"
+          : " · high-risk, escalation, or multi-review"
         : "";
     lines.push(
       `- Code Reviewer #${idx + 1} (Independent full-scope code review${tierNote}): ${formatLine("code-reviewer", spec, idx)}`,
@@ -1504,23 +1508,19 @@ export function createRosterTool(options?: {
     name: "paseo_team_roster",
     title: "Paseo Team Roster",
     description:
-      "Read the Paseo Team protocol and active role models (default: all). Request only the missing section: protocol for workflow rules, roster for current members after preset or reviewer changes.",
+      "Read Paseo Team protocol/roster (default: all). Pass section='protocol' or 'roster' to fetch only what is missing.",
     input: z.object({
       section: z.enum(["all", "protocol", "roster"]).optional(),
       preset: z
         .string()
         .min(1)
         .optional()
-        .describe(
-          "Switch the conversation preset and persist it across compactions.",
-        ),
+        .describe("Switch and persist the conversation preset."),
       rawArgs: z
         .string()
         .min(1)
         .optional()
-        .describe(
-          "Optional raw task goal/directives to parse language, reviewer counts, and flags.",
-        ),
+        .describe("Optional task goal/directives."),
     }),
     async execute(args, context) {
       const cwd = context?.agent?.cwd?.trim();
@@ -1667,34 +1667,9 @@ function reviewerOverlapNote(
 
 const DISPATCH_USAGE_TTL_MS = 30_000;
 
-export interface TurnRosterObservationSnapshot {
-  /** Persisted turn-start baseline (`outbox.lastSeenRosters`), immutable within a turn. */
-  baseline?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
-  /** Latest drifted roster actually surfaced via tool responses in this turn. */
-  surfaced?: {
-    generation: number;
-    snapshot: RosterSnapshot;
-    comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
-    acknowledgedSlots: ReadonlySet<string>;
-  };
-  /** Most recent hash already notified in this turn (including queued callbacks). */
-  lastNotifiedHash?: string;
-}
-
-export interface RosterSyncPort {
-  captureEntryObservation(agentId: string): TurnRosterObservationSnapshot;
-  recordTurnRosterSurfaced(
-    agentId: string,
-    snapshot: RosterSnapshot,
-    rejectedSlotKey?: string,
-  ): void;
-  commitSeenRoster(agentId: string, snapshot: RosterSnapshot): void;
-}
-
 export interface TeamDispatchToolOptions {
   now?: () => number;
   getProviderCooldowns?: () => ReadonlyMap<string, number>;
-  rosterSync?: RosterSyncPort;
   getLastSeenRoster?: (
     agentId: string,
   ) => Pick<RosterSnapshot, "hash" | "teamName" | "roles"> | undefined;
@@ -1731,93 +1706,6 @@ export function createTeamDispatchTool(
   options?: TeamDispatchToolOptions,
 ): AgentToolDefinition {
   const now = options?.now ?? Date.now;
-  const fallbackTurnStates = new Map<
-    string,
-    {
-      baselineRef?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
-      baselineHash?: string;
-      generation: number;
-      snapshot: RosterSnapshot;
-      comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
-      acknowledgedSlots: Set<string>;
-    }
-  >();
-  const captureEntryObservation = (
-    agentId: string,
-  ): TurnRosterObservationSnapshot => {
-    if (options?.rosterSync) {
-      return options.rosterSync.captureEntryObservation(agentId);
-    }
-    const baseline = options?.getLastSeenRoster?.(agentId);
-    let surfaced = fallbackTurnStates.get(agentId);
-    if (
-      surfaced &&
-      (surfaced.baselineHash !== baseline?.hash ||
-        surfaced.baselineRef !== baseline)
-    ) {
-      fallbackTurnStates.delete(agentId);
-      surfaced = undefined;
-    }
-    return {
-      ...(baseline ? { baseline } : {}),
-      ...(surfaced
-        ? {
-            surfaced: {
-              generation: surfaced.generation,
-              snapshot: surfaced.snapshot,
-              ...(surfaced.comparedAgainst
-                ? { comparedAgainst: surfaced.comparedAgainst }
-                : {}),
-              acknowledgedSlots: new Set(surfaced.acknowledgedSlots),
-            },
-            lastNotifiedHash: surfaced.snapshot.hash,
-          }
-        : {}),
-    };
-  };
-  const recordTurnRosterSurfaced = (
-    agentId: string,
-    snapshot: RosterSnapshot,
-    rejectedSlotKey?: string,
-  ): void => {
-    if (options?.rosterSync) {
-      options.rosterSync.recordTurnRosterSurfaced(
-        agentId,
-        snapshot,
-        rejectedSlotKey,
-      );
-      return;
-    }
-    const baseline = options?.getLastSeenRoster?.(agentId);
-    let prev = fallbackTurnStates.get(agentId);
-    if (
-      prev &&
-      (prev.baselineHash !== baseline?.hash || prev.baselineRef !== baseline)
-    ) {
-      fallbackTurnStates.delete(agentId);
-      prev = undefined;
-    }
-    if (!prev || prev.snapshot.hash !== snapshot.hash) {
-      fallbackTurnStates.set(agentId, {
-        baselineRef: baseline,
-        baselineHash: baseline?.hash,
-        generation: (prev?.generation ?? 0) + 1,
-        snapshot,
-        comparedAgainst: prev?.snapshot ?? baseline,
-        acknowledgedSlots: new Set(rejectedSlotKey ? [rejectedSlotKey] : []),
-      });
-    } else if (rejectedSlotKey) {
-      prev.acknowledgedSlots.add(rejectedSlotKey);
-    }
-  };
-  const commitBaselineRoster = (agentId: string, snapshot: RosterSnapshot) => {
-    if (options?.rosterSync) {
-      options.rosterSync.commitSeenRoster(agentId, snapshot);
-    } else {
-      options?.recordSeenRoster?.(agentId, snapshot);
-    }
-    fallbackTurnStates.delete(agentId);
-  };
   const usageByClient = new WeakMap<
     PaseoApi,
     {
@@ -1850,7 +1738,7 @@ export function createTeamDispatchTool(
     name: "paseo_team_dispatch",
     title: "Dispatch Paseo Team Member",
     description:
-      "Create a Paseo Team role subagent (Developer, DevOps, Expert, Plan Reviewer, or Code Reviewer) in the current workspace by default or in the target `workspaceId`. Send rework/follow-up to an existing Team subagent via `agentId`. Model, mode, thinking level, and team labels are filled automatically from the active preset.",
+      "Create or reuse a Paseo Team subagent (developer, devops, expert, plan-reviewer, code-reviewer). Model, mode, effort, and labels come from the active preset.",
     input: z.object({
       role: z
         .enum([
@@ -1860,26 +1748,22 @@ export function createTeamDispatchTool(
           "plan-reviewer",
           "code-reviewer",
         ])
-        .describe("Target team role to dispatch."),
+        .describe("Target role."),
       prompt: z
         .string()
         .min(1)
-        .describe(
-          "Task contract, review scope, or verified rework brief for this member.",
-        ),
+        .describe("Assignment, review target, or rework brief."),
       agentId: z
         .string()
         .min(1)
         .optional()
-        .describe(
-          "Existing subagent ID (full ID or unique 6+ char prefix) to reuse for rework or follow-up. Omit to create a new subagent.",
-        ),
+        .describe("Existing subagent ID (or 6+ char prefix) to reuse."),
       workspaceId: z
         .string()
         .min(1)
         .optional()
         .describe(
-          "Optional target Paseo workspace ID for a new subagent in another active workspace of the same project. When reusing an agent, it must match the existing workspace.",
+          "Target workspace ID in the same project (new session only).",
         ),
       slot: z
         .number()
@@ -1887,38 +1771,32 @@ export function createTeamDispatchTool(
         .min(1)
         .max(20)
         .optional()
-        .describe(
-          "1-based reviewer slot number (1 for Reviewer #1, 2 for Reviewer #2). Defaults to 1.",
-        ),
+        .describe("1-based reviewer slot (default 1)."),
       title: z
         .string()
         .min(1)
         .optional()
-        .describe("Optional tab title override for a newly created subagent."),
+        .describe("Optional tab title for a new subagent."),
       scope: z
         .string()
         .min(1)
         .optional()
-        .describe(
-          "Optional disjoint module/file scope label when dispatching parallel Developers.",
-        ),
+        .describe("Module/file scope label for parallel Developers."),
       group: z
         .string()
         .min(1)
         .optional()
-        .describe(
-          "Optional internal grouping ID for related parallel or sequential dispatches (e.g. `dev-1`). Keep it internal; name concrete features or steps when talking to the user.",
-        ),
+        .describe("Internal grouping ID for parallel dispatches."),
       preset: z
         .string()
         .min(1)
         .optional()
-        .describe("One-off preset for this dispatch only."),
+        .describe("One-off preset override for this dispatch only."),
       allowConcurrent: z
         .boolean()
         .optional()
         .describe(
-          "Allow creating a read-only Expert or Reviewer while a Developer is actively running in the same workspace. Defaults to false to prevent premature dispatch before Developer completion.",
+          "Allow creating Expert/Reviewer while a Developer is running (default false).",
         ),
     }),
     async execute(args, context) {
@@ -1942,12 +1820,6 @@ export function createTeamDispatchTool(
           isError: true,
         };
       }
-
-      // Capture an immutable snapshot of the coordinator's observed roster and
-      // acknowledged slots synchronously BEFORE waiting on `runLocked` so
-      // concurrent `Promise.all` dispatches in the same LLM step never observe
-      // each other's in-lock rejections or bypass slot-drift protection.
-      const entryObs = captureEntryObservation(caller.id);
 
       const runLocked = <T>(task: () => Promise<T>): Promise<T> =>
         options?.runInCoordinatorLock
@@ -2406,115 +2278,19 @@ export function createTeamDispatchTool(
             ? computeRosterSnapshot(eff, providers)
             : null;
           let rosterUpdatedNote = "";
-          let surfaceRosterOnSuccess = false;
-          let seedRosterOnSuccess = false;
-
-          if (currentRosterSnapshot) {
-            const isExplicitReviewerSlot =
-              args.slot !== undefined &&
-              (args.role === "code-reviewer" || args.role === "plan-reviewer");
-            const slotKey = isExplicitReviewerSlot
-              ? `${args.role}:${args.slot}`
-              : undefined;
-            const slotModelOf = (
-              snap: Pick<RosterSnapshot, "roles">,
-            ): string | undefined => {
-              const idx = (args.slot ?? 1) - 1;
-              return args.role === "plan-reviewer"
-                ? snap.roles.planReviewers[idx]
-                : snap.roles.codeReviewers[idx];
-            };
-            const rejectSlotDrift = (
-              fromSnap: Pick<RosterSnapshot, "teamName" | "roles">,
-            ) => {
-              recordTurnRosterSurfaced(
-                caller.id,
-                currentRosterSnapshot,
-                slotKey,
-              );
-              const rosterNotice = buildTeamRosterUpdatedNotice({
-                previousTeamName: fromSnap.teamName,
-                teamName: currentRosterSnapshot.teamName,
-                rosterLines: currentRosterSnapshot.rosterLines,
-              });
-              const dispatchToolName = formatPaseoToolName(
-                "paseo_team_dispatch",
-                caller.provider,
-              );
-              const prevModel = slotModelOf(fromSnap);
-              const currModel = slotModelOf(currentRosterSnapshot);
-              const prevLabel = prevModel ? `\`${prevModel}\`` : "none";
-              const currLabel = currModel ? `\`${currModel}\`` : "out of range";
-              return {
-                text: [
-                  `Dispatch rejected to prevent silent misrouting: \`role="${args.role}", slot=${args.slot}\` changed from ${prevLabel} to ${currLabel} since your last seen roster.`,
-                  "",
-                  rosterNotice,
-                  "",
-                  `Retry \`${dispatchToolName}\` immediately using the updated \`slot\` from the roster above.`,
-                ].join("\n"),
-                isError: true,
-              };
-            };
-
-            if (!entryObs.baseline) {
-              seedRosterOnSuccess = true;
-            } else if (!entryObs.surfaced) {
-              // Rule 2.2: no drift surfaced yet in this turn; compare against baseline.
-              if (currentRosterSnapshot.hash !== entryObs.baseline.hash) {
-                if (
-                  isExplicitReviewerSlot &&
-                  slotModelOf(entryObs.baseline) !==
-                    slotModelOf(currentRosterSnapshot)
-                ) {
-                  return rejectSlotDrift(entryObs.baseline);
-                }
-                surfaceRosterOnSuccess = true;
-                if (entryObs.lastNotifiedHash !== currentRosterSnapshot.hash) {
-                  rosterUpdatedNote = `\n\n${buildTeamRosterUpdatedNotice({
-                    previousTeamName: entryObs.baseline.teamName,
-                    teamName: currentRosterSnapshot.teamName,
-                    rosterLines: currentRosterSnapshot.rosterLines,
-                  })}`;
-                }
-              }
-            } else {
-              // Rule 2.3: coordinator already observed `S = entryObs.surfaced.snapshot`
-              // in an earlier completed step of this turn.
-              const S = entryObs.surfaced.snapshot;
-              if (currentRosterSnapshot.hash !== S.hash) {
-                // Sub-branch 3a: second drift or A -> B -> A flip-back!
-                if (
-                  isExplicitReviewerSlot &&
-                  slotModelOf(S) !== slotModelOf(currentRosterSnapshot)
-                ) {
-                  return rejectSlotDrift(S);
-                }
-                surfaceRosterOnSuccess = true;
-                if (entryObs.lastNotifiedHash !== currentRosterSnapshot.hash) {
-                  rosterUpdatedNote = `\n\n${buildTeamRosterUpdatedNotice({
-                    previousTeamName: S.teamName,
-                    teamName: currentRosterSnapshot.teamName,
-                    rosterLines: currentRosterSnapshot.rosterLines,
-                  })}`;
-                }
-              } else if (
-                isExplicitReviewerSlot &&
-                slotKey &&
-                !entryObs.surfaced.acknowledgedSlots.has(slotKey)
-              ) {
-                // Sub-branch 3b: config remained at S, check unacknowledged slot
-                // against the roster version superseded when S was surfaced.
-                const referenceSnap =
-                  entryObs.surfaced.comparedAgainst ?? entryObs.baseline;
-                if (
-                  slotModelOf(referenceSnap) !==
-                  slotModelOf(currentRosterSnapshot)
-                ) {
-                  return rejectSlotDrift(referenceSnap);
-                }
-              }
-            }
+          const lastSeenRoster = currentRosterSnapshot
+            ? options?.getLastSeenRoster?.(caller.id)
+            : undefined;
+          if (
+            currentRosterSnapshot &&
+            lastSeenRoster &&
+            lastSeenRoster.hash !== currentRosterSnapshot.hash
+          ) {
+            rosterUpdatedNote = `\n\n${buildTeamRosterUpdatedNotice({
+              previousTeamName: lastSeenRoster.teamName,
+              teamName: currentRosterSnapshot.teamName,
+              rosterLines: currentRosterSnapshot.rosterLines,
+            })}`;
           }
 
           const seats =
@@ -2609,12 +2385,12 @@ export function createTeamDispatchTool(
                 cwd,
               });
 
-          if (currentRosterSnapshot) {
-            if (seedRosterOnSuccess) {
-              commitBaselineRoster(caller.id, currentRosterSnapshot);
-            } else if (surfaceRosterOnSuccess) {
-              recordTurnRosterSurfaced(caller.id, currentRosterSnapshot);
-            }
+          if (
+            currentRosterSnapshot &&
+            (!lastSeenRoster ||
+              lastSeenRoster.hash !== currentRosterSnapshot.hash)
+          ) {
+            options?.recordSeenRoster?.(caller.id, currentRosterSnapshot);
           }
 
           return {
@@ -2913,39 +2689,28 @@ export function createTeamAnswerTool(
     name: "paseo_team_answer",
     title: "Answer Paseo Team Subagent Question",
     description:
-      "Formally answer (or dismiss) a pending question card raised by one of your Paseo Team subagents, or deny-and-steer a blocked tool/plan/mode approval card with `behavior: 'deny'` and a steering `message`. Never approves non-question permissions.",
+      "Answer/dismiss a subagent's pending question card, or deny-and-steer a blocked tool/plan/mode approval with behavior='deny' and message. Never approves non-question permissions.",
     input: z.object({
-      agentId: z
-        .string()
-        .min(1)
-        .describe(
-          "Subagent ID (full ID or unique 6+ char prefix) that raised the pending question or approval request.",
-        ),
+      agentId: z.string().min(1).describe("Subagent ID (or 6+ char prefix)."),
       requestId: z
         .string()
         .min(1)
-        .describe(
-          "Pending requestId from the [Team Subagent Question] or [Team Subagent Awaiting Approval] notice.",
-        ),
+        .describe("Pending requestId from the question/approval notice."),
       answers: z
         .array(z.string())
         .min(1)
         .optional()
-        .describe(
-          "Ordered answer strings matching each entry in `questions` (for multi-select questions, join selected labels with ', '). Required when answering a question card (`behavior` omitted or 'allow').",
-        ),
+        .describe("Ordered answers matching `questions` (for allow)."),
       behavior: z
         .enum(["allow", "deny"])
         .optional()
         .describe(
-          "Defaults to 'allow' to submit `answers` to a question card; pass 'deny' to dismiss a question or safely deny-and-steer a blocked tool/plan/mode permission card.",
+          "'allow' (default, questions only) or 'deny' (dismiss/steer).",
         ),
       message: z
         .string()
         .optional()
-        .describe(
-          "Optional dismissal reason or steering instruction when `behavior` is 'deny' (e.g. tell the subagent which safer alternative command or path to use).",
-        ),
+        .describe("Optional dismissal or steering instruction for 'deny'."),
     }),
     async execute(args, context) {
       const caller = context?.agent;
@@ -3544,21 +3309,38 @@ export function parseAgentEntriesToMap(
   return map;
 }
 
+const inFlightLiveMapByClient = new WeakMap<
+  PaseoApi,
+  Promise<Map<string, LiveAgentRecord> | null>
+>();
+
 export async function fetchLiveAgentMapOrNull(
   paseo: PaseoApi,
 ): Promise<Map<string, LiveAgentRecord> | null> {
-  try {
-    const listed = await listWorkspaceAgents(paseo, {
-      page: { limit: 200 },
-    });
-    return parseAgentEntriesToMap(listed.entries);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (!/Daemon client closed/i.test(msg)) {
-      console.error("[paseo-team] agents.list failed:", err);
-    }
-    return null;
+  let pending = inFlightLiveMapByClient.get(paseo);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const listed = await listWorkspaceAgents(paseo, {
+          page: { limit: 200 },
+        });
+        return parseAgentEntriesToMap(listed.entries);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!/Daemon client closed/i.test(msg)) {
+          console.error("[paseo-team] agents.list failed:", err);
+        }
+        return null;
+      } finally {
+        if (inFlightLiveMapByClient.get(paseo) === pending) {
+          inFlightLiveMapByClient.delete(paseo);
+        }
+      }
+    })();
+    inFlightLiveMapByClient.set(paseo, pending);
   }
+  const resolved = await pending;
+  return resolved ? new Map(resolved) : null;
 }
 
 export async function fetchLiveAgentMap(

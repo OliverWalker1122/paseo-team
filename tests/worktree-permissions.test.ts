@@ -484,8 +484,12 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     "git branch -D feat/wt1",
     "curl https://example.com",
     "ssh user@host",
-    "./arbitrage-rust/ops/deploy-rust-production.sh",
-    "npm run trade:v3:live-smoke",
+    "./ops/deploy-production.sh",
+    "./ops/deploy-rust-production.sh",
+    "node deploy/vps.js",
+    "npm run vps",
+    "npm run live-smoke",
+    "npm run drop:redis",
     "npm publish",
   ]) {
     assert.equal(check({ command: cmd }).allow, false, `must reject: ${cmd}`);

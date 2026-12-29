@@ -483,7 +483,8 @@ function createLiveAgentHubManager() {
 
   return {
     peek(paseo: PaseoApi, sessionId?: string | null) {
-      return hubs.get(resolveHubKey(paseo, sessionId))?.liveMap;
+      const liveMap = hubs.get(resolveHubKey(paseo, sessionId))?.liveMap;
+      return liveMap ? new Map(liveMap) : null;
     },
     subscribe(
       paseo: PaseoApi,
@@ -749,6 +750,7 @@ export default function contribute(
 
   const failover = new CoordinatorFailoverManager({
     backgroundPaseo: serverPaseo,
+    peekLiveAgentMap: (paseo) => liveAgentHubs.peek(paseo),
     onStateChange: () => notifyConfigChanges(),
   });
   cleanups.push(() => failover.dispose());
@@ -971,7 +973,9 @@ export default function contribute(
   });
   const dispatchTool = createTeamDispatchTool({
     getProviderCooldowns: () => failover.getProviderCooldowns(),
-    rosterSync: failover.getRosterSyncPort(),
+    getLastSeenRoster: (agentId) => failover.getLastSeenRoster(agentId),
+    recordSeenRoster: (agentId, snapshot) =>
+      failover.recordSeenRoster(agentId, snapshot),
     runInCoordinatorLock: (paseo, agent, task) =>
       failover.runInCoordinatorLock(paseo, agent, task),
     resolveSupersededTarget: (paseo, agentId, metaHint) =>
@@ -1744,7 +1748,20 @@ export default function contribute(
   cleanups.push(
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
       cancelPermissionWatchesForAgent(agent.id);
-      failover.onTurnStarted(agent.id, turnId);
+      if (agent.background) return;
+      const isTeamSubagent = Boolean(
+        agent.metadata?.[TEAM_SUBAGENT_METADATA_KEY] === true ||
+        agent.metadata?.[TEAM_DISPATCHED_METADATA_KEY] === true ||
+        agent.parentAgentId,
+      );
+      const isTeamCoordinator =
+        !isTeamSubagent &&
+        (agent.metadata?.[TEAM_ENABLED_METADATA_KEY] === true ||
+          hasTeamSlashPrefix(agent.title ?? ""));
+      failover.onTurnStarted(agent.id, turnId, {
+        isTeamSubagent,
+        isTeamCoordinator,
+      });
     }),
   );
 

@@ -2,6 +2,7 @@ import "./support/isolate-config.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -751,7 +752,10 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
       metadata: { [TEAM_DISPATCHED_METADATA_KEY]: true },
     },
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
-  assert.match(revOut.appendSystemPrompt[0], /independent full-scope/i);
+  assert.match(
+    revOut.appendSystemPrompt[0],
+    /Presume APPROVE & independent review/i,
+  );
   assert.deepEqual(revOut.tools, []);
 });
 
@@ -2682,7 +2686,7 @@ test("an async question answered during the same turn preserves the final report
   }
 });
 
-test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guard work end-to-end across hooks and tools", async (t) => {
+test("integration: Assignment Quiescence + Roster Hash sync work smoothly end-to-end across hooks and tools", async (t) => {
   const h = createServerHarness(t);
   const cwd = h.workspaceDir;
 
@@ -2771,23 +2775,8 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     teams: { Preset1: preset1, Preset2: preset2 },
   });
 
-  // Coordinator tries to dispatch reviewer slot=2 (expecting Gemini from Preset1, now Codex in Preset2)
-  const slotMismatch = await dispatchTool.execute(
-    {
-      role: "code-reviewer",
-      slot: 2,
-      title: "Code Reviewer #2 (Gemini)",
-      prompt: "Review PR",
-    },
-    { paseo: h.paseo, agent: coord },
-  );
-  assert.equal(slotMismatch.isError, true);
-  assert.match(slotMismatch.text ?? "", /\[Team Roster Updated\]/);
-  assert.match(slotMismatch.text ?? "", /`Preset1` -> `Preset2`/);
-  assert.equal(h.createdAgents.length, 0);
-
-  // Immediate retry now dispatches cleanly with Preset2!
-  const retryOk = await dispatchTool.execute(
+  // Coordinator dispatches reviewer slot=2 -> smoothly uses latest Preset2 model and surfaces [Team Roster Updated]!
+  const driftedOk = await dispatchTool.execute(
     {
       role: "code-reviewer",
       slot: 2,
@@ -2796,7 +2785,9 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     },
     { paseo: h.paseo, agent: coord },
   );
-  assert.notEqual(retryOk.isError, true);
+  assert.notEqual(driftedOk.isError, true);
+  assert.match(driftedOk.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(driftedOk.text ?? "", /`Preset1` -> `Preset2`/);
   assert.equal(h.createdAgents.length, 1);
   const rev2Id = h.createdAgents[0].id;
   // Set parentAgentId on created mock entry as Paseo daemon does
@@ -4467,4 +4458,64 @@ test("Claude worktree layered permission governance: safe auto-allow, fail-close
   assert.equal(h2.sentMessages.length, 1);
   assert.match(h2.sentMessages[0].text, /\[Team Subagent Awaiting Approval\]/);
   assert.match(h2.sentMessages[0].text, /perm-reload-survive-1/);
+});
+
+test("ordinary non-team chats skip synchronous delivery-outbox persistence on agent.turn.before and fast-path agent.turn.after", async (t) => {
+  const h = createServerHarness(t);
+  const outboxPath = path.join(
+    process.env.XDG_CONFIG_HOME!,
+    "paseo-team",
+    "delivery-outbox.json",
+  );
+  assert.equal(existsSync(outboxPath), false);
+
+  const normalChat = {
+    id: "normal-chat-no-io",
+    workspaceId: "wks_main",
+    cwd: h.workspaceDir,
+    provider: "claude",
+    title: "Just asking a normal question",
+    background: false,
+    parentAgentId: null,
+    metadata: {},
+  };
+
+  await h.invokeHook("agent.turn.before", {
+    agent: normalChat,
+    turnId: "turn-normal-1",
+  });
+  await h.invokeHook("agent.turn.after", {
+    agent: normalChat,
+    turnId: "turn-normal-1",
+    outcome: { kind: "completed" },
+  });
+  assert.equal(
+    existsSync(outboxPath),
+    false,
+    "ordinary non-team chats must not trigger delivery-outbox.json disk writes",
+  );
+
+  // Team subagents MUST still persist their TurnFence cleanly
+  const subagent = {
+    id: "team-sub-io",
+    workspaceId: "wks_main",
+    cwd: h.workspaceDir,
+    provider: "codex",
+    title: "Developer",
+    background: false,
+    parentAgentId: "coord-1",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+  };
+  await h.invokeHook("agent.turn.before", {
+    agent: subagent,
+    turnId: "turn-sub-1",
+  });
+  assert.equal(
+    existsSync(outboxPath),
+    true,
+    "team subagents must persist turn fences as expected",
+  );
 });

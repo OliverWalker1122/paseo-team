@@ -135,6 +135,12 @@ const WRAPPER_VALUE_FLAGS: Readonly<Record<string, ReadonlySet<string>>> = {
   ionice: new Set(["-c", "--class", "-n", "--classdata", "-p", "-P", "-u"]),
 };
 
+const COMMAND_SECRET_SHORT_FLAGS: Readonly<Record<string, string>> = {
+  "redis-cli": "-a",
+  ldapsearch: "-w",
+  curl: "-b",
+};
+
 const SHORT_P_SECRET_COMMANDS = new Set([
   "sshpass",
   "mysql",
@@ -830,51 +836,32 @@ function sanitizeShellTokenStreamInternal(
     }
 
     // 7. Context-specific short secret flags (`-p`, `-a`, `-w`, `-b`) — separated & attached
-    if (currentCmd && SHORT_P_SECRET_COMMANDS.has(currentCmd)) {
-      if (val === "-p" && i + 1 < tokens.length && !tokens[i + 1].isOperator) {
-        pushToken("-p", undefined, "-p");
+    const cmdSecretFlag = currentCmd
+      ? SHORT_P_SECRET_COMMANDS.has(currentCmd)
+        ? "-p"
+        : COMMAND_SECRET_SHORT_FLAGS[currentCmd]
+      : undefined;
+    if (cmdSecretFlag) {
+      if (
+        val === cmdSecretFlag &&
+        i + 1 < tokens.length &&
+        !tokens[i + 1].isOperator
+      ) {
+        pushToken(cmdSecretFlag, undefined, cmdSecretFlag);
         pushToken("[REDACTED]", undefined, "[REDACTED]");
         i += 1;
         continue;
       }
-      if (val.length > 2 && val.startsWith("-p") && !val.startsWith("--")) {
-        pushToken("-p[REDACTED]", undefined, "-p[REDACTED]");
-        continue;
-      }
-    }
-    if (currentCmd === "redis-cli") {
-      if (val === "-a" && i + 1 < tokens.length && !tokens[i + 1].isOperator) {
-        pushToken("-a", undefined, "-a");
-        pushToken("[REDACTED]", undefined, "[REDACTED]");
-        i += 1;
-        continue;
-      }
-      if (val.length > 2 && val.startsWith("-a") && !val.startsWith("--")) {
-        pushToken("-a[REDACTED]", undefined, "-a[REDACTED]");
-        continue;
-      }
-    }
-    if (currentCmd === "ldapsearch") {
-      if (val === "-w" && i + 1 < tokens.length && !tokens[i + 1].isOperator) {
-        pushToken("-w", undefined, "-w");
-        pushToken("[REDACTED]", undefined, "[REDACTED]");
-        i += 1;
-        continue;
-      }
-      if (val.length > 2 && val.startsWith("-w") && !val.startsWith("--")) {
-        pushToken("-w[REDACTED]", undefined, "-w[REDACTED]");
-        continue;
-      }
-    }
-    if (currentCmd === "curl") {
-      if (val === "-b" && i + 1 < tokens.length && !tokens[i + 1].isOperator) {
-        pushToken("-b", undefined, "-b");
-        pushToken("[REDACTED]", undefined, "[REDACTED]");
-        i += 1;
-        continue;
-      }
-      if (val.length > 2 && val.startsWith("-b") && !val.startsWith("--")) {
-        pushToken("-b[REDACTED]", undefined, "-b[REDACTED]");
+      if (
+        val.length > 2 &&
+        val.startsWith(cmdSecretFlag) &&
+        !val.startsWith("--")
+      ) {
+        pushToken(
+          `${cmdSecretFlag}[REDACTED]`,
+          undefined,
+          `${cmdSecretFlag}[REDACTED]`,
+        );
         continue;
       }
     }

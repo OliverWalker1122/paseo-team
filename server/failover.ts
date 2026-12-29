@@ -5,56 +5,41 @@ import type {
   PluginTurnOutcome,
 } from "@getpaseo/plugin/server";
 import {
-  type AgentRoleDto,
-  type BaseRoleModelSpecDto,
-  COORDINATOR_COMPACT_TIMELINE_KIND,
-  COORDINATOR_HANDOFF_TIMELINE_KIND,
-  type CoordinatorCompactTimelineDataDto,
-  type CoordinatorFailoverConfigDto,
-  type CoordinatorHandoffTimelineDataDto,
   type CoordinatorRecoveryStateDto,
-  hasTeamSlashPrefix,
-  type ProviderCatalogItemDto,
-  type RoleModelSpecDto,
   TEAM_ACTIVE_GROUP_METADATA_KEY,
-  TEAM_DIRECTIVES_METADATA_KEY,
   TEAM_DISPATCHED_METADATA_KEY,
-  TEAM_ENABLED_METADATA_KEY,
-  TEAM_GROUP_LABEL_KEY,
-  TEAM_HANDOFF_COUNT_METADATA_KEY,
-  TEAM_HANDOFF_FROM_METADATA_KEY,
   TEAM_HANDOFF_GROUP_METADATA_KEY,
-  TEAM_HANDOFF_REASON_METADATA_KEY,
   TEAM_HANDOFF_TO_METADATA_KEY,
-  TEAM_ROLE_LABEL_KEY,
-  TEAM_SCOPE_LABEL_KEY,
   TEAM_SLOT_LABEL_KEY,
-  TEAM_SUBAGENT_METADATA_KEY,
   readTeamGroupId,
-  readTeamScopeLabel,
 } from "../shared/contracts.ts";
-import { detectPromptLanguage, type UiLanguage } from "../shared/i18n.ts";
-import {
-  type CoordinatorAutoCompactScope,
-  DEFAULT_MAX_HANDOFFS,
-  loadConfig,
-  normalizeCoordinatorAutoCompactScope,
-  normalizeCoordinatorAutoCompactTokens,
-  normalizeCoordinatorFailover,
-  resolveEffectiveTeam,
-} from "./config-store.ts";
+import { CoordinatorCompactionController } from "./compaction.ts";
 import {
   type BufferedBatchResult,
   type BufferedBatchState,
   DeliveryOutboxStore,
   formatSubagentDeliverySummary,
-  type FreshRelayRequest,
   PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
   type PendingDeliveryContext,
   type PendingDeliveryMemberEntry,
   type PendingDeliveryRecord,
   type StoredRosterSnapshot,
 } from "./delivery.ts";
+import {
+  asMetadataRecord,
+  classifySubagentQuiescence,
+  DEFAULT_DELIVERY_RETRY_BASE_MS,
+  DEFAULT_PARALLEL_WAIT_TIMEOUT_MS,
+  extractLatestAssistantFullText,
+  extractLatestTimelineTurnId,
+  extractParentAgentId,
+  extractSnapshotActiveTurnId,
+  isSeparateTree,
+  isTeamCoordinatorSnapshot,
+  MAX_DELIVERY_RETRY_ATTEMPTS,
+  refreshAgentSafe,
+} from "./failover-helpers.ts";
+import { FreshCoordinatorRelayController } from "./fresh-relay.ts";
 import {
   collectGroupCoordinatorIds,
   coordinatorCallbackBehavior,
@@ -65,243 +50,36 @@ import {
   hasSameTreeParent,
   inferTeamRole,
   isPostTurnInteractivePermission,
-  isQuestionPermission,
   isResumableClosedAgent,
   isTurnActivelyExecuting,
   type LiveAgentRecord,
-  memberSpec,
-  resolveConversationDirectives,
-  resolveModelConfig,
   resolveCurrentRosterSnapshot,
-  resolveTeamGuideForCwd,
   type RosterSnapshot,
-  type RosterSyncPort,
-  type TurnRosterObservationSnapshot,
-  savedTaskDirectives,
-  readProviderCatalog,
   sendFromAgent,
   toLiveAgentRecord,
   toStoredRosterSnapshot,
 } from "./handlers.ts";
 import {
   buildBridgedSubagentResultPrompt,
-  buildCoordinatorHandoffPrompt,
-  buildCoordinatorSubagentPermissionNotice,
-  buildCoordinatorSubagentQuestionNotice,
-  buildCoordinatorSubagentSwappedNotice,
-  buildCoordinatorSubagentWaitingNotice,
-  buildFreshCoordinatorChecklistRequestPrompt,
-  buildFreshCoordinatorTakeoverPrompt,
   buildMergedBatchResultPrompt,
-  buildPostCompactTeamRefreshNote,
-  buildSubagentHandoffPrompt,
   buildSubagentContextHint,
   buildTeamRosterUpdatedNotice,
-  withMemberFocus,
-  FRESH_COORDINATOR_CHECKLIST_MARKER,
-  type HandoffSubagentBrief,
 } from "./prompts.ts";
 import {
   type AgentSnapshotLike,
-  assessProviderUsage,
-  classifyTurnInterruption,
-  computeResetDelayMs,
-  DEFAULT_PROVIDER_COOLDOWN_MS,
   FALLBACK_CHECK_INTERVAL_MS,
-  isFallbackProviderEligible,
-  isOverloadFailureMessage,
   isQuotaFailureMessage,
-  redactSensitiveText,
   RESET_GRACE_MS,
-  type TimelineEntryLike,
   type TimelinePageLike,
 } from "./quota.ts";
-import { extractPermissionNoticeDetails } from "./redaction.ts";
-import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
-
-const DEFAULT_CONTINUE_PROMPT = "Continue the unfinished task.";
-const AUTO_COMPACT_MESSAGE_ID_PREFIX = "paseo-team:auto-compact:";
-const AUTO_COMPACT_KNOWN_PROVIDERS = new Set([
-  "antigravity",
-  "claude",
-  "codex",
-]);
-const AUTO_COMPACT_MIN_INTERVAL_MS = 60_000;
-const AUTO_COMPACT_PENDING_TTL_MS = 5 * 60_000;
-const AUTO_COMPACT_RETRY_BACKOFF_MS = 10 * 60_000;
-const AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS = 50_000;
-const AUTO_COMPACT_NATIVE_YIELD_RATIO = 0.85;
-const COMPACTION_DROP_MIN_PREV_TOKENS = 80_000;
-const COMPACTION_DROP_MIN_DELTA_TOKENS = 50_000;
-const COMPACTION_DROP_MAX_RATIO = 0.65;
-const METER_REFRESH_STALE_RATIO = 0.7;
-
-function isCompactSlashCommand(text: string): boolean {
-  return /^\/compact(?:\s|$)/i.test(text.trim());
-}
-
-function isCompactionMeterRefreshPending(options: {
-  provider?: string;
-  usedTokens?: number;
-  preCompactTokens?: number;
-  sharpDrop: boolean;
-}): boolean {
-  if (options.sharpDrop) return false;
-  const used = options.usedTokens;
-  const pre = options.preCompactTokens;
-  if (
-    typeof used === "number" &&
-    Number.isFinite(used) &&
-    used > 0 &&
-    typeof pre === "number" &&
-    Number.isFinite(pre) &&
-    pre > 0
-  ) {
-    return used >= pre * METER_REFRESH_STALE_RATIO;
-  }
-  return normalizeProviderId(options.provider) === "antigravity";
-}
-
-interface PendingAutoCompactState {
-  preCompactTokens: number;
-  thresholdTokens: number;
-  startedAt: number;
-}
-
-interface AutoCompactTrackerState {
-  awaitingPostCompactTurn: boolean;
-  lastCompactAt: number;
-  backoffUntil?: number;
-  minRetryTokens?: number;
-}
-
-interface ObservedContextUsage {
-  tokens: number;
-  provider: string;
-  sessionId: string | null;
-}
-
-interface PendingDeliveryContextRefreshState {
-  treeKey: string;
-  fallbackNote: string;
-  fallbackRosterSnapshot?: RosterSnapshot;
-  systemNoteConsumed: boolean;
-  reloadSucceeded: boolean;
-  reloadSkippedBusy?: boolean;
-}
-
-interface TurnRosterState {
-  surfaced?: {
-    generation: number;
-    snapshot: RosterSnapshot;
-    comparedAgainst?: Pick<RosterSnapshot, "hash" | "teamName" | "roles">;
-    acknowledgedSlots: Set<string>;
-  };
-  queuedSnapshot?: RosterSnapshot;
-  lastNotifiedHash?: string;
-}
-
-type SubagentQuiescenceState =
-  "unknown" | "executing" | "awaiting_interaction" | "quiescent";
-
-function extractSnapshotActiveTurnId(
-  snap: { activeTurn?: unknown } | null | undefined,
-): string | null {
-  if (!snap?.activeTurn || typeof snap.activeTurn !== "object") return null;
-  const active = snap.activeTurn as Record<string, unknown>;
-  const raw = active.turnId ?? active.id;
-  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
-}
-
-function extractLatestTimelineTurnId(
-  page: TimelinePageLike | null | undefined,
-): string | null {
-  if (!page || !Array.isArray(page.entries)) return null;
-  for (let i = page.entries.length - 1; i >= 0; i -= 1) {
-    const entry = page.entries[i];
-    const tid =
-      typeof entry?.turnId === "string" && entry.turnId.trim()
-        ? entry.turnId.trim()
-        : null;
-    if (tid) return tid;
-  }
-  return null;
-}
-
-function classifySubagentQuiescence(
-  snap:
-    | {
-        rawStatus?: string;
-        status?: string;
-        activeTurn?: unknown;
-        hasPendingInteraction?: boolean;
-        hasPendingQuestion?: boolean;
-        pendingInteractiveIds?: readonly string[];
-        pendingPermissions?: unknown[];
-      }
-    | null
-    | undefined,
-): SubagentQuiescenceState {
-  if (!snap) return "unknown";
-  if (isTurnActivelyExecuting(snap)) return "executing";
-  if (hasPendingPostTurnInteraction(snap)) return "awaiting_interaction";
-  return "quiescent";
-}
-
-async function refreshAgentSafe(
-  paseo: PaseoApi,
-  agentId: string,
-): Promise<{ ok: true; agent: PaseoAgent | null } | { ok: false }> {
-  try {
-    const res = await paseo.agents.ref(agentId).refresh();
-    if (res === undefined) return { ok: false };
-    return { ok: true, agent: res?.agent ?? null };
-  } catch {
-    return { ok: false };
-  }
-}
-
-function readSnapshotSessionId(snapshot: {
-  runtimeInfo?: { sessionId?: string | null } | null;
-  persistence?: { sessionId?: string | null } | null;
-}): string | null {
-  const runtimeSid = snapshot.runtimeInfo?.sessionId;
-  if (typeof runtimeSid === "string" && runtimeSid.trim()) {
-    return runtimeSid.trim();
-  }
-  const persistedSid = snapshot.persistence?.sessionId;
-  if (typeof persistedSid === "string" && persistedSid.trim()) {
-    return persistedSid.trim();
-  }
-  return null;
-}
-
-const MAX_TRANSCRIPT_EXCERPTS = 10;
-const MAX_EXCERPT_CHARS = 700;
-const MAX_SUBAGENT_SUMMARY_CHARS = 600;
-const DEFAULT_PARALLEL_WAIT_TIMEOUT_MS = 30 * 60 * 1_000;
-const DEFAULT_DELIVERY_RETRY_BASE_MS = 3_000;
-const MAX_DELIVERY_RETRY_ATTEMPTS = 5;
-
-interface WaitRuntimeState {
-  agentId: string;
-  role: AgentRoleDto;
-  treeKey: string;
-  provider: string;
-  generation: number;
-  activityVersion: number;
-  lastUserMessageAt: string | null;
-  handledNoticeId: string | null;
-  exhaustedWindowIds: string[];
-  hasNoUsageSource: boolean;
-  knownResetMs: number | null;
-  timer: ReturnType<typeof setTimeout> | null;
-  continuePrompt: string;
-  publicState: CoordinatorRecoveryStateDto;
-}
+import { QuotaFailoverController } from "./quota-failover.ts";
+import { SubagentNoticeForwarder } from "./subagent-notices.ts";
 
 export interface FailoverManagerOptions {
   backgroundPaseo?: PaseoApi;
+  peekLiveAgentMap?: (
+    paseo: PaseoApi,
+  ) => Map<string, LiveAgentRecord> | null | undefined;
   now?: () => number;
   random?: () => number;
   resetGraceMs?: number;
@@ -314,300 +92,6 @@ export interface FailoverManagerOptions {
   onStateChange?: () => void;
 }
 
-function truncateClean(text: string, maxChars: number): string {
-  const normalized = redactSensitiveText(text).replace(/\r\n/g, "\n").trim();
-  if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-function extractGoalFromMessage(text: string): string {
-  const trimmed = text.trim();
-  const zh = /^\[Team 任务启动\][^\n]*\n任务目标：([^\n]+)/.exec(trimmed);
-  if (zh) return zh[1].trim();
-  const en = /^\[Team Kickoff\][^\n]*\nGoal:\s*([^\n]+)/.exec(trimmed);
-  if (en) return en[1].trim();
-  const zhHandoff = /^\[Team 主控交接\][\s\S]*?\n核心任务目标：([^\n]+)/.exec(
-    trimmed,
-  );
-  if (zhHandoff) return zhHandoff[1].trim();
-  const enHandoff =
-    /^\[Team Coordinator Handoff\][\s\S]*?\nTask goal:\s*([^\n]+)/.exec(
-      trimmed,
-    );
-  if (enHandoff) return enHandoff[1].trim();
-  return trimmed.replace(/^\/paseo-team\s+/i, "").trim();
-}
-
-function extractTranscriptContext(
-  page: TimelinePageLike | null | undefined,
-  fallbackTitle: string,
-): { goal: string; excerpts: string[] } {
-  const entries: TimelineEntryLike[] = Array.isArray(page?.entries)
-    ? page.entries
-    : [];
-  let goal = "";
-  const excerpts: string[] = [];
-
-  for (const entry of entries) {
-    const item = entry?.item;
-    if (!item) continue;
-    if (item.type === "user_message" && typeof item.text === "string") {
-      const cleaned = extractGoalFromMessage(item.text);
-      if (!goal && cleaned) {
-        goal = truncateClean(cleaned, 300);
-      }
-      if (cleaned) {
-        excerpts.push(`- User: ${truncateClean(cleaned, MAX_EXCERPT_CHARS)}`);
-      }
-    } else if (
-      item.type === "assistant_message" &&
-      typeof item.text === "string" &&
-      item.text.trim()
-    ) {
-      excerpts.push(
-        `- Coordinator: ${truncateClean(item.text, MAX_EXCERPT_CHARS)}`,
-      );
-    }
-  }
-
-  return {
-    goal: goal || truncateClean(fallbackTitle || "Continue team task", 300),
-    excerpts: excerpts.slice(-MAX_TRANSCRIPT_EXCERPTS),
-  };
-}
-
-function extractLatestAssistantSummary(
-  page: TimelinePageLike | null | undefined,
-  maxChars: number,
-): string {
-  const full = extractLatestAssistantFullText(page);
-  return full ? truncateClean(full, maxChars) : "";
-}
-
-function extractLatestAssistantFullText(
-  page: TimelinePageLike | null | undefined,
-  turnId?: string | null,
-): string {
-  const entries = page?.entries ?? [];
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const { item, turnId: entryTurn } = entries[i];
-    if (turnId && entryTurn && turnId !== entryTurn) continue;
-    if (item?.type === "user_message") break;
-    if (item?.type === "assistant_message" && typeof item.text === "string") {
-      const chunks = [item.text];
-      while (i > 0 && item.messageId?.trim()) {
-        const prev = entries[i - 1];
-        if (
-          prev.turnId !== entryTurn ||
-          prev.item?.type !== "assistant_message" ||
-          prev.item.messageId !== item.messageId ||
-          typeof prev.item.text !== "string"
-        )
-          break;
-        chunks.push(prev.item.text);
-        i -= 1;
-      }
-      const text = chunks.reverse().join("");
-      if (text.trim()) return text;
-    }
-    if (
-      item?.type === "error" &&
-      typeof item.message === "string" &&
-      item.message.trim()
-    ) {
-      return `Error: ${item.message}`;
-    }
-  }
-  return "";
-}
-
-// Latest, not first: reused subagents get new assignments via send_agent_prompt.
-function extractLatestUserPrompt(
-  page: TimelinePageLike | null | undefined,
-  fallbackTitle: string,
-  maxChars = 3200,
-): string {
-  const entries = Array.isArray(page?.entries) ? page.entries : [];
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const item = entries[i]?.item;
-    if (
-      item?.type === "user_message" &&
-      typeof item.text === "string" &&
-      item.text.trim()
-    ) {
-      return truncateClean(item.text, maxChars);
-    }
-  }
-  return truncateClean(fallbackTitle || "Continue assigned task", maxChars);
-}
-
-// Mode ids that skip every permission prompt (claude / codex / antigravity).
-const UNATTENDED_MODE_IDS = new Set(["bypassPermissions", "full-access"]);
-
-function resolveCoordinatorLaunchConfig(options: {
-  spec: BaseRoleModelSpecDto;
-  catalog: ProviderCatalogItemDto[];
-  role?: AgentRoleDto;
-  inheritUnattended?: boolean;
-}) {
-  const { spec, catalog, role } = options;
-  const providerId = spec.model.split("/")[0] ?? spec.model;
-  const catEntry = catalog.find((c) => c.provider === providerId);
-  const availableModes = catEntry?.modes ?? [];
-
-  let modeId: string | undefined;
-  const configuredMode = spec.mode?.trim();
-  const unattendedMode = options.inheritUnattended
-    ? availableModes.find((m) => UNATTENDED_MODE_IDS.has(m))
-    : undefined;
-  if (unattendedMode) {
-    modeId = unattendedMode;
-  } else if (
-    configuredMode &&
-    configuredMode !== "auto_default" &&
-    (availableModes.length === 0 || availableModes.includes(configuredMode))
-  ) {
-    modeId = configuredMode;
-  } else if (
-    role &&
-    role !== "coordinator" &&
-    availableModes.includes("auto-review")
-  ) {
-    modeId = "auto-review";
-  } else if (availableModes.includes("auto")) {
-    modeId = "auto";
-  } else if (role === "developer" && availableModes.includes("acceptEdits")) {
-    modeId = "acceptEdits";
-  } else if (availableModes.includes("auto-review")) {
-    modeId = "auto-review";
-  } else if (catEntry?.defaultModeId) {
-    modeId = catEntry.defaultModeId;
-  }
-
-  return resolveModelConfig(spec, catEntry, modeId);
-}
-
-function asMetadataRecord(raw: unknown): Record<string, unknown> {
-  return raw && typeof raw === "object" && !Array.isArray(raw)
-    ? (raw as Record<string, unknown>)
-    : {};
-}
-
-function formatModelLabel(agent: {
-  provider?: string | null;
-  model?: string | null;
-}): string {
-  const provider = agent.provider || "agent";
-  if (!agent.model) return provider;
-  return agent.model.includes("/") ? agent.model : `${provider}/${agent.model}`;
-}
-
-function buildFreshCoordinatorTitle(
-  rawTitle: string | null | undefined,
-  nextCount: number,
-  lang: UiLanguage,
-): string {
-  const base = (rawTitle ?? "")
-    .trim()
-    .replace(/\s*\((?:新主控|Fresh)(?:\s*#\d+)?\)\s*$/i, "")
-    .trim();
-  const stem = base || (lang === "zh" ? "团队任务" : "Team task");
-  const suffix =
-    lang === "zh"
-      ? nextCount > 1
-        ? ` (新主控 #${nextCount})`
-        : " (新主控)"
-      : nextCount > 1
-        ? ` (Fresh #${nextCount})`
-        : " (Fresh)";
-  return `${stem}${suffix}`;
-}
-
-function extractFreshChecklistReply(
-  page: TimelinePageLike | null | undefined,
-  marker: string,
-): { matched: boolean; reply: string; hasItemsAfterMarker: boolean } {
-  const entries = Array.isArray(page?.entries) ? page.entries : [];
-  let markerIdx = -1;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const item = entries[i]?.item;
-    if (
-      item?.type === "user_message" &&
-      typeof item.text === "string" &&
-      item.text.includes(marker)
-    ) {
-      markerIdx = i;
-      break;
-    }
-  }
-  if (markerIdx < 0) {
-    return { matched: false, reply: "", hasItemsAfterMarker: false };
-  }
-  const parts: string[] = [];
-  for (let i = markerIdx + 1; i < entries.length; i += 1) {
-    const item = entries[i]?.item;
-    if (
-      item?.type === "assistant_message" &&
-      typeof item.text === "string" &&
-      item.text.trim()
-    ) {
-      parts.push(item.text.trim());
-    }
-  }
-  return {
-    matched: true,
-    reply: parts.join("\n\n").trim(),
-    hasItemsAfterMarker: markerIdx < entries.length - 1,
-  };
-}
-
-function extractParentAgentId(
-  agent?: {
-    parentAgentId?: string | null;
-    labels?: Record<string, string> | null;
-  } | null,
-): string | null {
-  if (!agent) return null;
-  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim()) {
-    return agent.parentAgentId.trim();
-  }
-  const fromLabel = agent.labels?.["paseo.parent-agent-id"];
-  if (typeof fromLabel === "string" && fromLabel.trim()) {
-    return fromLabel.trim();
-  }
-  return null;
-}
-
-// Live lists can be incomplete. Only reject a callback or recovery when
-// both ends of the parent link are known and the child is a separate tree.
-function isSeparateTree(
-  liveMap: Map<string, LiveAgentRecord>,
-  agentId: string,
-): boolean {
-  const child = liveMap.get(agentId);
-  return Boolean(
-    child?.parentAgentId &&
-    liveMap.has(child.parentAgentId) &&
-    !hasSameTreeParent(child, liveMap),
-  );
-}
-
-function isTeamCoordinatorSnapshot(agent: {
-  parentAgentId?: string | null;
-  labels?: Record<string, string> | null;
-  title?: string | null;
-  background?: boolean;
-  metadata?: Record<string, unknown> | null;
-}): boolean {
-  if (agent.background) return false;
-  if (extractParentAgentId(agent)) return false;
-  const meta = asMetadataRecord(agent.metadata);
-  return (
-    meta[TEAM_ENABLED_METADATA_KEY] === true ||
-    hasTeamSlashPrefix(agent.title ?? "")
-  );
-}
-
 /**
  * Coordinates cross-provider coordinator handoff, in-flight subagent callback
  * bridging (preserving existing Developer & Reviewer sessions), and fail-closed
@@ -615,6 +99,9 @@ function isTeamCoordinatorSnapshot(agent: {
  */
 export class CoordinatorFailoverManager {
   private readonly backgroundPaseo?: PaseoApi;
+  private readonly peekLiveAgentMap?: (
+    paseo: PaseoApi,
+  ) => Map<string, LiveAgentRecord> | null | undefined;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly resetGraceMs: number;
@@ -626,46 +113,13 @@ export class CoordinatorFailoverManager {
   private readonly configDir?: string;
   private readonly onStateChange?: () => void;
 
-  private readonly waitStates = new Map<string, WaitRuntimeState>();
-  private readonly recoverySnapshots = new Map<
-    string,
-    CoordinatorRecoveryStateDto
-  >();
   private readonly inFlightHandoffs = new Set<string>();
-  private readonly pendingFreshRelays = new Map<string, FreshRelayRequest>();
-  private readonly pendingAutoCompacts = new Map<
-    string,
-    PendingAutoCompactState
-  >();
-  private readonly pendingCompactTimers = new Map<
-    string,
-    ReturnType<typeof setTimeout>
-  >();
-  private readonly autoCompactTrackers = new Map<
-    string,
-    AutoCompactTrackerState
-  >();
-  private readonly providerCompactSupport = new Map<string, boolean>();
-  private readonly lastObservedContextUsage = new Map<
-    string,
-    ObservedContextUsage
-  >();
-  private readonly lastHandledCompactionKey = new Map<string, string>();
-  private readonly pendingDeliveryContextRefreshes = new Map<
-    string,
-    PendingDeliveryContextRefreshState
-  >();
   private readonly handedOffTo = new Map<string, string>();
   private readonly pendingBridgeChildren = new Map<string, string>();
-  private readonly providerCooldownUntil = new Map<string, number>();
-  private readonly handledNotices = new Map<string, string>();
-  private readonly inFlightQuestionNotices = new Set<string>();
-  private readonly inFlightApprovalNotices = new Set<string>();
   private readonly agentLatestTurnEndArrival = new Map<
     string,
     { seq: number; turnId: string | null }
   >();
-  private readonly turnRosterStates = new Map<string, TurnRosterState>();
   private readonly treeLocks = new Map<string, Promise<void>>();
   private readonly batchFlushTimers = new Map<
     string,
@@ -676,11 +130,16 @@ export class CoordinatorFailoverManager {
     ReturnType<typeof setTimeout>
   >();
   private readonly outbox: DeliveryOutboxStore;
+  private readonly notices: SubagentNoticeForwarder;
+  private readonly compaction: CoordinatorCompactionController;
+  private readonly freshRelay: FreshCoordinatorRelayController;
+  private readonly quotaFailover: QuotaFailoverController;
   private recoverOutbox: boolean;
   private disposed = false;
 
   constructor(options: FailoverManagerOptions = {}) {
     this.backgroundPaseo = options.backgroundPaseo;
+    this.peekLiveAgentMap = options.peekLiveAgentMap;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.resetGraceMs = options.resetGraceMs ?? RESET_GRACE_MS;
@@ -697,6 +156,108 @@ export class CoordinatorFailoverManager {
     this.outbox = new DeliveryOutboxStore({
       configDir: options.configDir,
       now: this.now,
+    });
+    this.notices = new SubagentNoticeForwarder({
+      outbox: this.outbox,
+      isDisposed: () => this.disposed,
+      getProviderCooldowns: () => this.getProviderCooldowns(),
+      resolveCurrentCoordinatorId: (paseo, agentId, existingLiveMap) =>
+        this.resolveCurrentCoordinatorId(paseo, agentId, existingLiveMap),
+      notifyCoordinator: (
+        paseo,
+        targetCoordinatorId,
+        sourceAgentId,
+        prompt,
+        messageId,
+        coordinatorProviderHint,
+      ) =>
+        this.notifyCoordinator(
+          paseo,
+          targetCoordinatorId,
+          sourceAgentId,
+          prompt,
+          messageId,
+          coordinatorProviderHint,
+        ),
+    });
+    this.compaction = new CoordinatorCompactionController({
+      outbox: this.outbox,
+      now: this.now,
+      isDisposed: () => this.disposed,
+      resolveBackgroundPaseo: (fallback) =>
+        this.resolveBackgroundPaseo(fallback),
+      isInFlightHandoff: (agentId) => this.inFlightHandoffs.has(agentId),
+      isFreshRelayPending: (agentId) => this.freshRelay.isPending(agentId),
+      isProviderInCooldown: (providerId) =>
+        this.quotaFailover.isProviderInCooldown(providerId),
+      clearProviderCooldown: (providerId) =>
+        this.quotaFailover.clearProviderCooldown(providerId),
+      recordSeenRoster: (coordinatorId, snapshot) =>
+        this.recordSeenRoster(coordinatorId, snapshot),
+      collectPreservedSubagents: (liveMap, agentId, handoffGroupId) =>
+        this.collectPreservedSubagents(liveMap, agentId, handoffGroupId),
+      flushPendingDeliveries: (paseo, targetId) =>
+        this.flushPendingDeliveries(paseo, targetId),
+    });
+    this.freshRelay = new FreshCoordinatorRelayController({
+      outbox: this.outbox,
+      inFlightHandoffs: this.inFlightHandoffs,
+      handedOffTo: this.handedOffTo,
+      pendingBridgeChildren: this.pendingBridgeChildren,
+      now: this.now,
+      emitStateChange: () => this.emitStateChange(),
+      isHandedOff: (agentId, metadata) => this.isHandedOff(agentId, metadata),
+      resolveTreeKey: (agent, paseo) => this.resolveTreeKey(agent, paseo),
+      withTreeLock: (treeKey, task) => this.withTreeLock(treeKey, task),
+      collectPreservedSubagents: (liveMap, agentId, handoffGroupId) =>
+        this.collectPreservedSubagents(liveMap, agentId, handoffGroupId),
+    });
+    this.quotaFailover = new QuotaFailoverController({
+      outbox: this.outbox,
+      inFlightHandoffs: this.inFlightHandoffs,
+      handedOffTo: this.handedOffTo,
+      pendingBridgeChildren: this.pendingBridgeChildren,
+      resetGraceMs: this.resetGraceMs,
+      fallbackCheckIntervalMs: this.fallbackCheckIntervalMs,
+      now: this.now,
+      random: this.random,
+      isDisposed: () => this.disposed,
+      emitStateChange: () => this.emitStateChange(),
+      resolveBackgroundPaseo: (fallback) =>
+        this.resolveBackgroundPaseo(fallback),
+      isHandedOff: (agentId, metadata) => this.isHandedOff(agentId, metadata),
+      getHandedOffTarget: (agentId, metadata) =>
+        this.getHandedOffTarget(agentId, metadata),
+      resolveTreeKey: (agent, paseo) => this.resolveTreeKey(agent, paseo),
+      withTreeLock: (treeKey, task) => this.withTreeLock(treeKey, task),
+      collectPreservedSubagents: (liveMap, agentId, handoffGroupId) =>
+        this.collectPreservedSubagents(liveMap, agentId, handoffGroupId),
+      resolveActiveCoordinatorTarget: (paseo, rawParentId, existingLiveMap) =>
+        this.resolveActiveCoordinatorTarget(
+          paseo,
+          rawParentId,
+          existingLiveMap,
+        ),
+      notifyCoordinator: (
+        paseo,
+        targetCoordinatorId,
+        sourceAgentId,
+        prompt,
+        messageId,
+        targetProvider,
+      ) =>
+        this.notifyCoordinator(
+          paseo,
+          targetCoordinatorId,
+          sourceAgentId,
+          prompt,
+          messageId,
+          targetProvider,
+        ),
+      isTurnSuperseded: (agentId, epoch, turnId, endArrivalSeq) =>
+        this.isTurnSuperseded(agentId, epoch, turnId, endArrivalSeq),
+      evictSubagentTurnsUpToEpoch: (agentId, maxEpoch, paseo) =>
+        this.evictSubagentTurnsUpToEpoch(agentId, maxEpoch, paseo),
     });
     this.recoverOutbox =
       this.outbox.listPendingDeliveries().length > 0 ||
@@ -727,25 +288,13 @@ export class CoordinatorFailoverManager {
     return this.backgroundPaseo ?? fallback;
   }
 
-  private setRecoveryState(
-    agentId: string,
-    state: CoordinatorRecoveryStateDto | null,
-  ): void {
-    if (state) {
-      this.recoverySnapshots.set(agentId, state);
-    } else {
-      this.recoverySnapshots.delete(agentId);
-    }
-    this.emitStateChange();
-  }
-
   getRecoveryState(agentId: string): CoordinatorRecoveryStateDto | null {
-    return this.recoverySnapshots.get(agentId) ?? null;
+    return this.quotaFailover.getRecoveryState(agentId);
   }
 
   // Only a sent checklist may constrain the coordinator's tools.
   isFreshRelayPending(agentId: string): boolean {
-    return this.pendingFreshRelays.has(agentId);
+    return this.freshRelay.hasPending(agentId);
   }
 
   /**
@@ -753,22 +302,15 @@ export class CoordinatorFailoverManager {
    * `agent.open.before` when `handle.reload()` reopens the coordinator session.
    */
   consumePostCompactSystemNote(agentId: string): string | null {
-    const pending = this.pendingDeliveryContextRefreshes.get(agentId);
-    if (!pending || pending.systemNoteConsumed) return null;
-    pending.systemNoteConsumed = true;
-    return pending.fallbackNote;
+    return this.compaction.consumePostCompactSystemNote(agentId);
   }
 
   getAllRecoveryStates(): ReadonlyMap<string, CoordinatorRecoveryStateDto> {
-    return this.recoverySnapshots;
+    return this.quotaFailover.getAllRecoveryStates();
   }
 
   getProviderCooldowns(): ReadonlyMap<string, number> {
-    const nowMs = this.now();
-    for (const [prov, until] of this.providerCooldownUntil.entries()) {
-      if (until <= nowMs) this.providerCooldownUntil.delete(prov);
-    }
-    return this.providerCooldownUntil;
+    return this.quotaFailover.getProviderCooldowns();
   }
 
   /**
@@ -908,21 +450,6 @@ export class CoordinatorFailoverManager {
     return movedTarget ?? startId;
   }
 
-  private clearWaitTimer(agentId: string, clearSnapshot = false): void {
-    const existing = this.waitStates.get(agentId);
-    if (existing) {
-      existing.generation += 1;
-      if (existing.timer) {
-        clearTimeout(existing.timer);
-        existing.timer = null;
-      }
-      this.waitStates.delete(agentId);
-    }
-    if (clearSnapshot) {
-      this.setRecoveryState(agentId, null);
-    }
-  }
-
   getLastSeenRoster(coordinatorId: string): StoredRosterSnapshot | undefined {
     return this.outbox.getLastSeenRoster(coordinatorId);
   }
@@ -933,83 +460,6 @@ export class CoordinatorFailoverManager {
       coordinatorId,
       toStoredRosterSnapshot(snapshot, new Date(this.now()).toISOString()),
     );
-    this.turnRosterStates.delete(coordinatorId);
-  }
-
-  stageQueuedRoster(coordinatorId: string, snapshot: RosterSnapshot): void {
-    if (!coordinatorId.trim()) return;
-    const state = this.turnRosterStates.get(coordinatorId) ?? {};
-    state.queuedSnapshot = snapshot;
-    state.lastNotifiedHash = snapshot.hash;
-    this.turnRosterStates.set(coordinatorId, state);
-  }
-
-  captureEntryObservation(
-    coordinatorId: string,
-  ): TurnRosterObservationSnapshot {
-    const baseline = this.outbox.getLastSeenRoster(coordinatorId);
-    const state = this.turnRosterStates.get(coordinatorId);
-    return {
-      ...(baseline ? { baseline } : {}),
-      ...(state?.surfaced
-        ? {
-            surfaced: {
-              generation: state.surfaced.generation,
-              snapshot: state.surfaced.snapshot,
-              ...(state.surfaced.comparedAgainst
-                ? { comparedAgainst: state.surfaced.comparedAgainst }
-                : {}),
-              acknowledgedSlots: new Set(state.surfaced.acknowledgedSlots),
-            },
-          }
-        : {}),
-      ...(state?.lastNotifiedHash
-        ? { lastNotifiedHash: state.lastNotifiedHash }
-        : {}),
-    };
-  }
-
-  recordTurnRosterSurfaced(
-    coordinatorId: string,
-    snapshot: RosterSnapshot,
-    rejectedSlotKey?: string,
-  ): void {
-    if (!coordinatorId.trim()) return;
-    const state = this.turnRosterStates.get(coordinatorId) ?? {};
-    if (!state.surfaced || state.surfaced.snapshot.hash !== snapshot.hash) {
-      const baseline = this.outbox.getLastSeenRoster(coordinatorId);
-      state.surfaced = {
-        generation: (state.surfaced?.generation ?? 0) + 1,
-        snapshot,
-        comparedAgainst: state.surfaced?.snapshot ?? baseline,
-        acknowledgedSlots: new Set(rejectedSlotKey ? [rejectedSlotKey] : []),
-      };
-    } else if (rejectedSlotKey) {
-      state.surfaced.acknowledgedSlots.add(rejectedSlotKey);
-    }
-    state.lastNotifiedHash = snapshot.hash;
-    this.turnRosterStates.set(coordinatorId, state);
-  }
-
-  promotePendingRoster(coordinatorId: string): void {
-    const state = this.turnRosterStates.get(coordinatorId);
-    const target = state?.surfaced?.snapshot ?? state?.queuedSnapshot;
-    if (target) {
-      this.recordSeenRoster(coordinatorId, target);
-    } else {
-      this.turnRosterStates.delete(coordinatorId);
-    }
-  }
-
-  getRosterSyncPort(): RosterSyncPort {
-    return {
-      captureEntryObservation: (agentId) =>
-        this.captureEntryObservation(agentId),
-      recordTurnRosterSurfaced: (agentId, snapshot, rejectedSlotKey) =>
-        this.recordTurnRosterSurfaced(agentId, snapshot, rejectedSlotKey),
-      commitSeenRoster: (agentId, snapshot) =>
-        this.recordSeenRoster(agentId, snapshot),
-    };
   }
 
   private resolveRosterUpdatedPrefixLocked(
@@ -1022,9 +472,6 @@ export class CoordinatorFailoverManager {
   ): { notice: string; snapshot: RosterSnapshot } | null {
     const baseline = this.getLastSeenRoster(coordinatorId);
     if (!baseline) return null;
-    const state = this.turnRosterStates.get(coordinatorId);
-    const effectiveKnown =
-      state?.surfaced?.snapshot ?? state?.queuedSnapshot ?? baseline;
     const cwd = typeof liveSnap?.cwd === "string" ? liveSnap.cwd.trim() : "";
     if (!cwd) return null;
     const current = resolveCurrentRosterSnapshot(
@@ -1033,10 +480,10 @@ export class CoordinatorFailoverManager {
       [],
       liveSnap?.title,
     );
-    if (!current || current.hash === effectiveKnown.hash) return null;
+    if (!current || current.hash === baseline.hash) return null;
     return {
       notice: buildTeamRosterUpdatedNotice({
-        previousTeamName: effectiveKnown.teamName,
+        previousTeamName: baseline.teamName,
         teamName: current.teamName,
         rosterLines: current.rosterLines,
       }),
@@ -1044,615 +491,26 @@ export class CoordinatorFailoverManager {
     };
   }
 
-  /**
-   * Routes a live pending subagent `question` card to the current active
-   * coordinator, deduplicating across post-hook watches, deferred-turn
-   * self-healing, and plugin reloads via persisted `notifiedCoordinatorId`.
-   */
-  async notifySubagentQuestion(options: {
-    paseo: PaseoApi;
-    subagentId: string;
-    requestId: string;
-    parentAgentIdHint?: string | null;
-    titleHint?: string | null;
-    requestInput?: unknown;
-    subagentSnapshot?: {
-      id?: string;
-      parentAgentId?: string | null;
-      title?: string | null;
-      status?: string;
-      archivedAt?: string | null;
-      labels?: Record<string, string>;
-      pendingPermissions?: unknown[];
-    } | null;
-    existingLiveMap?: Map<string, LiveAgentRecord>;
-    requireConfirmedPending?: boolean;
-    shouldAbort?: () => boolean;
-  }): Promise<"sent" | "already_notified" | "not_pending" | "skipped"> {
-    if (this.disposed || options.shouldAbort?.()) return "skipped";
-    const subagentId = options.subagentId.trim();
-    const requestId = options.requestId.trim();
-    if (!subagentId || !requestId) return "skipped";
-
-    let childSnap = options.subagentSnapshot ?? null;
-    if (!childSnap || !Array.isArray(childSnap.pendingPermissions)) {
-      const refreshed = await refreshAgentSafe(options.paseo, subagentId);
-      if (this.disposed || options.shouldAbort?.()) return "skipped";
-      if (!refreshed.ok) return "not_pending";
-      childSnap = refreshed.agent as typeof childSnap;
-    }
-    if (!childSnap || childSnap.archivedAt || childSnap.status === "closed") {
-      return "skipped";
-    }
-
-    const pendingList = Array.isArray(childSnap.pendingPermissions)
-      ? childSnap.pendingPermissions
-      : [];
-    const matched = pendingList.find(
-      (p): p is Record<string, unknown> =>
-        Boolean(p && typeof p === "object") &&
-        (p as Record<string, unknown>).id === requestId,
-    );
-    if (options.requireConfirmedPending !== false && !matched) {
-      return "not_pending";
-    }
-    if (
-      matched &&
-      typeof matched.kind === "string" &&
-      matched.kind !== "question"
-    ) {
-      return "skipped";
-    }
-
-    const rawParentId =
-      options.parentAgentIdHint?.trim() ||
-      childSnap.parentAgentId?.trim() ||
-      childSnap.labels?.["paseo.parent-agent-id"]?.trim() ||
-      null;
-    if (!rawParentId) return "skipped";
-
-    const activeCoordId = await this.resolveCurrentCoordinatorId(
-      options.paseo,
-      rawParentId,
-      options.existingLiveMap,
-    );
-    if (this.disposed || options.shouldAbort?.()) return "skipped";
-    if (!activeCoordId || activeCoordId === subagentId) return "skipped";
-
-    const dedupKey = `${subagentId}:${requestId}:${activeCoordId}`;
-    if (
-      this.outbox.isInteractiveRequestNotified(
-        subagentId,
-        requestId,
-        activeCoordId,
-      ) ||
-      this.inFlightQuestionNotices.has(dedupKey)
-    ) {
-      return "already_notified";
-    }
-
-    const wasTrackedOnEntry = Boolean(
-      this.outbox.getInteractiveRequest(subagentId, requestId),
-    );
-    this.inFlightQuestionNotices.add(dedupKey);
-    try {
-      const coordSnap = (
-        await options.paseo.agents
-          .ref(activeCoordId)
-          .refresh()
-          .catch(() => null)
-      )?.agent as
-        | {
-            id?: string;
-            provider?: string;
-            title?: string | null;
-            status?: string;
-            archivedAt?: string | null;
-            capabilities?: { supportsSessionPersistence?: boolean };
-            persistence?: {
-              sessionId?: string | null;
-              nativeHandle?: string | null;
-            };
-          }
-        | undefined;
-      if (this.disposed || options.shouldAbort?.()) return "skipped";
-      if (
-        wasTrackedOnEntry &&
-        !this.outbox.getInteractiveRequest(subagentId, requestId)
-      ) {
-        return "skipped";
-      }
-      if (
-        !coordSnap ||
-        coordSnap.archivedAt ||
-        (coordSnap.status === "closed" && !isResumableClosedAgent(coordSnap))
-      ) {
-        return "skipped";
-      }
-      if (
-        coordSnap.provider &&
-        this.getProviderCooldowns().has(coordSnap.provider)
-      ) {
-        return "skipped";
-      }
-
-      const role =
-        inferTeamRole({
-          labels: childSnap.labels,
-          title: childSnap.title?.trim() || options.titleHint?.trim(),
-        }) ?? "subagent";
-      const resolvedInput =
-        options.requestInput !== undefined
-          ? options.requestInput
-          : (matched?.input ?? {});
-      const rawInputJson = redactSensitiveText(
-        JSON.stringify(resolvedInput ?? {}, null, 2),
-      );
-      const notice = buildCoordinatorSubagentQuestionNotice({
-        role,
-        agentId: subagentId,
-        title: childSnap.title?.trim() || options.titleHint?.trim() || role,
-        requestId,
-        inputJson: rawInputJson,
-        coordinatorProvider: coordSnap.provider,
-      });
-      await this.notifyCoordinator(
-        options.paseo,
-        activeCoordId,
-        subagentId,
-        notice,
-        `paseo-team:question:${subagentId}:${requestId}`,
-        coordSnap.provider,
-      );
-      this.outbox.markInteractiveRequestNotified({
-        agentId: subagentId,
-        requestId,
-        coordinatorId: activeCoordId,
-        kind: "question",
-      });
-      return "sent";
-    } finally {
-      this.inFlightQuestionNotices.delete(dedupKey);
-    }
+  notifySubagentQuestion(
+    options: Parameters<SubagentNoticeForwarder["notifySubagentQuestion"]>[0],
+  ): ReturnType<SubagentNoticeForwarder["notifySubagentQuestion"]> {
+    return this.notices.notifySubagentQuestion(options);
   }
 
-  /**
-   * Defense-in-depth invariant: never hold a subagent turn in `deferredTurns`
-   * behind an unnotified pending `question` card. Refreshes full
-   * `pendingPermissions` if the caller only had a compact `LiveAgentRecord`.
-   */
-  private async ensurePendingQuestionsNotified(
-    paseo: PaseoApi,
-    subagentId: string,
-    snapHint?:
-      | {
-          id?: string;
-          parentAgentId?: string | null;
-          title?: string | null;
-          status?: string;
-          archivedAt?: string | null;
-          labels?: Record<string, string>;
-          pendingPermissions?: unknown[];
-        }
-      | null
-      | undefined,
-    existingLiveMap?: Map<string, LiveAgentRecord>,
-  ): Promise<void> {
-    if (this.disposed) return;
-    type QuestionSnap = {
-      id?: string;
-      parentAgentId?: string | null;
-      title?: string | null;
-      status?: string;
-      archivedAt?: string | null;
-      labels?: Record<string, string>;
-      pendingPermissions?: unknown[];
-    };
-    let fullSnap: QuestionSnap | null =
-      snapHint && Array.isArray(snapHint.pendingPermissions) ? snapHint : null;
-    if (!fullSnap) {
-      const refreshed = await refreshAgentSafe(paseo, subagentId);
-      if (!refreshed.ok || !refreshed.agent) return;
-      fullSnap = refreshed.agent as QuestionSnap;
-    }
-    if (!fullSnap || !Array.isArray(fullSnap.pendingPermissions)) return;
-    for (const perm of fullSnap.pendingPermissions) {
-      if (!isQuestionPermission(perm)) continue;
-      const rec = perm as Record<string, unknown>;
-      const reqId = typeof rec.id === "string" ? rec.id.trim() : "";
-      if (!reqId) continue;
-      await this.notifySubagentQuestion({
-        paseo,
-        subagentId,
-        requestId: reqId,
-        subagentSnapshot: fullSnap,
-        requestInput: rec.input,
-        existingLiveMap,
-        requireConfirmedPending: true,
-      }).catch(() => {});
-    }
-  }
-
-  /**
-   * Cross-restart self-healing for persisted `interactiveRequests` (`question`):
-   * notifies the active coordinator for any still-pending unnotified question
-   * (including on running subagents) and prunes stale entries that disappeared
-   * while the plugin was offline.
-   */
-  private async reconcilePendingQuestions(
-    paseo: PaseoApi,
-    existingLiveMap?: Map<string, LiveAgentRecord>,
-  ): Promise<void> {
-    if (this.disposed) return;
-    const trackedQuestions = this.outbox
-      .listInteractiveRequests()
-      .filter((req) => req.kind === "question");
-    if (trackedQuestions.length === 0) return;
-
-    const byAgent = new Map<string, typeof trackedQuestions>();
-    for (const req of trackedQuestions) {
-      const list = byAgent.get(req.agentId) ?? [];
-      list.push(req);
-      byAgent.set(req.agentId, list);
-    }
-
-    for (const [subagentId, reqs] of byAgent.entries()) {
-      if (this.disposed) return;
-      const refreshed = await refreshAgentSafe(paseo, subagentId);
-      if (!refreshed.ok) continue;
-      const snap = refreshed.agent as {
-        id?: string;
-        parentAgentId?: string | null;
-        title?: string | null;
-        status?: string;
-        archivedAt?: string | null;
-        labels?: Record<string, string>;
-        pendingPermissions?: unknown[];
-      } | null;
-      if (!snap || snap.archivedAt || snap.status === "closed") {
-        for (const req of reqs) {
-          this.outbox.removeInteractiveRequest(subagentId, req.requestId);
-        }
-        continue;
-      }
-      const pendingList = Array.isArray(snap.pendingPermissions)
-        ? snap.pendingPermissions
-        : [];
-      for (const req of reqs) {
-        const matched = pendingList.find(
-          (p): p is Record<string, unknown> =>
-            Boolean(p && typeof p === "object") &&
-            (p as Record<string, unknown>).id === req.requestId,
-        );
-        if (!matched) {
-          this.outbox.removeInteractiveRequest(subagentId, req.requestId);
-          continue;
-        }
-        await this.notifySubagentQuestion({
-          paseo,
-          subagentId,
-          requestId: req.requestId,
-          subagentSnapshot: snap,
-          requestInput: matched.input,
-          existingLiveMap,
-          requireConfirmedPending: true,
-        }).catch(() => {});
-      }
-    }
-  }
-
-  /**
-   * Persists a pending non-question manual approval card (`tool`/`other`/`plan`/`mode`)
-   * so startup self-healing can still notify the active coordinator across reloads.
-   */
-  trackPendingApproval(options: {
-    agentId: string;
-    requestId: string;
-    kind: "tool" | "other" | "plan" | "mode";
-    toolName?: string | null;
-    description?: string | null;
-    inputSummary?: string | null;
-  }): void {
-    if (this.disposed || !options.agentId.trim() || !options.requestId.trim()) {
-      return;
-    }
-    this.outbox.trackPendingApproval(options);
+  trackPendingApproval(
+    options: Parameters<SubagentNoticeForwarder["trackPendingApproval"]>[0],
+  ): void {
+    this.notices.trackPendingApproval(options);
   }
 
   clearPendingApproval(agentId: string, requestId: string): void {
-    if (!agentId.trim() || !requestId.trim()) return;
-    this.outbox.removePendingApproval(agentId, requestId);
+    this.notices.clearPendingApproval(agentId, requestId);
   }
 
-  /**
-   * Confirms a manual approval card (`tool`/`other`/`plan`/`mode`) is still
-   * pending on Paseo and notifies the active coordinator at most once per
-   * `(subagentId, requestId, activeCoordinatorId)`. Shared by live 10s watches
-   * and post-reload startup self-healing.
-   */
-  async notifySubagentApproval(options: {
-    paseo: PaseoApi;
-    subagentId: string;
-    requestId: string;
-    kind?: "tool" | "other" | "plan" | "mode";
-    parentAgentIdHint?: string | null;
-    titleHint?: string | null;
-    toolName?: string | null;
-    request?: unknown;
-    descriptionHint?: string | null;
-    inputSummaryHint?: string | null;
-    subagentSnapshot?: {
-      id?: string;
-      parentAgentId?: string | null;
-      title?: string | null;
-      status?: string;
-      archivedAt?: string | null;
-      labels?: Record<string, string>;
-      pendingPermissions?: unknown[];
-    } | null;
-    shouldAbort?: () => boolean;
-  }): Promise<"sent" | "already_notified" | "not_pending" | "skipped"> {
-    if (this.disposed || options.shouldAbort?.()) return "skipped";
-    const subagentId = options.subagentId.trim();
-    const requestId = options.requestId.trim();
-    if (!subagentId || !requestId) return "skipped";
-
-    type ApprovalSnap = {
-      id?: string;
-      parentAgentId?: string | null;
-      title?: string | null;
-      status?: string;
-      archivedAt?: string | null;
-      labels?: Record<string, string>;
-      pendingPermissions?: unknown[];
-    };
-
-    let childSnap: ApprovalSnap | null =
-      options.subagentSnapshot &&
-      Array.isArray(options.subagentSnapshot.pendingPermissions)
-        ? options.subagentSnapshot
-        : null;
-    if (!childSnap) {
-      const refreshed = await refreshAgentSafe(options.paseo, subagentId);
-      if (!refreshed.ok) return "skipped";
-      childSnap = (refreshed.agent as ApprovalSnap | null) ?? null;
-    }
-    if (this.disposed || options.shouldAbort?.()) return "skipped";
-    if (!childSnap || childSnap.archivedAt || childSnap.status === "closed") {
-      this.outbox.removePendingApproval(subagentId, requestId);
-      return "not_pending";
-    }
-
-    const pendingList = Array.isArray(childSnap.pendingPermissions)
-      ? childSnap.pendingPermissions
-      : [];
-    const matched = pendingList.find(
-      (p): p is Record<string, unknown> =>
-        Boolean(p && typeof p === "object") &&
-        (p as Record<string, unknown>).id === requestId,
-    );
-    if (!matched) {
-      this.outbox.removePendingApproval(subagentId, requestId);
-      return "not_pending";
-    }
-
-    const rawParentId =
-      options.parentAgentIdHint?.trim() ||
-      childSnap.parentAgentId ||
-      childSnap.labels?.["paseo.parent-agent-id"] ||
-      null;
-    if (!rawParentId) return "skipped";
-
-    const activeCoordId = await this.resolveCurrentCoordinatorId(
-      options.paseo,
-      rawParentId,
-    );
-    if (
-      this.disposed ||
-      options.shouldAbort?.() ||
-      !activeCoordId ||
-      activeCoordId === subagentId
-    ) {
-      return "skipped";
-    }
-
-    if (
-      this.outbox.isPendingApprovalNotified(
-        subagentId,
-        requestId,
-        activeCoordId,
-      )
-    ) {
-      return "already_notified";
-    }
-    const dedupKey = `${subagentId}:${requestId}:${activeCoordId}`;
-    if (this.inFlightApprovalNotices.has(dedupKey)) {
-      return "already_notified";
-    }
-    this.inFlightApprovalNotices.add(dedupKey);
-    try {
-      const coordSnap = (
-        await options.paseo.agents
-          .ref(activeCoordId)
-          .refresh()
-          .catch(() => null)
-      )?.agent as
-        | {
-            id?: string;
-            provider?: string;
-            title?: string | null;
-            status?: string;
-            archivedAt?: string | null;
-            capabilities?: { supportsSessionPersistence?: boolean };
-            persistence?: {
-              sessionId?: string | null;
-              nativeHandle?: string | null;
-            };
-          }
-        | undefined;
-      if (this.disposed || options.shouldAbort?.()) return "skipped";
-      if (
-        !coordSnap ||
-        coordSnap.archivedAt ||
-        (coordSnap.status === "closed" && !isResumableClosedAgent(coordSnap))
-      ) {
-        return "skipped";
-      }
-      if (
-        coordSnap.provider &&
-        this.getProviderCooldowns().has(coordSnap.provider)
-      ) {
-        return "skipped";
-      }
-
-      // Secondary exact-match verification right before sending so a request
-      // resolved or swapped during the awaits above never emits a stale alert.
-      const finalRefresh = await refreshAgentSafe(options.paseo, subagentId);
-      if (this.disposed || options.shouldAbort?.()) return "skipped";
-      const finalSnap = finalRefresh.ok
-        ? ((finalRefresh.agent as ApprovalSnap | null) ?? null)
-        : childSnap;
-      if (!finalSnap || finalSnap.archivedAt) {
-        this.outbox.removePendingApproval(subagentId, requestId);
-        return "not_pending";
-      }
-      const finalPending = Array.isArray(finalSnap.pendingPermissions)
-        ? finalSnap.pendingPermissions
-        : [];
-      const finalMatched = finalPending.find(
-        (p): p is Record<string, unknown> =>
-          Boolean(p && typeof p === "object") &&
-          (p as Record<string, unknown>).id === requestId,
-      );
-      if (!finalMatched) {
-        this.outbox.removePendingApproval(subagentId, requestId);
-        return "not_pending";
-      }
-      if (
-        this.outbox.isPendingApprovalNotified(
-          subagentId,
-          requestId,
-          activeCoordId,
-        )
-      ) {
-        return "already_notified";
-      }
-
-      const role =
-        inferTeamRole({
-          labels: finalSnap.labels,
-          title: finalSnap.title?.trim() || options.titleHint?.trim(),
-        }) ?? "subagent";
-      const matchedName =
-        typeof finalMatched.toolName === "string" && finalMatched.toolName
-          ? finalMatched.toolName
-          : typeof finalMatched.name === "string" && finalMatched.name
-            ? finalMatched.name
-            : null;
-      const resolvedToolName = options.toolName?.trim() || matchedName || null;
-      const details = extractPermissionNoticeDetails({
-        pendingItem: finalMatched,
-        request: options.request,
-        toolName: resolvedToolName,
-      });
-      const description =
-        details.description ?? options.descriptionHint ?? null;
-      const inputSummary =
-        details.inputSummary ?? options.inputSummaryHint ?? null;
-      const notice = buildCoordinatorSubagentPermissionNotice({
-        role,
-        agentId: subagentId,
-        title: finalSnap.title?.trim() || options.titleHint?.trim() || role,
-        requestId,
-        toolName: resolvedToolName,
-        description,
-        inputSummary,
-        coordinatorProvider: coordSnap.provider,
-      });
-      await this.notifyCoordinator(
-        options.paseo,
-        activeCoordId,
-        subagentId,
-        notice,
-        `paseo-team:permission:${subagentId}:${requestId}`,
-        coordSnap.provider,
-      );
-      this.outbox.markPendingApprovalNotified({
-        agentId: subagentId,
-        requestId,
-        coordinatorId: activeCoordId,
-        kind: options.kind ?? "tool",
-        toolName: resolvedToolName,
-        description,
-        inputSummary,
-      });
-      return "sent";
-    } finally {
-      this.inFlightApprovalNotices.delete(dedupKey);
-    }
-  }
-
-  /**
-   * Cross-restart self-healing for persisted non-question manual approvals
-   * (`tool`/`other`/`plan`/`mode`): notifies the active coordinator for any
-   * still-pending unnotified approval card and prunes stale entries.
-   */
-  private async reconcilePendingApprovals(paseo: PaseoApi): Promise<void> {
-    if (this.disposed) return;
-    const trackedApprovals = this.outbox.listPendingApprovals();
-    if (trackedApprovals.length === 0) return;
-
-    const byAgent = new Map<string, typeof trackedApprovals>();
-    for (const req of trackedApprovals) {
-      const list = byAgent.get(req.agentId) ?? [];
-      list.push(req);
-      byAgent.set(req.agentId, list);
-    }
-
-    for (const [subagentId, reqs] of byAgent.entries()) {
-      if (this.disposed) return;
-      const refreshed = await refreshAgentSafe(paseo, subagentId);
-      if (!refreshed.ok) continue;
-      const snap = refreshed.agent as {
-        id?: string;
-        parentAgentId?: string | null;
-        title?: string | null;
-        status?: string;
-        archivedAt?: string | null;
-        labels?: Record<string, string>;
-        pendingPermissions?: unknown[];
-      } | null;
-      if (!snap || snap.archivedAt || snap.status === "closed") {
-        for (const req of reqs) {
-          this.outbox.removePendingApproval(subagentId, req.requestId);
-        }
-        continue;
-      }
-      const pendingList = Array.isArray(snap.pendingPermissions)
-        ? snap.pendingPermissions
-        : [];
-      for (const req of reqs) {
-        const matched = pendingList.find(
-          (p): p is Record<string, unknown> =>
-            Boolean(p && typeof p === "object") &&
-            (p as Record<string, unknown>).id === req.requestId,
-        );
-        if (!matched) {
-          this.outbox.removePendingApproval(subagentId, req.requestId);
-          continue;
-        }
-        await this.notifySubagentApproval({
-          paseo,
-          subagentId,
-          requestId: req.requestId,
-          kind: req.kind,
-          toolName: req.toolName,
-          descriptionHint: req.description,
-          inputSummaryHint: req.inputSummary,
-          subagentSnapshot: snap,
-        }).catch(() => {});
-      }
-    }
+  notifySubagentApproval(
+    options: Parameters<SubagentNoticeForwarder["notifySubagentApproval"]>[0],
+  ): ReturnType<SubagentNoticeForwarder["notifySubagentApproval"]> {
+    return this.notices.notifySubagentApproval(options);
   }
 
   /**
@@ -2106,38 +964,37 @@ export class CoordinatorFailoverManager {
     });
   }
 
-  onTurnStarted(agentId: string, turnId?: string | null): void {
-    const prevEpoch = this.outbox.getTurnEpoch(agentId);
-    const fence = this.outbox.recordTurnStarted(agentId, turnId);
-    // Starting a strictly newer turn supersedes all older deferred/buffered/pending turns.
-    if (fence.epoch > prevEpoch && prevEpoch >= 0) {
-      const deferred = this.outbox.getDeferredTurn(agentId);
-      if (deferred && deferred.turnEpoch < fence.epoch) {
-        this.outbox.deleteDeferredTurn(agentId);
+  onTurnStarted(
+    agentId: string,
+    turnId?: string | null,
+    scope?: { isTeamSubagent?: boolean; isTeamCoordinator?: boolean },
+  ): void {
+    const shouldFence =
+      scope === undefined ||
+      scope.isTeamSubagent === true ||
+      this.outbox.getTurnFence(agentId) !== undefined ||
+      this.outbox.getDeferredTurn(agentId) !== undefined ||
+      this.outbox.hasTrackedInteractiveRequest(agentId) ||
+      this.outbox.hasSubagentQueuedOrBuffered(agentId);
+    if (shouldFence) {
+      const prevEpoch = this.outbox.getTurnEpoch(agentId);
+      const fence = this.outbox.recordTurnStarted(agentId, turnId);
+      // Starting a strictly newer turn supersedes all older deferred/buffered/pending turns.
+      if (fence.epoch > prevEpoch && prevEpoch >= 0) {
+        const deferred = this.outbox.getDeferredTurn(agentId);
+        if (deferred && deferred.turnEpoch < fence.epoch) {
+          this.outbox.deleteDeferredTurn(agentId);
+        }
       }
     }
-    this.promotePendingRoster(agentId);
-    const state = this.waitStates.get(agentId);
-    if (state) {
-      state.activityVersion += 1;
-      this.clearWaitTimer(agentId, true);
-    } else if (
-      this.recoverySnapshots.get(agentId)?.phase === "cooldown_exhausted"
-    ) {
-      this.setRecoveryState(agentId, null);
-    }
+    this.quotaFailover.onTurnStarted(agentId);
   }
 
   onAgentClosedOrArchived(agentId: string, paseo?: PaseoApi): void {
-    this.clearWaitTimer(agentId, true);
-    this.pendingFreshRelays.delete(agentId);
-    this.clearPendingAutoCompact(agentId);
-    this.autoCompactTrackers.delete(agentId);
-    this.lastObservedContextUsage.delete(agentId);
-    this.lastHandledCompactionKey.delete(agentId);
-    this.pendingDeliveryContextRefreshes.delete(agentId);
+    this.quotaFailover.clearWaitTimer(agentId, true);
+    this.freshRelay.onAgentClosedOrArchived(agentId);
+    this.compaction.onAgentClosedOrArchived(agentId);
     this.agentLatestTurnEndArrival.delete(agentId);
-    this.turnRosterStates.delete(agentId);
     this.outbox.deleteDeferredTurn(agentId);
     this.outbox.clearInteractiveRequestsForAgent(agentId);
     this.outbox.clearPendingApprovalsForAgent(agentId);
@@ -2204,7 +1061,7 @@ export class CoordinatorFailoverManager {
             snap,
             current.turnEpoch,
           );
-          await this.ensurePendingQuestionsNotified(
+          await this.notices.ensurePendingQuestionsNotified(
             paseo,
             current.childAgentId,
             snap,
@@ -2289,8 +1146,8 @@ export class CoordinatorFailoverManager {
     if (!targetId) {
       this.recoverOutbox = false;
       await this.reconcileDeferredTurns(paseo);
-      await this.reconcilePendingQuestions(paseo);
-      await this.reconcilePendingApprovals(paseo);
+      await this.notices.reconcilePendingQuestions(paseo);
+      await this.notices.reconcilePendingApprovals(paseo);
     }
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (
@@ -2358,53 +1215,15 @@ export class CoordinatorFailoverManager {
     this.deliveryRetryTimers.set(deliveryId, timer);
   }
 
-  private clearPendingAutoCompact(agentId: string): void {
-    this.pendingAutoCompacts.delete(agentId);
-    const timer = this.pendingCompactTimers.get(agentId);
-    if (timer) {
-      clearTimeout(timer);
-      this.pendingCompactTimers.delete(agentId);
-    }
-  }
-
-  private isCoordinatorCompacting(coordId: string): boolean {
-    const pending = this.pendingAutoCompacts.get(coordId);
-    if (!pending) return false;
-    if (this.now() - pending.startedAt > AUTO_COMPACT_PENDING_TTL_MS) {
-      this.clearPendingAutoCompact(coordId);
-      return false;
-    }
-    return true;
-  }
-
-  private armPendingAutoCompactTimeout(
-    agentId: string,
-    pending: PendingAutoCompactState,
-    paseo: PaseoApi,
-  ): void {
-    const existing = this.pendingCompactTimers.get(agentId);
-    if (existing) clearTimeout(existing);
-    const bgPaseo = this.resolveBackgroundPaseo(paseo);
-    const timer = setTimeout(() => {
-      this.pendingCompactTimers.delete(agentId);
-      if (this.disposed) return;
-      if (this.pendingAutoCompacts.get(agentId) !== pending) return;
-      this.pendingAutoCompacts.delete(agentId);
-      void this.flushPendingDeliveries(bgPaseo, agentId).catch(() => {});
-    }, AUTO_COMPACT_PENDING_TTL_MS + 1_000);
-    if (typeof timer.unref === "function") timer.unref();
-    this.pendingCompactTimers.set(agentId, timer);
-  }
-
   async notifyCoordinator(
     paseo: PaseoApi,
     targetCoordinatorId: string,
     sourceAgentId: string,
     prompt: string,
     messageId: string,
-    targetProvider?: string,
+    targetProvider?: string | null,
   ): Promise<void> {
-    if (this.isCoordinatorCompacting(targetCoordinatorId)) {
+    if (this.compaction.isCoordinatorCompacting(targetCoordinatorId)) {
       // Never steer/queue notices into an active compaction turn: hold in the
       // outbox until `/compact` completes reload and flushes pending deliveries.
       this.outbox.upsertPendingDelivery({
@@ -2421,14 +1240,14 @@ export class CoordinatorFailoverManager {
     }
     const handle = paseo.agents.ref(targetCoordinatorId);
     const pending =
-      this.pendingDeliveryContextRefreshes.get(targetCoordinatorId);
+      this.compaction.getPendingDeliveryRefresh(targetCoordinatorId);
     let refreshNote: string | null = null;
     let syncedRosterSnapshot: RosterSnapshot | undefined;
     let coordSnap: PaseoAgent | undefined;
     if (pending && !prompt.startsWith("[Team Post-Compact Context Refresh]")) {
       coordSnap = (await handle.refresh().catch(() => null))?.agent;
       const resolvedRefresh =
-        await this.resolvePendingDeliveryRefreshNoteLocked(
+        await this.compaction.resolvePendingDeliveryRefreshNoteLocked(
           paseo,
           targetCoordinatorId,
           coordSnap,
@@ -2459,7 +1278,7 @@ export class CoordinatorFailoverManager {
 
     const prefix = refreshNote ?? rosterPrefix;
     const promptToSend = prefix ? `${prefix}\n\n${prompt}` : prompt;
-    const behavior = coordinatorCallbackBehavior(targetProvider);
+    const behavior = coordinatorCallbackBehavior(targetProvider ?? undefined);
     if (
       await sendFromAgent(
         handle,
@@ -2470,21 +1289,14 @@ export class CoordinatorFailoverManager {
       )
     ) {
       // A notification may finish after a newer compaction has armed its refresh.
-      if (
-        refreshNote &&
-        this.pendingDeliveryContextRefreshes.get(targetCoordinatorId) ===
-          pending
-      ) {
-        this.pendingDeliveryContextRefreshes.delete(targetCoordinatorId);
+      if (refreshNote) {
+        this.compaction.deletePendingDeliveryRefreshIfSame(
+          targetCoordinatorId,
+          pending,
+        );
       }
       if (syncedRosterSnapshot) {
-        // When coordinator is mid-turn (queued delivery), stage the update
-        // until the turn ends so the still-running turn keeps its baseline.
-        if (coordSnap && hasActiveTurn(coordSnap)) {
-          this.stageQueuedRoster(targetCoordinatorId, syncedRosterSnapshot);
-        } else {
-          this.recordSeenRoster(targetCoordinatorId, syncedRosterSnapshot);
-        }
+        this.recordSeenRoster(targetCoordinatorId, syncedRosterSnapshot);
       }
       return;
     }
@@ -2588,7 +1400,7 @@ export class CoordinatorFailoverManager {
         this.outbox.upsertPendingDelivery(rec);
       }
 
-      if (this.isCoordinatorCompacting(activeCoordId)) {
+      if (this.compaction.isCoordinatorCompacting(activeCoordId)) {
         // Compaction barrier: never steer or queue callbacks into an in-flight
         // `/compact` turn (which would race with post-compact `handle.reload()`
         // and bypass `[Team Post-Compact Context Refresh]`). `/compact`'s
@@ -2667,7 +1479,7 @@ export class CoordinatorFailoverManager {
                 member,
                 pendingRequestIds: reqIds,
               });
-              await this.ensurePendingQuestionsNotified(
+              await this.notices.ensurePendingQuestionsNotified(
                 paseo,
                 member.childAgentId,
                 stateToCheck,
@@ -2792,7 +1604,7 @@ export class CoordinatorFailoverManager {
       const shouldPrependRefresh =
         !rec.freshRelay &&
         !rec.prompt.startsWith("[Team Post-Compact Context Refresh]") &&
-        this.pendingDeliveryContextRefreshes.has(activeCoordId);
+        this.compaction.hasPendingDeliveryRefresh(activeCoordId);
       const canPrependRosterUpdate =
         !rec.freshRelay &&
         !shouldPrependRefresh &&
@@ -2806,7 +1618,7 @@ export class CoordinatorFailoverManager {
       }> => {
         if (shouldPrependRefresh) {
           const resolvedRefresh =
-            await this.resolvePendingDeliveryRefreshNoteLocked(
+            await this.compaction.resolvePendingDeliveryRefreshNoteLocked(
               paseo,
               activeCoordId,
               live,
@@ -2867,14 +1679,10 @@ export class CoordinatorFailoverManager {
         );
         if (!sent) return;
         if (consumedRefresh) {
-          this.pendingDeliveryContextRefreshes.delete(activeCoordId);
+          this.compaction.deletePendingDeliveryRefreshIfSame(activeCoordId);
         }
         if (rosterSnapshot) {
-          if (coordBusyDuringDelivery) {
-            this.stageQueuedRoster(activeCoordId, rosterSnapshot);
-          } else {
-            this.recordSeenRoster(activeCoordId, rosterSnapshot);
-          }
+          this.recordSeenRoster(activeCoordId, rosterSnapshot);
         }
       } else {
         if (coordBusyDuringDelivery) return;
@@ -2892,14 +1700,14 @@ export class CoordinatorFailoverManager {
         const promptToSend = prefix ? `${prefix}\n\n${rec.prompt}` : rec.prompt;
         await target.send(promptToSend, { messageId: rec.messageId });
         if (consumedRefresh) {
-          this.pendingDeliveryContextRefreshes.delete(activeCoordId);
+          this.compaction.deletePendingDeliveryRefreshIfSame(activeCoordId);
         }
         if (rosterSnapshot) {
           this.recordSeenRoster(activeCoordId, rosterSnapshot);
         }
       }
       if (rec.freshRelay)
-        this.pendingFreshRelays.set(activeCoordId, rec.freshRelay);
+        this.freshRelay.setPending(activeCoordId, rec.freshRelay);
       this.clearDeliveryRetryTimer(rec.deliveryId);
       this.outbox.markDelivered([
         rec.deliveryId,
@@ -3069,7 +1877,7 @@ export class CoordinatorFailoverManager {
                 item,
                 pendingRequestIds: reqIds,
               });
-              await this.ensurePendingQuestionsNotified(
+              await this.notices.ensurePendingQuestionsNotified(
                 paseo,
                 item.childAgentId,
                 rec,
@@ -3260,7 +2068,7 @@ export class CoordinatorFailoverManager {
             item,
             pendingRequestIds: reqIds,
           });
-          await this.ensurePendingQuestionsNotified(
+          await this.notices.ensurePendingQuestionsNotified(
             paseo,
             item.childAgentId,
             stateToCheck,
@@ -3362,718 +2170,6 @@ export class CoordinatorFailoverManager {
     await this.attemptPendingDeliveryLocked(paseo, pendingRec);
   }
 
-  private readFailoverConfig(): CoordinatorFailoverConfigDto {
-    try {
-      const { config } = loadConfig();
-      return normalizeCoordinatorFailover(config.coordinatorFailover);
-    } catch {
-      return normalizeCoordinatorFailover(undefined);
-    }
-  }
-
-  private readAutoCompactConfig(): {
-    thresholdTokens: number;
-    scope: CoordinatorAutoCompactScope;
-  } {
-    try {
-      const { config } = loadConfig();
-      return {
-        thresholdTokens: normalizeCoordinatorAutoCompactTokens(
-          config.coordinatorAutoCompactTokens,
-        ),
-        scope: normalizeCoordinatorAutoCompactScope(
-          config.coordinatorAutoCompactScope,
-        ),
-      };
-    } catch {
-      return {
-        thresholdTokens: normalizeCoordinatorAutoCompactTokens(undefined),
-        scope: normalizeCoordinatorAutoCompactScope(undefined),
-      };
-    }
-  }
-
-  private async supportsCompactCommand(
-    handle: ReturnType<PaseoApi["agents"]["ref"]>,
-    providerId: string | undefined,
-  ): Promise<boolean> {
-    const normalized = normalizeProviderId(providerId);
-    if (AUTO_COMPACT_KNOWN_PROVIDERS.has(normalized)) return true;
-    if (!normalized) return false;
-    const cached = this.providerCompactSupport.get(normalized);
-    if (cached !== undefined) return cached;
-    const commandsFn = (
-      handle as {
-        commands?: () => Promise<{
-          commands?: Array<{ name?: string }>;
-          error?: string | null;
-        }>;
-      }
-    ).commands;
-    if (typeof commandsFn !== "function") return false;
-    try {
-      const res = await commandsFn.call(handle);
-      if (res?.error) return false;
-      const list = Array.isArray(res?.commands) ? res.commands : [];
-      const supported = list.some((c) => {
-        const name =
-          typeof c?.name === "string"
-            ? c.name.trim().replace(/^\//, "").toLowerCase()
-            : "";
-        return name === "compact";
-      });
-      this.providerCompactSupport.set(normalized, supported);
-      return supported;
-    } catch {
-      return false;
-    }
-  }
-
-  private extractCurrentTurnCompaction(
-    page: TimelinePageLike | null | undefined,
-    turnId: string | null,
-  ): {
-    status: "loading" | "completed";
-    key: string;
-    kind: "native_compaction" | "compact_command";
-    trigger: "auto" | "manual" | "provider";
-    sawAssistantOrTool: boolean;
-  } | null {
-    if (!page || !Array.isArray(page.entries)) return null;
-    let sawAssistantOrTool = false;
-    for (let i = page.entries.length - 1; i >= 0; i -= 1) {
-      const entry = page.entries[i] as TimelineEntryLike & {
-        id?: unknown;
-        seq?: unknown;
-      };
-      const entryTurnId =
-        typeof entry?.turnId === "string" && entry.turnId.trim()
-          ? entry.turnId.trim()
-          : "";
-      if (turnId && entryTurnId && entryTurnId !== turnId) {
-        break;
-      }
-      const item = entry?.item as
-        | {
-            type?: unknown;
-            status?: unknown;
-            trigger?: unknown;
-            text?: unknown;
-            clientMessageId?: unknown;
-            messageId?: unknown;
-          }
-        | undefined;
-      if (item?.type === "plugin") {
-        continue;
-      }
-      if (item?.type === "assistant_message" || item?.type === "tool_call") {
-        sawAssistantOrTool = true;
-        continue;
-      }
-      if (
-        item?.type === "compaction" &&
-        (item?.status === "loading" || item?.status === "completed")
-      ) {
-        let key: string;
-        if (typeof entry.id === "string" && entry.id.trim()) {
-          key = `id:${entry.id.trim()}`;
-        } else if (
-          typeof entry.seq === "number" &&
-          Number.isFinite(entry.seq)
-        ) {
-          key = `seq:${entry.seq}`;
-        } else if (entryTurnId) {
-          key = `turn:${entryTurnId}`;
-        } else {
-          key = `turn:${turnId ?? i}`;
-        }
-        return {
-          status: item.status,
-          key,
-          kind: "native_compaction",
-          trigger: item.trigger === "manual" ? "manual" : "provider",
-          sawAssistantOrTool,
-        };
-      }
-      // `user_message` marks the start of the current turn (do NOT stop on
-      // `assistant_message` because mid-turn provider auto-compaction appears
-      // before the turn's final assistant reply).
-      if (item?.type === "user_message") {
-        const clientMsgId =
-          typeof item.clientMessageId === "string"
-            ? item.clientMessageId.trim()
-            : "";
-        const msgId =
-          typeof item.messageId === "string" ? item.messageId.trim() : "";
-        const isPluginAutoCompact =
-          clientMsgId.startsWith(AUTO_COMPACT_MESSAGE_ID_PREFIX) ||
-          msgId.startsWith(AUTO_COMPACT_MESSAGE_ID_PREFIX);
-        // Antigravity (`agy acp`) executes `/compact` as a silent CHECKPOINT turn
-        // with no `compaction` timeline item, no assistant/tool output, and
-        // non-zero summarizer `outputTokens`. Match completed `/compact` command
-        // turns so manual `/compact` and mid-compact plugin reloads are handled
-        // cleanly without double-compacting or missing Team context refresh.
-        const isManualCompactCmd =
-          !sawAssistantOrTool &&
-          typeof item.text === "string" &&
-          isCompactSlashCommand(item.text);
-        if (isPluginAutoCompact || isManualCompactCmd) {
-          const stableMsgId = clientMsgId || msgId;
-          const key =
-            typeof entry.id === "string" && entry.id.trim()
-              ? `cmd:id:${entry.id.trim()}`
-              : typeof entry.seq === "number" && Number.isFinite(entry.seq)
-                ? `cmd:seq:${entry.seq}`
-                : stableMsgId
-                  ? `cmd:msg:${stableMsgId}`
-                  : entryTurnId
-                    ? `cmd:turn:${entryTurnId}`
-                    : `cmd:turn:${turnId ?? i}`;
-          return {
-            status: "completed",
-            key,
-            kind: "compact_command",
-            trigger: isPluginAutoCompact ? "auto" : "manual",
-            sawAssistantOrTool,
-          };
-        }
-        break;
-      }
-    }
-    return null;
-  }
-
-  private hasCurrentTurnProviderSwitch(
-    page: TimelinePageLike | null | undefined,
-    turnId: string | null,
-  ): boolean {
-    if (!page || !Array.isArray(page.entries)) return false;
-    let sawCurrentUserMessage = false;
-    for (let i = page.entries.length - 1; i >= 0; i -= 1) {
-      const entry = page.entries[i];
-      const entryTurnId =
-        typeof entry?.turnId === "string" && entry.turnId.trim()
-          ? entry.turnId.trim()
-          : "";
-      const item = entry?.item as { type?: unknown } | undefined;
-      if (item?.type === "provider_switch") {
-        // `provider_switch` is appended immediately before the new turn's
-        // `user_message` with `turnId = null`.
-        if (!entryTurnId || !turnId || entryTurnId === turnId) {
-          return true;
-        }
-        continue;
-      }
-      if (sawCurrentUserMessage) {
-        // Stop once we pass the item immediately preceding the current turn's user_message.
-        break;
-      }
-      if (turnId && entryTurnId && entryTurnId !== turnId) {
-        break;
-      }
-      if (item?.type === "user_message") {
-        sawCurrentUserMessage = true;
-      }
-    }
-    return false;
-  }
-
-  private async buildPostCompactRefreshContextLocked(options: {
-    agentId: string;
-    snapshot: {
-      cwd?: string;
-      provider?: string;
-      title?: string | null;
-      metadata?: Record<string, unknown>;
-    };
-    paseo: PaseoApi;
-    treeKey: string;
-  }): Promise<{
-    teamName?: string;
-    rosterSnapshot?: RosterSnapshot;
-    preservedSubagents: HandoffSubagentBrief[];
-    refreshNote: string;
-  }> {
-    const { agentId, snapshot, paseo, treeKey } = options;
-    let teamName: string | undefined;
-    let rosterLines: string[] | undefined;
-    let rosterSnapshot: RosterSnapshot | undefined;
-    let userConstraints: string[] | undefined;
-
-    if (snapshot.cwd?.trim()) {
-      try {
-        const directives = resolveConversationDirectives(
-          snapshot.metadata,
-          snapshot.title,
-        );
-        const { config } = loadConfig();
-        const validOverride =
-          directives.teamOverride &&
-          Object.hasOwn(config.teams, directives.teamOverride)
-            ? directives.teamOverride
-            : undefined;
-        const resolved = await resolveTeamGuideForCwd(paseo, snapshot.cwd, {
-          ...directives,
-          teamOverride: validOverride,
-          provider: snapshot.provider,
-          includeLiveQuotaStatus: false,
-        });
-        teamName = resolved.teamName;
-        rosterLines = resolved.rosterLines;
-        rosterSnapshot = resolved.rosterSnapshot;
-        userConstraints = resolved.userConstraints;
-      } catch {
-        // Keep core coordinator boundaries & tool signatures even if preset resolution fails.
-      }
-    }
-
-    const liveMap = await fetchLiveAgentMap(paseo);
-    // Only the refresh is bounded. Handoffs still include resumable closed sessions.
-    const preserved = this.collectPreservedSubagents(liveMap, agentId, treeKey)
-      .filter((rec) => rec.status !== "closed")
-      .sort(
-        (a, b) =>
-          Number(hasActiveTurn(a)) - Number(hasActiveTurn(b)) ||
-          a.updatedAt.localeCompare(b.updatedAt),
-      );
-    const preservedSubagents: HandoffSubagentBrief[] = preserved.map((rec) => {
-      const role =
-        inferTeamRole({ labels: rec.labels, title: rec.title }) ?? "subagent";
-      const modelBadge = rec.model
-        ? `${rec.provider}/${rec.model}`
-        : rec.provider;
-      return {
-        agentId: rec.id,
-        ...(rec.workspaceId ? { workspaceId: rec.workspaceId } : {}),
-        role,
-        modelBadge,
-        status: rec.status,
-        title: rec.title || role,
-        ...(rec.scopeLabel ? { scopeLabel: rec.scopeLabel } : {}),
-      };
-    });
-
-    const refreshNote = buildPostCompactTeamRefreshNote({
-      teamName,
-      rosterLines,
-      userConstraints,
-      preservedSubagents,
-      provider: snapshot.provider,
-    });
-
-    return {
-      teamName,
-      ...(rosterSnapshot ? { rosterSnapshot } : {}),
-      preservedSubagents,
-      refreshNote,
-    };
-  }
-
-  private async resolvePendingDeliveryRefreshNoteLocked(
-    paseo: PaseoApi,
-    coordId: string,
-    liveSnap?: {
-      cwd?: string;
-      provider?: string;
-      title?: string | null;
-      metadata?: Record<string, unknown>;
-    } | null,
-  ): Promise<{ note: string; rosterSnapshot?: RosterSnapshot } | null> {
-    const pending = this.pendingDeliveryContextRefreshes.get(coordId);
-    if (!pending) return null;
-    try {
-      const snap =
-        liveSnap ??
-        ((
-          await paseo.agents
-            .ref(coordId)
-            .refresh()
-            .catch(() => null)
-        )?.agent as
-          | {
-              cwd?: string;
-              provider?: string;
-              metadata?: Record<string, unknown>;
-            }
-          | undefined);
-      if (!snap) {
-        return {
-          note: pending.fallbackNote,
-          ...(pending.fallbackRosterSnapshot
-            ? { rosterSnapshot: pending.fallbackRosterSnapshot }
-            : {}),
-        };
-      }
-      const fresh = await this.buildPostCompactRefreshContextLocked({
-        agentId: coordId,
-        snapshot: snap,
-        paseo,
-        treeKey: pending.treeKey,
-      });
-      return {
-        note: fresh.refreshNote,
-        ...(fresh.rosterSnapshot
-          ? { rosterSnapshot: fresh.rosterSnapshot }
-          : {}),
-      };
-    } catch {
-      return {
-        note: pending.fallbackNote,
-        ...(pending.fallbackRosterSnapshot
-          ? { rosterSnapshot: pending.fallbackRosterSnapshot }
-          : {}),
-      };
-    }
-  }
-
-  /**
-   * Re-injects essential Paseo Team plugin context right after any compaction
-   * (plugin auto-compact, manual `/compact`, or provider built-in compaction):
-   * 1. Prepares a concise `[Team Post-Compact Context Refresh]` containing the
-   *    active preset, roster, task directives, tool signatures, and live
-   *    reusable subagent IDs/workspaces.
-   * 2. Reopens the idle coordinator session via `handle.reload()` so
-   *    `agent.open.before` refreshes `appendSystemPrompt` and re-registers Team
-   *    MCP tools (zero extra LLM turns).
-   * 3. Appends a lightweight compaction notice card to the coordinator timeline
-   *    (explicitly noting meter refresh lag when provider usage still reflects
-   *    the compaction summarizer step).
-   * 4. Keeps a one-shot pending refresh for the next bridged coordinator delivery
-   *    (single result, parallel batch, or subagent notice) rebuilt dynamically at
-   *    delivery time so resumed threads see up-to-date subagent states.
-   */
-  private async reinforceTeamContextAfterCompactionLocked(options: {
-    agentId: string;
-    handle: ReturnType<PaseoApi["agents"]["ref"]>;
-    snapshot: AgentSnapshotLike & {
-      cwd?: string;
-      model?: string | null;
-      metadata?: Record<string, unknown>;
-      archivedAt?: string | null;
-      background?: boolean;
-    };
-    paseo: PaseoApi;
-    treeKey: string;
-    trigger: "auto" | "manual" | "provider";
-    preCompactTokens?: number;
-    thresholdTokens?: number;
-    meterRefreshPending?: boolean;
-    compactionId?: string;
-  }): Promise<void> {
-    const { agentId, handle, snapshot, paseo, treeKey } = options;
-    const { teamName, rosterSnapshot, preservedSubagents, refreshNote } =
-      await this.buildPostCompactRefreshContextLocked({
-        agentId,
-        snapshot,
-        paseo,
-        treeKey,
-      });
-
-    const pending: PendingDeliveryContextRefreshState = {
-      treeKey,
-      fallbackNote: refreshNote,
-      ...(rosterSnapshot ? { fallbackRosterSnapshot: rosterSnapshot } : {}),
-      systemNoteConsumed: false,
-      reloadSucceeded: false,
-    };
-    this.pendingDeliveryContextRefreshes.set(agentId, pending);
-
-    const reloadFn = (handle as { reload?: () => Promise<unknown> }).reload;
-    if (typeof reloadFn === "function") {
-      if (hasActiveTurn(snapshot)) {
-        // Coordinator already started a new turn before compaction cleanup ran
-        // (e.g., manual `/compact` or human interruption). Defer reload to the
-        // first idle turn boundary so `appendSystemPrompt` is still refreshed.
-        pending.reloadSkippedBusy = true;
-      } else {
-        try {
-          await reloadFn.call(handle);
-          pending.reloadSucceeded = true;
-          if (rosterSnapshot) {
-            this.recordSeenRoster(agentId, rosterSnapshot);
-          }
-        } catch (err) {
-          // open.before may have consumed the note before the provider failed to resume.
-          pending.systemNoteConsumed = false;
-          console.warn(
-            `[paseo-team] post-compact reload failed on coordinator ${agentId}:`,
-            err,
-          );
-        }
-      }
-    }
-
-    if (typeof handle.timeline?.append === "function") {
-      const compactKey =
-        options.compactionId?.trim() || `${agentId}:${this.now()}`;
-      const compactItemId = `paseo-team-compact-${agentId}-${createHash(
-        "sha256",
-      )
-        .update(compactKey)
-        .digest("hex")
-        .slice(0, 12)}`;
-      const preTokens =
-        typeof options.preCompactTokens === "number" &&
-        Number.isFinite(options.preCompactTokens) &&
-        options.preCompactTokens >= 0
-          ? Math.round(options.preCompactTokens)
-          : undefined;
-      const threshold =
-        typeof options.thresholdTokens === "number" &&
-        Number.isFinite(options.thresholdTokens) &&
-        options.thresholdTokens > 0
-          ? Math.round(options.thresholdTokens)
-          : undefined;
-      const cardData: CoordinatorCompactTimelineDataDto = {
-        trigger: options.trigger,
-        ...(snapshot.provider ? { provider: snapshot.provider } : {}),
-        ...(snapshot.model ? { model: snapshot.model } : {}),
-        ...(teamName ? { teamName } : {}),
-        preservedSubagentCount: preservedSubagents.length,
-        ...(preTokens !== undefined ? { preCompactTokens: preTokens } : {}),
-        ...(threshold !== undefined ? { thresholdTokens: threshold } : {}),
-        ...(options.meterRefreshPending ? { meterRefreshPending: true } : {}),
-        at: new Date(this.now()).toISOString(),
-      };
-      await handle.timeline
-        .append({
-          type: "plugin",
-          id: compactItemId,
-          kind: COORDINATOR_COMPACT_TIMELINE_KIND,
-          version: 1,
-          data: cardData,
-        })
-        .catch(() => {});
-    }
-  }
-
-  private async maybeTriggerCoordinatorAutoCompactLocked(options: {
-    agentId: string;
-    handle: ReturnType<PaseoApi["agents"]["ref"]>;
-    snapshot: AgentSnapshotLike & {
-      cwd?: string;
-      metadata?: Record<string, unknown>;
-      archivedAt?: string | null;
-      background?: boolean;
-    };
-    paseo: PaseoApi;
-    treeKey: string;
-    turnId: string | null;
-    tailPage: TimelinePageLike | null;
-    thresholdTokens: number;
-    scope: CoordinatorAutoCompactScope;
-  }): Promise<boolean> {
-    const {
-      agentId,
-      handle,
-      snapshot,
-      paseo,
-      treeKey,
-      turnId,
-      thresholdTokens,
-      scope,
-    } = options;
-    let { tailPage } = options;
-    if (thresholdTokens <= 0) return false;
-
-    const nowMs = this.now();
-    const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens;
-    const maxTokens = snapshot.lastUsage?.contextWindowMaxTokens;
-    const tracker = this.autoCompactTrackers.get(agentId);
-
-    // Closed-loop post-compaction check on the first normal turn after `/compact`.
-    if (tracker?.awaitingPostCompactTurn) {
-      tracker.awaitingPostCompactTurn = false;
-      if (
-        typeof usedTokens === "number" &&
-        Number.isFinite(usedTokens) &&
-        usedTokens >= thresholdTokens
-      ) {
-        tracker.backoffUntil = nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS;
-        tracker.minRetryTokens =
-          usedTokens + AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS;
-        console.warn(
-          `[paseo-team] auto-compact on coordinator ${agentId} left context at ${usedTokens} tokens (>= ${thresholdTokens}); backing off.`,
-        );
-        return false;
-      }
-      tracker.backoffUntil = undefined;
-      tracker.minRetryTokens = undefined;
-    }
-
-    if (
-      typeof usedTokens !== "number" ||
-      !Number.isFinite(usedTokens) ||
-      usedTokens < thresholdTokens
-    ) {
-      return false;
-    }
-
-    // Yield to the provider's own built-in auto-compaction whenever the
-    // configured watermark sits inside the model's upper 15% safety headroom.
-    if (
-      typeof maxTokens === "number" &&
-      Number.isFinite(maxTokens) &&
-      maxTokens > 0 &&
-      thresholdTokens >= maxTokens * AUTO_COMPACT_NATIVE_YIELD_RATIO
-    ) {
-      return false;
-    }
-
-    const normalizedProvider = normalizeProviderId(snapshot.provider);
-    if (scope === "antigravity" && normalizedProvider !== "antigravity") {
-      return false;
-    }
-
-    if (
-      snapshot.lastUsage?.outputTokens === 0 ||
-      hasActiveTurn(snapshot) ||
-      (typeof snapshot.waitingOn === "number" && snapshot.waitingOn > 0) ||
-      this.inFlightHandoffs.has(agentId) ||
-      this.pendingFreshRelays.has(agentId) ||
-      this.isProviderInCooldown(snapshot.provider) ||
-      this.outbox
-        .listPendingDeliveries()
-        .some((rec) => rec.targetCoordinatorId === agentId)
-    ) {
-      return false;
-    }
-
-    if (!(await this.supportsCompactCommand(handle, snapshot.provider))) {
-      return false;
-    }
-
-    if (tracker) {
-      if (nowMs - tracker.lastCompactAt < AUTO_COMPACT_MIN_INTERVAL_MS) {
-        return false;
-      }
-      if (tracker.backoffUntil !== undefined && nowMs < tracker.backoffUntil) {
-        return false;
-      }
-      if (
-        tracker.minRetryTokens !== undefined &&
-        usedTokens < tracker.minRetryTokens
-      ) {
-        return false;
-      }
-    }
-
-    // Pre-flight idempotency check: inspect the current turn's tail timeline
-    // right before sending `/compact`. If the provider is already compacting or
-    // just ran built-in mid-turn auto-compaction during this turn, never double-
-    // compact—just reinforce Team context if it completed.
-    if (!tailPage) {
-      tailPage = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 12 })
-        .catch(() => null)) as TimelinePageLike | null;
-    }
-    const currentTurnCompaction = this.extractCurrentTurnCompaction(
-      tailPage,
-      turnId,
-    );
-    if (currentTurnCompaction) {
-      if (currentTurnCompaction.status === "loading") {
-        return false;
-      }
-      const alreadyHandled =
-        this.lastHandledCompactionKey.get(agentId) ===
-        currentTurnCompaction.key;
-      this.lastHandledCompactionKey.set(agentId, currentTurnCompaction.key);
-      this.lastObservedContextUsage.delete(agentId);
-      this.autoCompactTrackers.set(agentId, {
-        awaitingPostCompactTurn: true,
-        lastCompactAt: nowMs,
-      });
-      if (!alreadyHandled) {
-        const meterRefreshPending = isCompactionMeterRefreshPending({
-          provider: snapshot.provider,
-          usedTokens,
-          preCompactTokens: usedTokens,
-          sharpDrop: false,
-        });
-        await this.reinforceTeamContextAfterCompactionLocked({
-          agentId,
-          handle,
-          snapshot,
-          paseo,
-          treeKey,
-          trigger: currentTurnCompaction.trigger,
-          preCompactTokens: usedTokens,
-          meterRefreshPending,
-          compactionId: currentTurnCompaction.key,
-        });
-      }
-      return true;
-    }
-
-    const pending: PendingAutoCompactState = {
-      preCompactTokens: usedTokens,
-      thresholdTokens,
-      startedAt: nowMs,
-    };
-    this.pendingAutoCompacts.set(agentId, pending);
-    try {
-      await handle.send("/compact", {
-        messageId: `${AUTO_COMPACT_MESSAGE_ID_PREFIX}${agentId}:${nowMs}`,
-      });
-      this.armPendingAutoCompactTimeout(agentId, pending, paseo);
-      return true;
-    } catch (err) {
-      this.clearPendingAutoCompact(agentId);
-      this.autoCompactTrackers.set(agentId, {
-        awaitingPostCompactTurn: false,
-        lastCompactAt: nowMs,
-        backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
-        minRetryTokens: usedTokens + AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
-      });
-      console.warn(
-        `[paseo-team] auto-compact send failed on coordinator ${agentId}:`,
-        err,
-      );
-      return false;
-    }
-  }
-
-  private async safeListUsage(paseo: PaseoApi): Promise<unknown> {
-    try {
-      if (typeof paseo.providers?.listUsage === "function") {
-        return await paseo.providers.listUsage();
-      }
-    } catch {
-      // Usage API optional across daemons/providers
-    }
-    return null;
-  }
-
-  private recordProviderCooldown(
-    providerId: string,
-    resetsAt: string | null,
-  ): void {
-    const nowMs = this.now();
-    const resetMs = resetsAt ? Date.parse(resetsAt) : Number.NaN;
-    const until =
-      Number.isFinite(resetMs) && resetMs > nowMs
-        ? resetMs + 60_000
-        : nowMs + DEFAULT_PROVIDER_COOLDOWN_MS;
-    const prev = this.providerCooldownUntil.get(providerId) ?? 0;
-    if (until > prev) {
-      this.providerCooldownUntil.set(providerId, until);
-    }
-  }
-
-  private clearProviderCooldown(providerId: string | undefined): void {
-    if (!providerId) return;
-    this.providerCooldownUntil.delete(providerId);
-    const normalized = normalizeProviderId(providerId);
-    if (normalized) {
-      this.providerCooldownUntil.delete(normalized);
-    }
-  }
-
-  /**
-   * Resolves the terminal active coordinator along a handoff chain (A -> B -> C),
-   * working seamlessly both in-memory and after plugin reload via persisted metadata.
-   */
   private async resolveActiveCoordinatorTarget(
     paseo: PaseoApi,
     startCoordinatorId: string,
@@ -4418,7 +2514,19 @@ export class CoordinatorFailoverManager {
 
     const childMeta = asMetadataRecord(agent.metadata);
     const isPluginDispatched = childMeta[TEAM_DISPATCHED_METADATA_KEY] === true;
-    let liveMap = await fetchLiveAgentMap(paseo);
+    const warmMap = this.peekLiveAgentMap?.(paseo);
+    const warmChild = warmMap?.get(agent.id);
+    // Only reuse a warm cache when the child entry is already non-executing;
+    // a lagging stream cache showing the just-finished turn as still running
+    // must fall back to an authoritative fetch so we never misclassify it as
+    // superseded and drop the callback.
+    let liveMap =
+      warmMap &&
+      warmChild &&
+      warmMap.has(parentId) &&
+      !isTurnActivelyExecuting(warmChild)
+        ? new Map(warmMap)
+        : await fetchLiveAgentMap(paseo);
 
     if (isSeparateTree(liveMap, agent.id)) return;
     const activeCoordId = isPluginDispatched
@@ -4549,27 +2657,38 @@ export class CoordinatorFailoverManager {
       this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
       return;
     }
-    const postRefetchLiveMap = await fetchLiveAgentMapOrNull(paseo);
-    if (postRefetchLiveMap) {
-      liveMap = postRefetchLiveMap;
-      const freshChild = postRefetchLiveMap.get(agent.id);
-      if (freshChild) {
-        if (isTurnActivelyExecuting(freshChild)) {
-          const activeTid = extractSnapshotActiveTurnId(freshChild);
-          if (activeTid && activeTid !== turnId) {
-            this.outbox.observeActiveTurn(agent.id, activeTid);
+    const postRefetchWarm = this.peekLiveAgentMap?.(paseo)?.get(agent.id);
+    if (postRefetchWarm) {
+      const warmActiveTid = extractSnapshotActiveTurnId(postRefetchWarm);
+      const isLaggingWarmRunning =
+        isTurnActivelyExecuting(postRefetchWarm) &&
+        (!warmActiveTid || warmActiveTid === turnId);
+      if (!isLaggingWarmRunning) {
+        liveMap.set(postRefetchWarm.id, postRefetchWarm);
+        if (isTurnActivelyExecuting(postRefetchWarm)) {
+          if (warmActiveTid && warmActiveTid !== turnId) {
+            this.outbox.observeActiveTurn(agent.id, warmActiveTid);
           }
           this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
           return;
         }
-        waitingOnPendingInteraction = hasPendingPostTurnInteraction(freshChild);
+        waitingOnPendingInteraction =
+          hasPendingPostTurnInteraction(postRefetchWarm);
         pendingRequestIds = waitingOnPendingInteraction
           ? this.collectSnapshotInteractiveRequests(
               agent.id,
-              freshChild,
+              postRefetchWarm,
               capturedEpoch,
             )
           : [];
+      }
+    } else if (!waitingOnPendingInteraction) {
+      const trackedPostTurn = this.outbox
+        .listInteractiveRequestsForAgent(agent.id)
+        .filter((r) => r.boundEpoch >= capturedEpoch);
+      if (trackedPostTurn.length > 0) {
+        waitingOnPendingInteraction = true;
+        pendingRequestIds = trackedPostTurn.map((r) => r.requestId);
       }
     }
 
@@ -4583,12 +2702,14 @@ export class CoordinatorFailoverManager {
     const childProvider = childRec?.provider || agent.provider;
     if (
       outcome.kind === "completed" &&
-      this.isProviderInCooldown(childProvider) &&
+      this.quotaFailover.isProviderInCooldown(childProvider) &&
       !isQuotaFailureMessage(rawReply)
     ) {
       const childSnap = await getSnapshot();
       if (!childSnap || childSnap.lastUsage?.outputTokens !== 0) {
-        this.clearProviderCooldown(childSnap?.provider || childProvider);
+        this.quotaFailover.clearProviderCooldown(
+          childSnap?.provider || childProvider,
+        );
       }
     }
 
@@ -4600,7 +2721,7 @@ export class CoordinatorFailoverManager {
         `${rawReply} ${outcome.error?.message ?? ""}`.trim(),
       )
     ) {
-      extraHint = this.buildQuotaFallbackReviewerHint({
+      extraHint = this.quotaFailover.buildQuotaFallbackReviewerHint({
         cwd: childRec?.cwd || agent.cwd || activeSnap.cwd || "",
         role,
         failedSlotRaw: childRec?.labels?.[TEAM_SLOT_LABEL_KEY],
@@ -4693,7 +2814,7 @@ export class CoordinatorFailoverManager {
         pendingRequestIds,
         deferredAt: new Date(this.now()).toISOString(),
       });
-      await this.ensurePendingQuestionsNotified(
+      await this.notices.ensurePendingQuestionsNotified(
         paseo,
         agent.id,
         liveMap.get(agent.id) ?? childSnapForCheck,
@@ -4745,6 +2866,21 @@ export class CoordinatorFailoverManager {
     if (this.disposed) return;
     const { agent } = event;
     if (agent.background) return;
+
+    // Fast-path skip for unrelated non-team top-level chats so they never allocate
+    // locks or leak entries in `agentLatestTurnEndArrival`.
+    if (
+      !extractParentAgentId(agent) &&
+      !isTeamCoordinatorSnapshot(agent) &&
+      !this.recoverOutbox &&
+      !this.freshRelay.hasPending(agent.id) &&
+      !this.compaction.hasPendingAutoCompact(agent.id) &&
+      !this.outbox
+        .listPendingDeliveries()
+        .some((rec) => rec.targetCoordinatorId === agent.id)
+    ) {
+      return;
+    }
 
     // Resolve persisted TurnFence epoch and monotonic arrival order synchronously
     // BEFORE any await so a turn superseded while waiting for `withTreeLock` is
@@ -4815,16 +2951,17 @@ export class CoordinatorFailoverManager {
         getSnapshotSafe().then((res) =>
           res.ok ? (res.agent ?? undefined) : undefined,
         );
-      const handledByFailover = await this.maybeHandleSubagentFailover(
-        agent,
-        outcome,
-        turnId,
-        paseo,
-        treeKey,
-        getSnapshot,
-        capturedEpoch,
-        endArrivalSeq,
-      );
+      const handledByFailover =
+        await this.quotaFailover.maybeHandleSubagentFailover(
+          agent,
+          outcome,
+          turnId,
+          paseo,
+          treeKey,
+          getSnapshot,
+          capturedEpoch,
+          endArrivalSeq,
+        );
       if (handledByFailover) return;
       await this.maybeBridgeSubagentCompletion(
         agent,
@@ -4840,18 +2977,14 @@ export class CoordinatorFailoverManager {
       return;
     }
 
-    // Coordinator turn ended: promote any roster update surfaced during this
-    // turn (or queued into this turn) so the next turn starts with the new baseline.
-    this.promotePendingRoster(agent.id);
-
     if (!isTeamCoordinatorSnapshot(agent)) return;
     if (this.isHandedOff(agent.id, agent.metadata)) return;
 
     // Complete a user-triggered "Fresh Coordinator" relay as soon as the
     // original coordinator finishes writing its lossless handoff checklist
     // (runs even when quota failover strategy is "off").
-    if (this.pendingFreshRelays.has(agent.id)) {
-      const handledRelay = await this.maybeCompleteFreshCoordinatorRelayLocked(
+    if (this.freshRelay.hasPending(agent.id)) {
+      const handledRelay = await this.freshRelay.maybeCompleteLocked(
         agent,
         outcome,
         paseo,
@@ -4884,2364 +3017,67 @@ export class CoordinatorFailoverManager {
     }
     if (this.isHandedOff(agent.id, snapshot.metadata)) return;
 
-    const pendingCompact = this.pendingAutoCompacts.get(agent.id);
-    if (pendingCompact) {
-      const nowMs = this.now();
-      try {
-        if (nowMs - pendingCompact.startedAt <= AUTO_COMPACT_PENDING_TTL_MS) {
-          if (outcome.kind === "completed") {
-            this.lastObservedContextUsage.delete(agent.id);
-            this.autoCompactTrackers.set(agent.id, {
-              awaitingPostCompactTurn: true,
-              lastCompactAt: nowMs,
-            });
-            const meterRefreshPending = isCompactionMeterRefreshPending({
-              provider: snapshot.provider,
-              usedTokens: snapshot.lastUsage?.contextWindowUsedTokens,
-              preCompactTokens: pendingCompact.preCompactTokens,
-              sharpDrop: false,
-            });
-            await this.reinforceTeamContextAfterCompactionLocked({
-              agentId: agent.id,
-              handle,
-              snapshot,
-              paseo,
-              treeKey,
-              trigger: "auto",
-              preCompactTokens: pendingCompact.preCompactTokens,
-              thresholdTokens: pendingCompact.thresholdTokens,
-              meterRefreshPending,
-              compactionId:
-                turnId ?? `auto:${agent.id}:${pendingCompact.startedAt}`,
-            });
-            return;
-          }
-          this.autoCompactTrackers.set(agent.id, {
-            awaitingPostCompactTurn: false,
-            lastCompactAt: nowMs,
-            backoffUntil: nowMs + AUTO_COMPACT_RETRY_BACKOFF_MS,
-            minRetryTokens:
-              pendingCompact.preCompactTokens +
-              AUTO_COMPACT_INEFFECTIVE_GROWTH_TOKENS,
-          });
-        }
-      } finally {
-        // Release compaction barrier only after post-compact reload & refresh
-        // setup finish so concurrent `notifyCoordinator` calls cannot slip in.
-        this.clearPendingAutoCompact(agent.id);
-      }
-    }
-
-    const failoverCfg = this.readFailoverConfig();
-    const { thresholdTokens: autoCompactThreshold, scope: autoCompactScope } =
-      this.readAutoCompactConfig();
-
-    let tailPage: TimelinePageLike | null = null;
-    if (outcome.kind === "completed") {
-      const nowMs = this.now();
-      const usedTokens = snapshot.lastUsage?.contextWindowUsedTokens;
-      const currentProvider = normalizeProviderId(snapshot.provider);
-      const currentSessionId = readSnapshotSessionId(snapshot);
-      const prevObserved = this.lastObservedContextUsage.get(agent.id);
-      const switchedSessionOrProvider = Boolean(
-        prevObserved &&
-        (prevObserved.provider !== currentProvider ||
-          (prevObserved.sessionId &&
-            currentSessionId &&
-            prevObserved.sessionId !== currentSessionId)),
-      );
-      if (switchedSessionOrProvider) {
-        this.autoCompactTrackers.delete(agent.id);
-      }
-      const prevTokens =
-        prevObserved && !switchedSessionOrProvider
-          ? prevObserved.tokens
-          : undefined;
-      let sharpTokenDrop =
-        typeof prevTokens === "number" &&
-        typeof usedTokens === "number" &&
-        Number.isFinite(usedTokens) &&
-        prevTokens >= COMPACTION_DROP_MIN_PREV_TOKENS &&
-        usedTokens > 0 &&
-        usedTokens <= prevTokens * COMPACTION_DROP_MAX_RATIO &&
-        prevTokens - usedTokens >= COMPACTION_DROP_MIN_DELTA_TOKENS;
-
-      if (sharpTokenDrop) {
-        tailPage = (await handle.timeline
-          ?.refetch?.({ direction: "tail", limit: 12 })
-          .catch(() => null)) as TimelinePageLike | null;
-        if (this.hasCurrentTurnProviderSwitch(tailPage, turnId)) {
-          sharpTokenDrop = false;
-        }
-      }
-
-      let timelineCompaction: {
-        status: "completed";
-        key: string;
-        kind: "native_compaction" | "compact_command";
-        trigger: "auto" | "manual" | "provider";
-        sawAssistantOrTool: boolean;
-      } | null = null;
-      if (!sharpTokenDrop) {
-        if (!tailPage) {
-          tailPage = (await handle.timeline
-            ?.refetch?.({ direction: "tail", limit: 12 })
-            .catch(() => null)) as TimelinePageLike | null;
-        }
-        const found = this.extractCurrentTurnCompaction(tailPage, turnId);
-        if (
-          found?.status === "completed" &&
-          this.lastHandledCompactionKey.get(agent.id) !== found.key &&
-          (found.kind !== "compact_command" ||
-            found.trigger === "auto" ||
-            (await this.supportsCompactCommand(handle, snapshot.provider)))
-        ) {
-          timelineCompaction = { ...found, status: "completed" };
-        }
-      }
-
-      if (sharpTokenDrop || timelineCompaction) {
-        const meterRefreshPending = isCompactionMeterRefreshPending({
-          provider: snapshot.provider,
-          usedTokens,
-          preCompactTokens: prevTokens,
-          sharpDrop: sharpTokenDrop,
-        });
-        const standaloneCompactTurn = Boolean(
-          timelineCompaction &&
-          (timelineCompaction.kind === "compact_command" ||
-            (!timelineCompaction.sawAssistantOrTool &&
-              snapshot.lastUsage?.outputTokens === 0)),
-        );
-        if (timelineCompaction) {
-          this.lastHandledCompactionKey.set(agent.id, timelineCompaction.key);
-          this.autoCompactTrackers.set(agent.id, {
-            awaitingPostCompactTurn: true,
-            lastCompactAt: nowMs,
-          });
-        }
-        if (!sharpTokenDrop && (meterRefreshPending || standaloneCompactTurn)) {
-          // Clear stale pre-compact/CHECKPOINT token baseline so the first
-          // post-compact turn dropping to ~30k does not re-trigger sharpTokenDrop.
-          this.lastObservedContextUsage.delete(agent.id);
-        } else if (
-          typeof usedTokens === "number" &&
-          Number.isFinite(usedTokens)
-        ) {
-          this.lastObservedContextUsage.set(agent.id, {
-            tokens: usedTokens,
-            provider: currentProvider,
-            sessionId: currentSessionId,
-          });
-        } else {
-          this.lastObservedContextUsage.delete(agent.id);
-        }
-        await this.reinforceTeamContextAfterCompactionLocked({
-          agentId: agent.id,
-          handle,
-          snapshot,
-          paseo,
-          treeKey,
-          trigger: timelineCompaction ? timelineCompaction.trigger : "provider",
-          preCompactTokens:
-            prevTokens ??
-            (meterRefreshPending &&
-            typeof usedTokens === "number" &&
-            Number.isFinite(usedTokens)
-              ? usedTokens
-              : undefined),
-          meterRefreshPending,
-          compactionId:
-            timelineCompaction?.key ?? turnId ?? `drop:${agent.id}:${nowMs}`,
-        });
-        if (timelineCompaction) {
-          return;
-        }
-      } else {
-        if (
-          typeof usedTokens === "number" &&
-          Number.isFinite(usedTokens) &&
-          usedTokens > 0
-        ) {
-          this.lastObservedContextUsage.set(agent.id, {
-            tokens: usedTokens,
-            provider: currentProvider,
-            sessionId: currentSessionId,
-          });
-        }
-        const pending = this.pendingDeliveryContextRefreshes.get(agent.id);
-        if (
-          pending?.reloadSkippedBusy &&
-          !pending.reloadSucceeded &&
-          !hasActiveTurn(snapshot)
-        ) {
-          pending.reloadSkippedBusy = false;
-          const reloadFn = (handle as { reload?: () => Promise<unknown> })
-            .reload;
-          if (typeof reloadFn === "function") {
-            try {
-              const refreshedCtx =
-                await this.buildPostCompactRefreshContextLocked({
-                  agentId: agent.id,
-                  snapshot,
-                  paseo,
-                  treeKey,
-                });
-              pending.fallbackNote = refreshedCtx.refreshNote;
-              if (refreshedCtx.rosterSnapshot) {
-                pending.fallbackRosterSnapshot = refreshedCtx.rosterSnapshot;
-              }
-              await reloadFn.call(handle);
-              pending.reloadSucceeded = true;
-              if (refreshedCtx.rosterSnapshot) {
-                this.recordSeenRoster(agent.id, refreshedCtx.rosterSnapshot);
-              }
-            } catch (err) {
-              pending.systemNoteConsumed = false;
-              console.warn(
-                `[paseo-team] deferred post-compact reload failed on coordinator ${agent.id}:`,
-                err,
-              );
-            }
-          }
-        } else if (
-          snapshot.lastUsage?.outputTokens !== 0 &&
-          pending?.reloadSucceeded &&
-          pending.systemNoteConsumed
-        ) {
-          // A follow-up can complete even when reload failed after open.before.
-          this.pendingDeliveryContextRefreshes.delete(agent.id);
-        }
-        if (
-          snapshot.lastUsage?.outputTokens !== 0 &&
-          this.isProviderInCooldown(snapshot.provider)
-        ) {
-          this.clearProviderCooldown(snapshot.provider);
-        }
-      }
-
-      if (autoCompactThreshold > 0) {
-        const triggeredCompact =
-          await this.maybeTriggerCoordinatorAutoCompactLocked({
-            agentId: agent.id,
-            handle,
-            snapshot,
-            paseo,
-            treeKey,
-            turnId,
-            tailPage,
-            thresholdTokens: autoCompactThreshold,
-            scope: autoCompactScope,
-          });
-        if (triggeredCompact) return;
-      }
-    }
-
-    if (failoverCfg.strategy === "off") return;
-
-    if (outcome.kind === "completed") {
-      // Only fetch tail timeline on zero-output turns to avoid unnecessary daemon traffic.
-      if (snapshot.lastUsage?.outputTokens !== 0) return;
-      if (!tailPage) {
-        tailPage = (await handle.timeline
-          ?.refetch?.({ direction: "tail", limit: 12 })
-          .catch(() => null)) as TimelinePageLike | null;
-      }
-    }
-
-    const interruption = classifyTurnInterruption({
-      outcome,
-      snapshot,
-      timelinePage: tailPage,
-      turnId,
-      triggerOnOverload: failoverCfg.triggerOnOverload === true,
-      nowMs: this.now(),
-    });
-    if (!interruption) return;
-
-    if (
-      interruption.noticeId &&
-      this.handledNotices.get(agent.id) === interruption.noticeId
-    ) {
-      return;
-    }
-
-    const usageResponse = await this.safeListUsage(paseo);
-    const currentUsage = assessProviderUsage({
-      usageResponse,
-      providerId: snapshot.provider,
-      nowMs: this.now(),
-    });
-    const effectiveResetAt =
-      currentUsage.resetsAt ?? interruption.parsedResetsAt;
-
-    if (interruption.reason === "quota") {
-      this.recordProviderCooldown(snapshot.provider, effectiveResetAt);
-    }
-
-    const lang = detectPromptLanguage(snapshot.title ?? "", "en");
-
-    if (
-      failoverCfg.strategy === "handoff" ||
-      failoverCfg.strategy === "handoff_then_wait"
-    ) {
-      const handoffResult = await this.tryHandoffCoordinator({
-        paseo,
-        agentId: agent.id,
-        reason: interruption.reason,
-        reasonDetail: interruption.detail,
-        failoverCfg,
-        usageResponse,
-        lang,
-      });
-      if (handoffResult.ok) {
-        if (interruption.noticeId) {
-          this.handledNotices.set(agent.id, interruption.noticeId);
-        }
-        return;
-      }
-      if (this.isHandedOff(agent.id)) return;
-      if (failoverCfg.strategy === "handoff") {
-        this.setRecoveryState(agent.id, {
-          agentId: agent.id,
-          role: "coordinator",
-          phase: "cooldown_exhausted",
-          strategy: failoverCfg.strategy,
-          reason: handoffResult.reason,
-          resetsAt: effectiveResetAt,
-          usedPct: currentUsage.usedPct,
-          updatedAt: new Date(this.now()).toISOString(),
-        });
-        return;
-      }
-      // strategy === "handoff_then_wait": gracefully fall through to wait_reset
-    }
-
-    // Schedule fail-closed wait_reset auto-resume on the SAME coordinator session
-    this.armWaitForReset({
-      paseo,
+    const compactResult = await this.compaction.handleCoordinatorTurnLocked({
       agentId: agent.id,
-      role: "coordinator",
-      treeKey,
-      provider: snapshot.provider,
-      strategy: failoverCfg.strategy,
-      reason: interruption.detail,
-      resetsAt: effectiveResetAt,
-      usedPct: currentUsage.usedPct,
-      exhaustedWindowIds: currentUsage.exhaustedWindowIds,
-      hasNoUsageSource: currentUsage.state === "no_source",
-      lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
-      noticeId: interruption.noticeId ?? null,
-      continuePrompt: failoverCfg.continuePrompt || DEFAULT_CONTINUE_PROMPT,
-    });
-  }
-
-  /**
-   * Resolves the configured backup chain for a team subagent role/slot and
-   * executes cross-provider handoff or wait-for-reset under the shared strategy.
-   * Returns true if failover took ownership (caller must skip error bridging).
-   */
-  private async maybeHandleSubagentFailover(
-    agent: PluginHookAgent,
-    outcome: PluginTurnOutcome,
-    turnId: string | null,
-    paseo: PaseoApi,
-    treeKey: string,
-    getSnapshot: () => Promise<PaseoAgent | undefined>,
-    capturedEpoch: number,
-    endArrivalSeq: number,
-  ): Promise<boolean> {
-    const hookParentId = extractParentAgentId(agent);
-    if (!hookParentId || agent.background) return false;
-    if (this.isHandedOff(agent.id, agent.metadata)) return true;
-
-    const failoverCfg = this.readFailoverConfig();
-    if (failoverCfg.strategy === "off") return false;
-
-    const handle = paseo.agents.ref(agent.id);
-    const snapshot = await getSnapshot();
-    if (
-      !snapshot ||
-      snapshot.status === "closed" ||
-      snapshot.archivedAt ||
-      snapshot.background
-    ) {
-      return false;
-    }
-    if (this.isHandedOff(agent.id, snapshot.metadata)) return true;
-
-    // Invariant A-4: if a newer turn is already actively executing on this
-    // subagent, suppress BOTH failover AND bridging for this stale turn.
-    if (isTurnActivelyExecuting(snapshot)) {
-      const activeTid = extractSnapshotActiveTurnId(snapshot);
-      if (activeTid && activeTid !== turnId) {
-        this.outbox.observeActiveTurn(agent.id, activeTid);
-      }
-      if (!turnId || !activeTid || activeTid !== turnId) {
-        this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-        return true;
-      }
-    }
-    if (this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)) {
-      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-      return true;
-    }
-
-    const labels = snapshot.labels ?? {};
-    const parentId = extractParentAgentId(snapshot) ?? hookParentId;
-    const subRole = inferTeamRole({
-      labels,
-      title: snapshot.title ?? agent.title,
-    });
-    if (!subRole) return false;
-
-    let tailPage: TimelinePageLike | null = null;
-    if (outcome.kind === "completed") {
-      if (snapshot.lastUsage?.outputTokens !== 0) return false;
-      tailPage = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 12 })
-        .catch(() => null)) as TimelinePageLike | null;
-    }
-
-    const interruption = classifyTurnInterruption({
-      outcome,
+      handle,
       snapshot,
-      timelinePage: tailPage,
+      outcome,
       turnId,
-      triggerOnOverload: failoverCfg.triggerOnOverload === true,
-      nowMs: this.now(),
-    });
-    if (!interruption) return false;
-
-    if (
-      interruption.noticeId &&
-      this.handledNotices.get(agent.id) === interruption.noticeId
-    ) {
-      return true;
-    }
-
-    const liveMap = await fetchLiveAgentMap(paseo);
-    if (isSeparateTree(liveMap, agent.id)) return true;
-    const usageResponse = await this.safeListUsage(paseo);
-
-    // Re-check TurnFence after async queries before mutating cooldown/handoff/wait_reset.
-    const liveRecAfterUsage = liveMap.get(agent.id);
-    if (
-      this.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq) ||
-      (liveRecAfterUsage &&
-        isTurnActivelyExecuting(liveRecAfterUsage) &&
-        (!turnId ||
-          !extractSnapshotActiveTurnId(liveRecAfterUsage) ||
-          extractSnapshotActiveTurnId(liveRecAfterUsage) !== turnId))
-    ) {
-      this.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-      return true;
-    }
-
-    const currentUsage = assessProviderUsage({
-      usageResponse,
-      providerId: snapshot.provider,
-      nowMs: this.now(),
-    });
-    const effectiveResetAt =
-      currentUsage.resetsAt ?? interruption.parsedResetsAt;
-
-    if (interruption.reason === "quota") {
-      this.recordProviderCooldown(snapshot.provider, effectiveResetAt);
-    }
-
-    const activeCoordId =
-      (await this.resolveActiveCoordinatorTarget(paseo, parentId, liveMap)) ??
-      parentId;
-    const activeCoordSnap = (
-      await paseo.agents
-        .ref(activeCoordId)
-        .refresh()
-        .catch(() => null)
-    )?.agent as
-      | {
-          id: string;
-          provider?: string;
-          title?: string | null;
-          status?: string;
-          archivedAt?: string | null;
-          metadata?: Record<string, unknown>;
-        }
-      | undefined;
-
-    const lang = detectPromptLanguage(
-      `${activeCoordSnap?.title ?? ""} ${snapshot.title ?? ""}`,
-      "en",
-    );
-
-    const primary = this.resolveSubagentSpec({
-      cwd: snapshot.cwd || agent.cwd,
-      memberMetadata: snapshot.metadata,
-      role: subRole,
-      slotRaw: labels[TEAM_SLOT_LABEL_KEY],
-      coordinatorMetadata: activeCoordSnap?.metadata,
-    });
-
-    if (
-      (failoverCfg.strategy === "handoff" ||
-        failoverCfg.strategy === "handoff_then_wait") &&
-      primary?.fallbacks?.length
-    ) {
-      const swapped = await this.tryHandoffSubagent({
-        paseo,
-        oldAgent: snapshot,
-        subRole,
-        labels,
-        activeCoordId,
-        activeCoordSnap,
-        primary,
-        reason: interruption.reason,
-        reasonDetail: interruption.detail,
-        failoverCfg,
-        usageResponse,
-        lang,
-      });
-      if (swapped.ok) {
-        if (interruption.noticeId) {
-          this.handledNotices.set(agent.id, interruption.noticeId);
-        }
-        return true;
-      }
-      if (failoverCfg.strategy === "handoff") {
-        this.setRecoveryState(agent.id, {
-          agentId: agent.id,
-          role: subRole,
-          phase: "cooldown_exhausted",
-          strategy: failoverCfg.strategy,
-          reason: swapped.reason,
-          resetsAt: effectiveResetAt,
-          usedPct: currentUsage.usedPct,
-          updatedAt: new Date(this.now()).toISOString(),
-        });
-        // Exhausted with no fallback -> let normal bridge report failure to coordinator
-        return false;
-      }
-    }
-
-    if (
-      failoverCfg.strategy === "wait_reset" ||
-      failoverCfg.strategy === "handoff_then_wait"
-    ) {
-      this.armWaitForReset({
-        paseo,
-        agentId: agent.id,
-        role: subRole,
-        treeKey,
-        provider: snapshot.provider,
-        strategy: failoverCfg.strategy,
-        reason: interruption.detail,
-        resetsAt: effectiveResetAt,
-        usedPct: currentUsage.usedPct,
-        exhaustedWindowIds: currentUsage.exhaustedWindowIds,
-        hasNoUsageSource: currentUsage.state === "no_source",
-        lastUserMessageAt: snapshot.lastUserMessageAt ?? null,
-        noticeId: interruption.noticeId ?? null,
-        continuePrompt: failoverCfg.continuePrompt || DEFAULT_CONTINUE_PROMPT,
-      });
-
-      // Notify active coordinator ONLY if its provider is not currently cooled down
-      if (
-        activeCoordSnap &&
-        !activeCoordSnap.archivedAt &&
-        activeCoordSnap.status !== "closed" &&
-        !this.isProviderInCooldown(activeCoordSnap.provider)
-      ) {
-        const notice = buildCoordinatorSubagentWaitingNotice({
-          role: subRole,
-          agentId: agent.id,
-          resetsAt: effectiveResetAt,
-        });
-        await this.notifyCoordinator(
-          paseo,
-          activeCoordId,
-          agent.id,
-          notice,
-          `paseo-team:waiting:${agent.id}:${turnId ?? this.now()}`,
-          activeCoordSnap.provider,
-        ).catch(() => {});
-      }
-      return true;
-    }
-
-    return false;
-  }
-
-  private isProviderInCooldown(providerId: string | undefined): boolean {
-    if (!providerId) return false;
-    const nowMs = this.now();
-    const direct = this.providerCooldownUntil.get(providerId);
-    if (direct !== undefined && direct > nowMs) return true;
-    const normalized = normalizeProviderId(providerId);
-    if (normalized && normalized !== providerId) {
-      const normUntil = this.providerCooldownUntil.get(normalized);
-      if (normUntil !== undefined && normUntil > nowMs) return true;
-    }
-    return false;
-  }
-
-  private resolveSubagentSpec(options: {
-    cwd: string;
-    role: "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
-    slotRaw?: string;
-    coordinatorMetadata?: Record<string, unknown>;
-    memberMetadata?: Record<string, unknown>;
-  }): RoleModelSpecDto | undefined {
-    try {
-      const { config } = loadConfig();
-      const teamOverride =
-        savedTaskDirectives(options.memberMetadata)?.teamOverride ??
-        savedTaskDirectives(options.coordinatorMetadata)?.teamOverride;
-      const { preset } = resolveEffectiveTeam(config, options.cwd, {
-        teamOverride,
-      });
-      const { role } = options;
-      const slot = Number(options.slotRaw ?? 0);
-      const isReviewer = role === "code-reviewer" || role === "plan-reviewer";
-      return (
-        memberSpec(preset, role, slot) ??
-        (isReviewer ? memberSpec(preset, role, 0) : undefined)
-      );
-    } catch {
-      return undefined;
-    }
-  }
-
-  private buildQuotaFallbackReviewerHint(options: {
-    cwd: string;
-    role: "plan-reviewer" | "code-reviewer";
-    failedSlotRaw?: string;
-    failedProvider?: string;
-    coordinatorMetadata?: Record<string, unknown>;
-    coordinatorProvider?: string | null;
-  }): string | undefined {
-    try {
-      const { config } = loadConfig();
-      const coordMeta = asMetadataRecord(options.coordinatorMetadata);
-      const savedDir = asMetadataRecord(
-        coordMeta[TEAM_DIRECTIVES_METADATA_KEY],
-      );
-      const teamOverride =
-        typeof savedDir.teamOverride === "string"
-          ? savedDir.teamOverride
-          : undefined;
-      const eff = resolveEffectiveTeam(config, options.cwd, { teamOverride });
-      const list =
-        options.role === "plan-reviewer"
-          ? eff.preset.planReviewers
-          : eff.preset.codeReviewers;
-      const failedSlotIdx = Number.parseInt(options.failedSlotRaw ?? "-1", 10);
-      const alternatives: Array<{ slot: number; model: string }> = [];
-      list.forEach((spec, idx) => {
-        if (idx === failedSlotIdx) return;
-        const model = spec.model?.trim();
-        if (!model || model === "auto") return;
-        const prov = model.split("/")[0] ?? "";
-        if (options.failedProvider && prov === options.failedProvider) return;
-        if (this.isProviderInCooldown(prov)) return;
-        alternatives.push({ slot: idx + 1, model });
-      });
-      if (alternatives.length === 0) return undefined;
-      const dispatchTool = formatPaseoToolName(
-        "paseo_team_dispatch",
-        options.coordinatorProvider,
-      );
-      const formatted = alternatives
-        .map((a) => `slot=${a.slot} · \`${a.model}\``)
-        .join(", ");
-      return `Tip: automatic failover did not take over; you can directly re-dispatch another roster reviewer via \`${dispatchTool}\` (${formatted}) without querying the roster again.`;
-    } catch {
-      return undefined;
-    }
-  }
-
-  private async tryHandoffSubagent(options: {
-    paseo: PaseoApi;
-    oldAgent: {
-      id: string;
-      workspaceId?: string | null;
-      cwd?: string;
-      provider: string;
-      model?: string | null;
-      title?: string | null;
-      metadata?: Record<string, unknown>;
-    };
-    subRole:
-      "developer" | "devops" | "expert" | "plan-reviewer" | "code-reviewer";
-    labels: Record<string, string>;
-    activeCoordId: string;
-    activeCoordSnap?: {
-      id: string;
-      provider?: string;
-      status?: string;
-      archivedAt?: string | null;
-      metadata?: Record<string, unknown>;
-    };
-    primary?: RoleModelSpecDto;
-    reason: "quota" | "overload" | "manual";
-    reasonDetail?: string;
-    failoverCfg: CoordinatorFailoverConfigDto;
-    usageResponse: unknown;
-    lang: UiLanguage;
-    allowOverMax?: boolean;
-  }): Promise<
-    | { ok: true; toAgentId: string; toModel: string }
-    | { ok: false; reason: string }
-  > {
-    const {
       paseo,
-      oldAgent,
-      subRole,
-      labels,
-      activeCoordId,
-      activeCoordSnap,
-      primary,
-      reason,
-      reasonDetail,
-      failoverCfg,
-      usageResponse,
-      lang,
-      allowOverMax = false,
-    } = options;
-    const agentId = oldAgent.id;
-    if (this.inFlightHandoffs.has(agentId)) {
-      return { ok: false, reason: "Subagent handoff already in progress." };
-    }
-    this.inFlightHandoffs.add(agentId);
-
-    try {
-      const oldMeta = asMetadataRecord(oldAgent.metadata);
-      const currentCount =
-        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number"
-          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
-          : 0;
-      const maxHandoffs = failoverCfg.maxHandoffs ?? DEFAULT_MAX_HANDOFFS;
-      if (!allowOverMax && currentCount >= maxHandoffs) {
-        return {
-          ok: false,
-          reason: `Reached max automatic switches (${maxHandoffs}) for ${subRole}.`,
-        };
-      }
-
-      const cwd = oldAgent.cwd;
-      if (!cwd) {
-        return { ok: false, reason: "Subagent cwd is unavailable." };
-      }
-      const { providers } = await readProviderCatalog(paseo, cwd);
-
-      let selectedSpec: BaseRoleModelSpecDto | null = null;
-      for (const candidate of primary?.fallbacks ?? []) {
-        const candProvider = candidate.model.split("/")[0] ?? "";
-        if (!candProvider || candProvider === oldAgent.provider) continue;
-        const cat = providers.find(
-          (p) => p.provider === candProvider && p.ready,
-        );
-        if (!cat) continue;
-        const check = isFallbackProviderEligible({
-          providerId: candProvider,
-          usageResponse,
-          cooldownUntilMs: this.providerCooldownUntil.get(candProvider),
-          nowMs: this.now(),
-        });
-        if (!check.eligible) continue;
-        selectedSpec = candidate;
-        break;
-      }
-
-      if (!selectedSpec) {
-        return {
-          ok: false,
-          reason:
-            lang === "zh"
-              ? `角色 ${subRole} 暂无可用的跨 Provider 备用模型。`
-              : `No eligible cross-provider backup model for ${subRole}.`,
-        };
-      }
-
-      this.clearWaitTimer(agentId, false);
-      const handle = paseo.agents.ref(agentId);
-      // wholeTurns pulls the latest turn back to its user prompt even after 30+ tool calls.
-      const page = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 30, wholeTurns: true })
-        .catch(() => null)) as TimelinePageLike | null;
-      const originalPrompt = extractLatestUserPrompt(
-        page,
-        oldAgent.title ?? subRole,
-      );
-      const lastSummary = extractLatestAssistantSummary(
-        page,
-        MAX_SUBAGENT_SUMMARY_CHARS,
-      );
-      // A one-line quota/overload notice is the error that triggered this handoff, not progress.
-      const partialProgress =
-        !lastSummary.includes("\n") &&
-        (isQuotaFailureMessage(lastSummary) ||
-          isOverloadFailureMessage(lastSummary))
-          ? ""
-          : lastSummary;
-      const scopeLabel = readTeamScopeLabel(labels, oldMeta) ?? undefined;
-      const fromModel = formatModelLabel(oldAgent);
-      const launch = resolveCoordinatorLaunchConfig({
-        spec: selectedSpec,
-        catalog: providers,
-        role: subRole,
-      });
-
-      const subPrompt = buildSubagentHandoffPrompt({
-        role: subRole,
-        fromAgentId: agentId,
-        fromModel,
-        reason,
-        reasonDetail: reasonDetail
-          ? truncateClean(reasonDetail, 180)
-          : undefined,
-        originalPrompt: withMemberFocus(
-          originalPrompt,
-          primary?.focus,
-          subRole,
-        ),
-        ...(partialProgress ? { partialProgress } : {}),
-        ...(scopeLabel ? { scopeLabel } : {}),
-      });
-
-      const handoffGroupId =
-        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
-        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          : agentId;
-
-      const preservedLabels: Record<string, string> = {
-        "paseo.parent-agent-id": activeCoordId,
-        [TEAM_ROLE_LABEL_KEY]: subRole,
-      };
-      if (labels["paseo.parent-server-id"]) {
-        preservedLabels["paseo.parent-server-id"] =
-          labels["paseo.parent-server-id"];
-      }
-      if (labels[TEAM_SLOT_LABEL_KEY]) {
-        preservedLabels[TEAM_SLOT_LABEL_KEY] = labels[TEAM_SLOT_LABEL_KEY];
-      }
-      if (scopeLabel) preservedLabels[TEAM_SCOPE_LABEL_KEY] = scopeLabel;
-      const groupLabel = readTeamGroupId(labels, oldMeta);
-      if (groupLabel) {
-        preservedLabels[TEAM_GROUP_LABEL_KEY] = groupLabel;
-      }
-
-      const createPayload = {
-        config: launch,
-        parent: activeCoordId,
-        title: oldAgent.title?.trim() || subRole,
-        prompt: subPrompt,
-        labels: preservedLabels,
-        metadata: {
-          [TEAM_SUBAGENT_METADATA_KEY]: true,
-          [TEAM_DISPATCHED_METADATA_KEY]: true,
-          ...(oldMeta[TEAM_DIRECTIVES_METADATA_KEY]
-            ? {
-                [TEAM_DIRECTIVES_METADATA_KEY]:
-                  oldMeta[TEAM_DIRECTIVES_METADATA_KEY],
-              }
-            : {}),
-          [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-          [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
-          [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
-          [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
-        } as unknown as Record<string, never>,
-      };
-
-      const createdHandle =
-        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
-          ? await paseo.workspaces
-              .ref(oldAgent.workspaceId)
-              .agents.create(createPayload)
-          : await paseo.agents.create({
-              ...createPayload,
-              cwd,
-            });
-
-      const newSubId = createdHandle.id;
-      this.handedOffTo.set(agentId, newSubId);
-      // Consume old subagent's bridge entry so its quota error is never forwarded.
-      this.pendingBridgeChildren.delete(agentId);
-
-      // Keep old subagent visible in place (NEVER archive!), stamp metadata + card.
-      if (typeof handle.setMetadata === "function") {
-        await handle
-          .setMetadata({
-            [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-            [TEAM_HANDOFF_TO_METADATA_KEY]: newSubId,
-            [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
-          })
-          .catch(() => {});
-      }
-
-      const nowIso = new Date(this.now()).toISOString();
-      const cardData: CoordinatorHandoffTimelineDataDto = {
-        direction: "from",
-        role: subRole,
-        fromAgentId: agentId,
-        toAgentId: newSubId,
-        fromModel,
-        toModel: launch.provider,
-        reason,
-        ...(reasonDetail
-          ? { reasonDetail: truncateClean(reasonDetail, 160) }
-          : {}),
-        preservedSubagents: [],
-        handoffCount: currentCount + 1,
-        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
-        at: nowIso,
-      };
-      if (typeof handle.timeline?.append === "function") {
-        await handle.timeline
-          .append({
-            type: "plugin",
-            id: `paseo-team-sub-handoff-${agentId}-${newSubId}`,
-            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
-            version: 1,
-            data: cardData,
-          })
-          .catch(() => {});
-      }
-
-      this.setRecoveryState(agentId, {
-        agentId,
-        role: subRole,
-        phase: "handed_off",
-        strategy: failoverCfg.strategy,
-        reason: reasonDetail ?? reason,
-        targetAgentId: newSubId,
-        targetModel: launch.provider,
-        handoffCount: currentCount + 1,
-        updatedAt: nowIso,
-      });
-
-      // Notify active coordinator ONLY when its provider is healthy (not in same-provider cooldown)
-      // so we don't pointlessly wake an already-exhausted same-provider coordinator.
-      if (
-        activeCoordSnap &&
-        !activeCoordSnap.archivedAt &&
-        activeCoordSnap.status !== "closed" &&
-        !this.isProviderInCooldown(activeCoordSnap.provider)
-      ) {
-        const notice = buildCoordinatorSubagentSwappedNotice({
-          role: subRole,
-          oldAgentId: agentId,
-          newAgentId: newSubId,
-          oldModel: fromModel,
-          newModel: launch.provider,
-          ...(scopeLabel ? { scopeLabel } : {}),
-          coordinatorProvider: activeCoordSnap.provider,
-        });
-        await this.notifyCoordinator(
-          paseo,
-          activeCoordId,
-          agentId,
-          notice,
-          `paseo-team:swapped:${agentId}:${newSubId}`,
-          activeCoordSnap.provider,
-        ).catch(() => {});
-      }
-
-      return { ok: true, toAgentId: newSubId, toModel: launch.provider };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("[paseo-team] subagent handoff failed:", err);
-      return { ok: false, reason: msg };
-    } finally {
-      this.inFlightHandoffs.delete(agentId);
-    }
-  }
-
-  /**
-   * Public RPC entrypoint for manual coordinator handoff (`/paseo-team handoff` or UI button).
-   */
-  async manualHandoff(
-    paseo: PaseoApi,
-    input: {
-      agentId: string;
-      targetModel?: string;
-      language?: UiLanguage;
-    },
-  ): Promise<{
-    fromAgentId: string;
-    toAgentId: string;
-    toModel: string;
-    preservedSubagentCount: number;
-    message: string;
-  }> {
-    const snap = (
-      await paseo.agents
-        .ref(input.agentId)
-        .refresh()
-        .catch(() => null)
-    )?.agent as
-      | {
-          parentAgentId?: string | null;
-          labels?: Record<string, string> | null;
-          metadata?: Record<string, unknown> | null;
-        }
-      | undefined;
-    const treeKey = await this.resolveTreeKey(
-      {
-        id: input.agentId,
-        parentAgentId: extractParentAgentId(snap),
-        labels: snap?.labels ?? null,
-        metadata: snap?.metadata ?? null,
-      },
+      treeKey,
+    });
+    if (compactResult.handled) return;
+    await this.quotaFailover.handleCoordinatorTurnLocked({
+      agent,
+      handle,
+      snapshot,
+      outcome,
+      turnId,
+      tailPage: compactResult.tailPage,
       paseo,
-    );
-    return this.withTreeLock(treeKey, async () => {
-      const failoverCfg = this.readFailoverConfig();
-      const usageResponse = await this.safeListUsage(paseo);
-      const result = await this.tryHandoffCoordinator({
-        paseo,
-        agentId: input.agentId,
-        reason: "manual",
-        targetModelOverride: input.targetModel,
-        failoverCfg,
-        usageResponse,
-        lang: input.language,
-        allowOverMax: true,
-      });
-      if (!result.ok) {
-        throw new Error(result.reason);
-      }
-      const zh = (input.language ?? result.lang) === "zh";
-      return {
-        fromAgentId: input.agentId,
-        toAgentId: result.toAgentId,
-        toModel: result.toModel,
-        preservedSubagentCount: result.preservedSubagentCount,
-        message: zh
-          ? `主控已切换至 ${result.toModel}，保留 ${result.preservedSubagentCount} 个原有子会话。`
-          : `Coordinator switched to ${result.toModel} (${result.preservedSubagentCount} subagent(s) preserved).`,
-      };
+      treeKey,
     });
   }
 
-  /**
-   * Public RPC entrypoint for "Start Fresh Coordinator" (换新主控):
-   * Step 1 asks the current coordinator (still in hot cache) to write a
-   * lossless handoff checklist without editing files or dispatching subagents.
-   * Step 2 completes automatically on `agent.turn.after` once that checklist
-   * finishes, creating a clean sibling coordinator with the same model/mode
-   * and handing over the verbatim checklist & live subagents.
-   */
-  async startFreshCoordinatorRelay(
+  manualHandoff(
     paseo: PaseoApi,
-    input: {
-      agentId: string;
-      targetModel?: string;
-      targetModeId?: string;
-      targetThinkingOptionId?: string;
-      language?: UiLanguage;
-    },
-  ): Promise<{
-    fromAgentId: string;
-    status: "started";
-    message: string;
-  }> {
-    const handle = paseo.agents.ref(input.agentId);
-    const snap = (await handle.refresh().catch(() => null))?.agent as
-      | {
-          id?: string;
-          workspaceId?: string | null;
-          parentAgentId?: string | null;
-          title?: string | null;
-          status?: string;
-          archivedAt?: string | null;
-          background?: boolean;
-          labels?: Record<string, string> | null;
-          metadata?: Record<string, unknown> | null;
-          capabilities?: { supportsSessionPersistence?: boolean };
-          persistence?: {
-            sessionId?: string | null;
-            nativeHandle?: string | null;
-          };
-        }
-      | undefined;
-
-    const lang =
-      input.language ?? detectPromptLanguage(snap?.title ?? "", "en");
-    const zh = lang === "zh";
-
-    if (!snap || snap.archivedAt || snap.background) {
-      throw new Error(
-        zh
-          ? "当前主控会话不存在或已归档，无法换新主控。"
-          : "Coordinator session is unavailable or archived.",
-      );
-    }
-    const meta = asMetadataRecord(snap.metadata);
-    if (
-      extractParentAgentId(snap) ||
-      meta[TEAM_SUBAGENT_METADATA_KEY] === true
-    ) {
-      throw new Error(
-        zh
-          ? "仅支持在团队主控会话中触发「换新主控」。"
-          : "Fresh coordinator relay can only be started from a team coordinator chat.",
-      );
-    }
-    if (this.isHandedOff(input.agentId, meta)) {
-      throw new Error(
-        zh
-          ? "当前主控已完成交接，请直接前往新主控会话继续。"
-          : "This coordinator has already handed off; continue in the new coordinator chat.",
-      );
-    }
-    if (snap.status === "closed" && !isResumableClosedAgent(snap)) {
-      throw new Error(
-        zh
-          ? "当前主控会话已关闭且不可恢复，无法生成交接清单。"
-          : "Coordinator session is closed and cannot be resumed to generate a handoff checklist.",
-      );
-    }
-
-    const treeKey = await this.resolveTreeKey(
-      {
-        id: input.agentId,
-        parentAgentId: null,
-        labels: snap.labels ?? null,
-        metadata: meta,
-      },
-      paseo,
-    );
-
-    return this.withTreeLock(treeKey, async () => {
-      if (
-        this.isFreshRelayPending(input.agentId) ||
-        this.outbox
-          .listPendingDeliveries()
-          .some(
-            (rec) =>
-              rec.freshRelay && rec.targetCoordinatorId === input.agentId,
-          ) ||
-        this.inFlightHandoffs.has(input.agentId)
-      ) {
-        throw new Error(
-          zh
-            ? "正在为当前主控生成交接清单，请稍候片刻。"
-            : "A fresh coordinator handoff is already in progress for this chat.",
-        );
-      }
-
-      const marker = FRESH_COORDINATOR_CHECKLIST_MARKER;
-      const checklistPrompt = buildFreshCoordinatorChecklistRequestPrompt();
-
-      const targetModel = input.targetModel?.trim() || undefined;
-      const targetModeId = input.targetModeId?.trim() || undefined;
-      const targetThinkingOptionId =
-        input.targetThinkingOptionId?.trim() || undefined;
-
-      const freshRelay = {
-        lang,
-        marker,
-        ...(targetModel ? { targetModel } : {}),
-        ...(targetModeId ? { targetModeId } : {}),
-        ...(targetThinkingOptionId ? { targetThinkingOptionId } : {}),
-      };
-      const messageId = `paseo-team:fresh-relay:${input.agentId}:${this.now()}`;
-      const live = (await handle.refresh())?.agent;
-      if (
-        !live ||
-        live.archivedAt ||
-        this.isHandedOff(input.agentId, live.metadata)
-      )
-        throw new Error(
-          zh ? "原主控已不可用。" : "Coordinator no longer available.",
-        );
-      if (hasActiveTurn(live)) {
-        this.outbox.upsertPendingDelivery({
-          deliveryId: messageId,
-          messageId,
-          targetCoordinatorId: input.agentId,
-          treeKey,
-          prompt: checklistPrompt,
-          freshRelay,
-          attempts: 0,
-          createdAt: new Date(this.now()).toISOString(),
-        });
-      } else {
-        await handle.send(checklistPrompt, { messageId });
-        this.pendingFreshRelays.set(input.agentId, freshRelay);
-      }
-      this.emitStateChange();
-
-      return {
-        fromAgentId: input.agentId,
-        status: "started" as const,
-        message: zh
-          ? "已请求原主控整理完整交接清单，完成后会自动创建新主控会话接手。"
-          : "Requested a full handoff checklist from the current coordinator; a fresh coordinator will start automatically once ready.",
-      };
-    });
+    input: Parameters<QuotaFailoverController["manualHandoff"]>[1],
+  ): ReturnType<QuotaFailoverController["manualHandoff"]> {
+    return this.quotaFailover.manualHandoff(paseo, input);
   }
 
-  private async maybeCompleteFreshCoordinatorRelayLocked(
-    agent: PluginHookAgent,
-    outcome: PluginTurnOutcome,
+  startFreshCoordinatorRelay(
     paseo: PaseoApi,
-    treeKey: string,
-  ): Promise<boolean> {
-    const pending = this.pendingFreshRelays.get(agent.id);
-    if (!pending) return false;
-
-    const handle = paseo.agents.ref(agent.id);
-    const tailPage = (await handle.timeline
-      ?.refetch?.({ direction: "tail", limit: 16 })
-      .catch(() => null)) as TimelinePageLike | null;
-    const { matched, reply, hasItemsAfterMarker } = extractFreshChecklistReply(
-      tailPage,
-      pending.marker,
-    );
-
-    // If our queued checklist prompt has not executed yet (this turn belonged
-    // to an earlier in-flight turn), keep waiting for the checklist turn.
-    if (!matched) {
-      return false;
-    }
-
-    // In Paseo, as soon as an earlier turn ends, the queued checklist
-    // `user_message` can already be appended at the tail of the timeline while
-    // the checklist turn itself has only just started (zero items after the
-    // marker and agent status is still running/initializing). Keep waiting!
-    if (!reply && !hasItemsAfterMarker) {
-      const liveSnap = (await handle.refresh().catch(() => null))?.agent as
-        { status?: string } | undefined;
-      if (
-        liveSnap?.status === "running" ||
-        liveSnap?.status === "initializing" ||
-        outcome.kind === "completed"
-      ) {
-        return false;
-      }
-    }
-
-    // Consume pending marker now that the checklist turn has ended.
-    this.pendingFreshRelays.delete(agent.id);
-    this.emitStateChange();
-
-    if (outcome.kind !== "completed") {
-      // If failed (e.g. quota limit), allow normal failover handling to run.
-      return outcome.kind === "canceled";
-    }
-
-    const checklist = redactSensitiveText(reply.trim());
-    if (!checklist) {
-      console.warn(
-        `[paseo-team] fresh coordinator relay on ${agent.id} produced empty checklist; skipping creation.`,
-      );
-      return true;
-    }
-
-    if (this.inFlightHandoffs.has(agent.id)) return true;
-    this.inFlightHandoffs.add(agent.id);
-    try {
-      const oldAgent = (await handle.refresh().catch(() => null))?.agent as
-        | {
-            id: string;
-            workspaceId?: string | null;
-            cwd: string;
-            provider: string;
-            model?: string | null;
-            currentModeId?: string | null;
-            thinkingOptionId?: string | null;
-            title?: string | null;
-            status?: string;
-            archivedAt?: string | null;
-            metadata?: Record<string, unknown>;
-          }
-        | undefined;
-      if (!oldAgent || oldAgent.archivedAt) return true;
-      const oldMeta = asMetadataRecord(oldAgent.metadata);
-      if (this.isHandedOff(agent.id, oldMeta)) return true;
-
-      const lang = pending.lang;
-      const currentCount =
-        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number" &&
-        Number.isFinite(oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
-          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
-          : 0;
-      const handoffGroupId =
-        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
-        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          : agent.id;
-
-      // Preserve existing/running subagents across the handoff lineage.
-      const liveMap = await fetchLiveAgentMap(paseo);
-      const subagentRecords = this.collectPreservedSubagents(
-        liveMap,
-        agent.id,
-        handoffGroupId,
-      );
-
-      const preservedSubagents: HandoffSubagentBrief[] = [];
-      const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
-        [];
-      const inFlightSubagentIds: string[] = [];
-
-      for (const sub of subagentRecords) {
-        const role =
-          inferTeamRole({ labels: sub.labels, title: sub.title }) ?? "subagent";
-        const isInFlight =
-          sub.status === "running" ||
-          sub.status === "initializing" ||
-          sub.status === "awaiting_permission";
-        if (isInFlight) inFlightSubagentIds.push(sub.id);
-        const badge = sub.model ? `${sub.provider}/${sub.model}` : sub.provider;
-        const scopeLabel =
-          sub.scopeLabel ||
-          sub.labels[TEAM_SCOPE_LABEL_KEY]?.trim() ||
-          undefined;
-        preservedSubagents.push({
-          agentId: sub.id,
-          ...(sub.workspaceId && sub.workspaceId !== oldAgent.workspaceId
-            ? { workspaceId: sub.workspaceId }
-            : {}),
-          role,
-          modelBadge: badge,
-          status: sub.status,
-          title: sub.title || role,
-          ...(scopeLabel ? { scopeLabel } : {}),
-        });
-        preservedSummaryCards.push({
-          agentId: sub.id,
-          role,
-          status: sub.status,
-          title: sub.title || role,
-        });
-      }
-
-      const fromModel = formatModelLabel(oldAgent);
-      const requestedModel = pending.targetModel?.trim() || fromModel;
-      const isSameModel = requestedModel === fromModel;
-      const targetProviderId =
-        requestedModel.split("/")[0]?.trim() || oldAgent.provider;
-      const isSameProvider = targetProviderId === oldAgent.provider;
-
-      let launchProvider = fromModel;
-      let launchModeId: string | undefined =
-        oldAgent.currentModeId ?? undefined;
-      let launchThinkingId: string | undefined =
-        oldAgent.thinkingOptionId ?? undefined;
-
-      if (
-        !isSameModel ||
-        pending.targetModeId ||
-        pending.targetThinkingOptionId
-      ) {
-        const { providers } = await readProviderCatalog(paseo).catch(() => ({
-          providers: [],
-        }));
-        const resolved = resolveCoordinatorLaunchConfig({
-          spec: {
-            model: requestedModel,
-            ...(pending.targetModeId
-              ? { mode: pending.targetModeId }
-              : isSameProvider && oldAgent.currentModeId
-                ? { mode: oldAgent.currentModeId }
-                : {}),
-            ...(pending.targetThinkingOptionId
-              ? { thinking: pending.targetThinkingOptionId }
-              : isSameModel && oldAgent.thinkingOptionId
-                ? { thinking: oldAgent.thinkingOptionId }
-                : {}),
-          },
-          catalog: providers,
-          inheritUnattended:
-            !pending.targetModeId &&
-            UNATTENDED_MODE_IDS.has(oldAgent.currentModeId ?? ""),
-        });
-        launchProvider = resolved.provider;
-        launchModeId = resolved.modeId;
-        launchThinkingId = resolved.thinkingOptionId;
-      }
-
-      const newTitle = buildFreshCoordinatorTitle(
-        oldAgent.title,
-        currentCount + 1,
-        lang,
-      );
-      const newMetadata: Record<string, unknown> = {
-        [TEAM_ENABLED_METADATA_KEY]: true,
-        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-        [TEAM_HANDOFF_FROM_METADATA_KEY]: agent.id,
-        [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
-        [TEAM_HANDOFF_REASON_METADATA_KEY]: "fresh",
-        ...(inFlightSubagentIds.length > 0
-          ? { "paseo-team.pendingBridgeIds": inFlightSubagentIds }
-          : {}),
-      };
-      if (oldMeta[TEAM_DIRECTIVES_METADATA_KEY] !== undefined) {
-        newMetadata[TEAM_DIRECTIVES_METADATA_KEY] =
-          oldMeta[TEAM_DIRECTIVES_METADATA_KEY];
-      }
-
-      const createPayload = {
-        config: {
-          provider: launchProvider,
-          ...(launchModeId ? { modeId: launchModeId } : {}),
-          ...(launchThinkingId ? { thinkingOptionId: launchThinkingId } : {}),
-        },
-        title: newTitle,
-        metadata: newMetadata as Record<string, never>,
-      };
-
-      const createdHandle =
-        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
-          ? await paseo.workspaces
-              .ref(oldAgent.workspaceId)
-              .agents.create(createPayload)
-          : await paseo.agents.create({
-              ...createPayload,
-              cwd: oldAgent.cwd,
-            });
-
-      const newAgentId = createdHandle.id;
-      const retirement = {
-        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-        [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
-        [TEAM_HANDOFF_REASON_METADATA_KEY]: "fresh",
-      };
-      try {
-        await handle.setMetadata(retirement);
-      } catch (error) {
-        const previous = (await handle.refresh().catch(() => null))?.agent;
-        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] !== newAgentId) {
-          if (previous) await createdHandle.archive();
-          throw error;
-        }
-      }
-
-      this.handedOffTo.set(agent.id, newAgentId);
-      for (const childId of inFlightSubagentIds) {
-        this.pendingBridgeChildren.set(childId, handoffGroupId);
-      }
-
-      const nowIso = new Date(this.now()).toISOString();
-      const baseCard = {
-        fromAgentId: agent.id,
-        toAgentId: newAgentId,
-        fromModel,
-        toModel: launchProvider,
-        reason: "fresh" as const,
-        preservedSubagents: preservedSummaryCards,
-        handoffCount: currentCount + 1,
-        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
-        at: nowIso,
-      };
-
-      if (typeof handle.timeline?.append === "function") {
-        await handle.timeline
-          .append({
-            type: "plugin",
-            id: `paseo-team-fresh-relay-from-${agent.id}-${newAgentId}`,
-            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
-            version: 1,
-            data: { ...baseCard, direction: "from" },
-          })
-          .catch(() => {});
-      }
-      if (typeof createdHandle.timeline?.append === "function") {
-        await createdHandle.timeline
-          .append({
-            type: "plugin",
-            id: `paseo-team-fresh-relay-to-${agent.id}-${newAgentId}`,
-            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
-            version: 1,
-            data: { ...baseCard, direction: "to" },
-          })
-          .catch(() => {});
-      }
-
-      const takeoverPrompt = buildFreshCoordinatorTakeoverPrompt({
-        fromAgentId: agent.id,
-        modelLabel: fromModel,
-        checklist,
-        preservedSubagents,
-        inFlightSubagentIds,
-        targetProvider: targetProviderId,
-      });
-      await createdHandle.send(takeoverPrompt);
-      this.emitStateChange();
-      return true;
-    } catch (err) {
-      console.error(
-        `[paseo-team] fresh coordinator relay completion failed (${treeKey}):`,
-        err,
-      );
-      return true;
-    } finally {
-      this.inFlightHandoffs.delete(agent.id);
-    }
+    input: Parameters<FreshCoordinatorRelayController["start"]>[1],
+  ): ReturnType<FreshCoordinatorRelayController["start"]> {
+    return this.freshRelay.start(paseo, input);
   }
 
-  /**
-   * Public RPC entrypoint for user intervention on a waiting/exhausted coordinator.
-   */
-  async controlRecovery(
+  controlRecovery(
     paseo: PaseoApi,
-    input: {
-      agentId: string;
-      action: "cancel" | "resume_now" | "handoff_now";
-      language?: UiLanguage;
-    },
-  ): Promise<{ ok: boolean; newAgentId?: string; message: string }> {
-    const zh = input.language === "zh";
-    if (input.action === "cancel") {
-      this.clearWaitTimer(input.agentId, true);
-      return {
-        ok: true,
-        message: zh
-          ? "已取消等待重置，不会自动发送继续消息。"
-          : "Cancelled quota reset wait.",
-      };
-    }
-
-    if (input.action === "handoff_now") {
-      this.clearWaitTimer(input.agentId, true);
-      const snap = (
-        await paseo.agents
-          .ref(input.agentId)
-          .refresh()
-          .catch(() => null)
-      )?.agent as
-        | {
-            id: string;
-            workspaceId?: string | null;
-            parentAgentId?: string | null;
-            cwd?: string;
-            provider: string;
-            model?: string | null;
-            title?: string | null;
-            labels?: Record<string, string>;
-            metadata?: Record<string, unknown>;
-          }
-        | undefined;
-      const snapParentId = extractParentAgentId(snap);
-      if (snap && snapParentId) {
-        const treeKey = await this.resolveTreeKey(
-          {
-            id: snap.id,
-            parentAgentId: snapParentId,
-            labels: snap.labels,
-            metadata: snap.metadata,
-          },
-          paseo,
-        );
-        return this.withTreeLock(treeKey, async () => {
-          const labels = snap.labels ?? {};
-          const subRole = inferTeamRole({ labels, title: snap.title });
-          if (!subRole) {
-            throw new Error(
-              zh
-                ? "无法识别该子会话的角色。"
-                : "Could not determine subagent role for handoff.",
-            );
-          }
-          const failoverCfg = this.readFailoverConfig();
-          const usageResponse = await this.safeListUsage(paseo);
-          const liveMap = await fetchLiveAgentMap(paseo);
-          if (isSeparateTree(liveMap, snap.id)) {
-            throw new Error(
-              zh
-                ? "该会话不是此团队的子代理。"
-                : "This session is not a subagent of this team.",
-            );
-          }
-          const activeCoordId =
-            (await this.resolveActiveCoordinatorTarget(
-              paseo,
-              snapParentId,
-              liveMap,
-            )) ?? snapParentId;
-          const activeCoordSnap = (
-            await paseo.agents
-              .ref(activeCoordId)
-              .refresh()
-              .catch(() => null)
-          )?.agent as
-            | {
-                id: string;
-                provider?: string;
-                status?: string;
-                archivedAt?: string | null;
-                metadata?: Record<string, unknown>;
-              }
-            | undefined;
-          const primary = this.resolveSubagentSpec({
-            cwd: snap.cwd ?? "",
-            memberMetadata: snap.metadata,
-            role: subRole,
-            slotRaw: labels[TEAM_SLOT_LABEL_KEY],
-            coordinatorMetadata: activeCoordSnap?.metadata,
-          });
-          const swapped = await this.tryHandoffSubagent({
-            paseo,
-            oldAgent: snap,
-            subRole,
-            labels,
-            activeCoordId,
-            activeCoordSnap,
-            primary,
-            reason: "manual",
-            failoverCfg,
-            usageResponse,
-            lang: input.language ?? (zh ? "zh" : "en"),
-            allowOverMax: true,
-          });
-          if (!swapped.ok) {
-            throw new Error(swapped.reason);
-          }
-          return {
-            ok: true,
-            newAgentId: swapped.toAgentId,
-            message: zh
-              ? `子会话已切换至备用模型 ${swapped.toModel}。`
-              : `Subagent switched to backup model ${swapped.toModel}.`,
-          };
-        });
-      }
-      const res = await this.manualHandoff(paseo, {
-        agentId: input.agentId,
-        language: input.language,
-      });
-      return {
-        ok: true,
-        newAgentId: res.toAgentId,
-        message: res.message,
-      };
-    }
-
-    // resume_now
-    const handle = paseo.agents.ref(input.agentId);
-    const snapshot = (await handle.refresh())?.agent;
-    const successor = this.getHandedOffTarget(
-      input.agentId,
-      snapshot?.metadata,
-    );
-    if (successor) {
-      return {
-        ok: false,
-        message: zh
-          ? `此会话已交接给 ${successor}。`
-          : `This session has handed off to ${successor}.`,
-      };
-    }
-    const wait = this.waitStates.get(input.agentId);
-    const prompt = wait?.continuePrompt || DEFAULT_CONTINUE_PROMPT;
-    this.clearWaitTimer(input.agentId, true);
-    await handle.send(prompt);
-    return {
-      ok: true,
-      message: zh
-        ? "已立即向原主控发送继续指令。"
-        : "Sent continuation prompt to coordinator.",
-    };
-  }
-
-  private async tryHandoffCoordinator(options: {
-    paseo: PaseoApi;
-    agentId: string;
-    reason: "quota" | "overload" | "manual";
-    reasonDetail?: string;
-    targetModelOverride?: string;
-    failoverCfg: CoordinatorFailoverConfigDto;
-    usageResponse: unknown;
-    lang?: UiLanguage;
-    allowOverMax?: boolean;
-  }): Promise<
-    | {
-        ok: true;
-        toAgentId: string;
-        toModel: string;
-        preservedSubagentCount: number;
-        lang: UiLanguage;
-      }
-    | { ok: false; reason: string }
-  > {
-    const {
-      paseo,
-      agentId,
-      reason,
-      reasonDetail,
-      targetModelOverride,
-      failoverCfg,
-      usageResponse,
-      allowOverMax = false,
-    } = options;
-
-    if (this.inFlightHandoffs.has(agentId)) {
-      return {
-        ok: false,
-        reason: "Handoff already in progress for this coordinator.",
-      };
-    }
-    this.inFlightHandoffs.add(agentId);
-
-    try {
-      const handle = paseo.agents.ref(agentId);
-      const refreshed = await handle.refresh().catch(() => null);
-      const oldAgent = refreshed?.agent as
-        | {
-            id: string;
-            workspaceId?: string | null;
-            parentAgentId?: string | null;
-            cwd?: string;
-            provider: string;
-            model?: string | null;
-            title?: string | null;
-            status?: string;
-            archivedAt?: string | null;
-            labels?: Record<string, string> | null;
-            metadata?: Record<string, unknown>;
-            currentModeId?: string | null;
-          }
-        | undefined;
-      if (!oldAgent || !oldAgent.cwd) {
-        return {
-          ok: false,
-          reason: "Coordinator session could not be loaded.",
-        };
-      }
-      if (extractParentAgentId(oldAgent)) {
-        return {
-          ok: false,
-          reason:
-            "Only the top-level coordinator can be handed off; subagents stay intact.",
-        };
-      }
-      if (this.isHandedOff(agentId, oldAgent.metadata)) {
-        return {
-          ok: false,
-          reason:
-            "This coordinator has already handed off to a backup session.",
-        };
-      }
-
-      const oldMeta = asMetadataRecord(oldAgent.metadata);
-      const currentCount =
-        typeof oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] === "number"
-          ? (oldMeta[TEAM_HANDOFF_COUNT_METADATA_KEY] as number)
-          : 0;
-      const maxHandoffs = failoverCfg.maxHandoffs ?? DEFAULT_MAX_HANDOFFS;
-      if (!allowOverMax && currentCount >= maxHandoffs) {
-        return {
-          ok: false,
-          reason: `Reached max automatic handoffs (${maxHandoffs}) for this task.`,
-        };
-      }
-
-      const lang =
-        options.lang ?? detectPromptLanguage(oldAgent.title ?? "", "en");
-      const { providers } = await readProviderCatalog(paseo, oldAgent.cwd);
-
-      // Select eligible cross-provider fallback candidate
-      let selectedSpec: RoleModelSpecDto | null = null;
-      if (targetModelOverride?.trim()) {
-        const trimmed = targetModelOverride.trim();
-        const prov = trimmed.split("/")[0] ?? trimmed;
-        const cat = providers.find((p) => p.provider === prov && p.ready);
-        if (!cat) {
-          return {
-            ok: false,
-            reason:
-              lang === "zh"
-                ? `目标模型提供商「${prov}」当前不可用。`
-                : `Target provider "${prov}" is not ready.`,
-          };
-        }
-        selectedSpec = { model: trimmed };
-      } else {
-        for (const candidate of failoverCfg.fallbacks) {
-          const candProvider = candidate.model.split("/")[0] ?? "";
-          if (!candProvider || candProvider === oldAgent.provider) continue;
-          const cat = providers.find(
-            (p) => p.provider === candProvider && p.ready,
-          );
-          if (!cat) continue;
-          const check = isFallbackProviderEligible({
-            providerId: candProvider,
-            usageResponse,
-            cooldownUntilMs: this.providerCooldownUntil.get(candProvider),
-            nowMs: this.now(),
-          });
-          if (!check.eligible) continue;
-          selectedSpec = candidate;
-          break;
-        }
-      }
-
-      if (!selectedSpec) {
-        return {
-          ok: false,
-          reason:
-            lang === "zh"
-              ? "没有可用的跨 Provider 备用主控模型（请在「团队 → 配置」添加，或备用模型均在冷却/限额中）。"
-              : "No eligible cross-provider backup coordinator model available.",
-        };
-      }
-
-      this.clearWaitTimer(agentId, false);
-      this.setRecoveryState(agentId, {
-        agentId,
-        role: "coordinator",
-        phase: "handing_off",
-        strategy: failoverCfg.strategy,
-        reason: reasonDetail ?? reason,
-        targetModel: selectedSpec.model,
-        handoffCount: currentCount + 1,
-        updatedAt: new Date(this.now()).toISOString(),
-      });
-
-      // Collect existing subagents across the entire handoff lineage (DO NOT recreate them!)
-      const liveMap = await fetchLiveAgentMap(paseo);
-      const handoffGroupId =
-        typeof oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] === "string" &&
-        (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          ? (oldMeta[TEAM_HANDOFF_GROUP_METADATA_KEY] as string).trim()
-          : agentId;
-
-      const subagentRecords = this.collectPreservedSubagents(
-        liveMap,
-        agentId,
-        handoffGroupId,
-      );
-
-      const preservedSubagents: HandoffSubagentBrief[] = [];
-      const preservedSummaryCards: CoordinatorHandoffTimelineDataDto["preservedSubagents"] =
-        [];
-      const inFlightSubagentIds: string[] = [];
-
-      for (const sub of subagentRecords) {
-        const role =
-          inferTeamRole({ labels: sub.labels, title: sub.title }) ?? "subagent";
-        const isInFlight =
-          sub.status === "running" ||
-          sub.status === "initializing" ||
-          sub.status === "awaiting_permission";
-        if (isInFlight) {
-          inFlightSubagentIds.push(sub.id);
-        }
-        let lastSummary: string | undefined;
-        if (!isInFlight) {
-          const subPage = (await paseo.agents
-            .ref(sub.id)
-            .timeline?.refetch?.({
-              direction: "tail",
-              limit: 6,
-              wholeTurns: true,
-            })
-            .catch(() => null)) as TimelinePageLike | null;
-          const extracted = extractLatestAssistantSummary(
-            subPage,
-            MAX_SUBAGENT_SUMMARY_CHARS,
-          );
-          if (extracted) lastSummary = extracted;
-        }
-        const badge = sub.model ? `${sub.provider}/${sub.model}` : sub.provider;
-        const scopeLabel =
-          sub.scopeLabel ||
-          sub.labels[TEAM_SCOPE_LABEL_KEY]?.trim() ||
-          undefined;
-        preservedSubagents.push({
-          agentId: sub.id,
-          ...(sub.workspaceId && sub.workspaceId !== oldAgent.workspaceId
-            ? { workspaceId: sub.workspaceId }
-            : {}),
-          role,
-          modelBadge: badge,
-          status: sub.status,
-          title: sub.title || role,
-          ...(scopeLabel ? { scopeLabel } : {}),
-          ...(lastSummary ? { lastSummary } : {}),
-        });
-        preservedSummaryCards.push({
-          agentId: sub.id,
-          role,
-          status: sub.status,
-          title: sub.title || role,
-        });
-      }
-
-      // Extract bounded, redacted transcript from previous coordinator
-      const coordPage = (await handle.timeline
-        ?.refetch?.({ direction: "tail", limit: 30 })
-        .catch(() => null)) as TimelinePageLike | null;
-      const { goal, excerpts } = extractTranscriptContext(
-        coordPage,
-        oldAgent.title ?? "",
-      );
-
-      const fromModel = formatModelLabel(oldAgent);
-      const launch = resolveCoordinatorLaunchConfig({
-        spec: selectedSpec,
-        catalog: providers,
-        // Keep the permission level the user granted the old coordinator.
-        inheritUnattended: UNATTENDED_MODE_IDS.has(
-          oldAgent.currentModeId ?? "",
-        ),
-      });
-
-      const handoffPrompt = buildCoordinatorHandoffPrompt({
-        fromAgentId: agentId,
-        fromModel,
-        reason,
-        reasonDetail: reasonDetail
-          ? truncateClean(reasonDetail, 180)
-          : undefined,
-        goal,
-        recentTranscript: excerpts,
-        preservedSubagents,
-        inFlightSubagentIds,
-        targetProvider: launch.provider,
-      });
-
-      const newMetadata: Record<string, unknown> = {
-        [TEAM_ENABLED_METADATA_KEY]: true,
-        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-        [TEAM_HANDOFF_FROM_METADATA_KEY]: agentId,
-        [TEAM_HANDOFF_COUNT_METADATA_KEY]: currentCount + 1,
-        [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
-        ...(inFlightSubagentIds.length > 0
-          ? { "paseo-team.pendingBridgeIds": inFlightSubagentIds }
-          : {}),
-      };
-      if (oldMeta[TEAM_DIRECTIVES_METADATA_KEY] !== undefined) {
-        newMetadata[TEAM_DIRECTIVES_METADATA_KEY] =
-          oldMeta[TEAM_DIRECTIVES_METADATA_KEY];
-      }
-
-      const newTitle = oldAgent.title?.trim() || goal;
-
-      // Create sibling Agent tab in the SAME workspace (NO `parent`, NEVER archive old coordinator!)
-      const createPayload = {
-        config: launch,
-        title: newTitle,
-        metadata: newMetadata as Record<string, never>,
-      };
-
-      const createdHandle =
-        oldAgent.workspaceId && typeof paseo.workspaces?.ref === "function"
-          ? await paseo.workspaces
-              .ref(oldAgent.workspaceId)
-              .agents.create(createPayload)
-          : await paseo.agents.create({
-              ...createPayload,
-              cwd: oldAgent.cwd,
-            });
-
-      const newAgentId = createdHandle.id;
-      // Plugin-managed recovery consults this marker before resuming a coordinator.
-      const retirement = {
-        [TEAM_HANDOFF_GROUP_METADATA_KEY]: handoffGroupId,
-        [TEAM_HANDOFF_TO_METADATA_KEY]: newAgentId,
-        [TEAM_HANDOFF_REASON_METADATA_KEY]: reason,
-      };
-      try {
-        await handle.setMetadata(retirement);
-      } catch (error) {
-        // An RPC can lose its reply after applying the write. Only discard a
-        // standby when the old session confirms it still owns the team.
-        const previous = (await handle.refresh().catch(() => null))?.agent;
-        if (previous?.metadata?.[TEAM_HANDOFF_TO_METADATA_KEY] !== newAgentId) {
-          if (previous) await createdHandle.archive();
-          throw error;
-        }
-      }
-      this.handedOffTo.set(agentId, newAgentId);
-      for (const childId of inFlightSubagentIds) {
-        this.pendingBridgeChildren.set(childId, handoffGroupId);
-      }
-
-      // If the old coordinator was actively mid-turn (e.g. manual handoff button),
-      // reload its session via the public SDK so the running turn stops immediately
-      // and `paseo_team_dispatch` is stripped on reopen; skip when already idle/error.
-      if (
-        (oldAgent.status === "running" ||
-          oldAgent.status === "initializing" ||
-          oldAgent.status === "awaiting_permission") &&
-        typeof (handle as { reload?: () => Promise<unknown> }).reload ===
-          "function"
-      ) {
-        await (handle as { reload: () => Promise<unknown> })
-          .reload()
-          .catch(() => {});
-      }
-
-      const nowIso = new Date(this.now()).toISOString();
-      const cardData: CoordinatorHandoffTimelineDataDto = {
-        direction: "from",
-        fromAgentId: agentId,
-        toAgentId: newAgentId,
-        fromModel,
-        toModel: launch.provider,
-        reason,
-        ...(reasonDetail
-          ? { reasonDetail: truncateClean(reasonDetail, 160) }
-          : {}),
-        preservedSubagents: preservedSummaryCards,
-        handoffCount: currentCount + 1,
-        ...(oldAgent.workspaceId ? { workspaceId: oldAgent.workspaceId } : {}),
-        at: nowIso,
-      };
-
-      if (typeof handle.timeline?.append === "function") {
-        await handle.timeline
-          .append({
-            type: "plugin",
-            id: `paseo-team-handoff-${agentId}-${newAgentId}`,
-            kind: COORDINATOR_HANDOFF_TIMELINE_KIND,
-            version: 1,
-            data: cardData,
-          })
-          .catch(() => {});
-      }
-
-      this.setRecoveryState(agentId, {
-        agentId,
-        role: "coordinator",
-        phase: "handed_off",
-        strategy: failoverCfg.strategy,
-        reason: reasonDetail ?? reason,
-        targetAgentId: newAgentId,
-        targetModel: launch.provider,
-        handoffCount: currentCount + 1,
-        updatedAt: nowIso,
-      });
-
-      try {
-        await createdHandle.send(handoffPrompt);
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error);
-        const reason = `Handoff to ${newAgentId} committed, but startup was not confirmed: ${detail}`;
-        console.error("[paseo-team]", reason);
-        return { ok: false, reason };
-      }
-
-      return {
-        ok: true,
-        toAgentId: newAgentId,
-        toModel: launch.provider,
-        preservedSubagentCount: preservedSubagents.length,
-        lang,
-      };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      console.error("[paseo-team] coordinator handoff failed:", err);
-      this.setRecoveryState(agentId, null);
-      return { ok: false, reason: msg };
-    } finally {
-      this.inFlightHandoffs.delete(agentId);
-    }
-  }
-
-  private armWaitForReset(options: {
-    paseo: PaseoApi;
-    agentId: string;
-    role: AgentRoleDto;
-    treeKey: string;
-    provider: string;
-    strategy: CoordinatorFailoverConfigDto["strategy"];
-    reason: string;
-    resetsAt: string | null;
-    usedPct: number | null;
-    exhaustedWindowIds: string[];
-    hasNoUsageSource: boolean;
-    lastUserMessageAt: string | null;
-    noticeId: string | null;
-    continuePrompt: string;
-  }): void {
-    this.clearWaitTimer(options.agentId, false);
-    const nowMs = this.now();
-    const delayMs = computeResetDelayMs({
-      resetsAt: options.resetsAt,
-      nowMs,
-      jitterRatio: this.random(),
-      graceMs: this.resetGraceMs,
-      fallbackIntervalMs: this.fallbackCheckIntervalMs,
-    });
-    const nextCheckAt = new Date(nowMs + delayMs).toISOString();
-    const resetMs = options.resetsAt
-      ? Date.parse(options.resetsAt)
-      : Number.NaN;
-
-    const publicState: CoordinatorRecoveryStateDto = {
-      agentId: options.agentId,
-      role: options.role,
-      phase: "waiting_reset",
-      strategy: options.strategy,
-      reason: truncateClean(options.reason, 180),
-      resetsAt: options.resetsAt,
-      nextCheckAt,
-      usedPct: options.usedPct,
-      updatedAt: new Date(nowMs).toISOString(),
-    };
-
-    const runtime: WaitRuntimeState = {
-      agentId: options.agentId,
-      role: options.role,
-      treeKey: options.treeKey,
-      provider: options.provider,
-      generation: 1,
-      activityVersion: 0,
-      lastUserMessageAt: options.lastUserMessageAt,
-      handledNoticeId: options.noticeId,
-      exhaustedWindowIds: [...options.exhaustedWindowIds],
-      hasNoUsageSource: options.hasNoUsageSource,
-      knownResetMs: Number.isFinite(resetMs) ? resetMs : null,
-      timer: null,
-      continuePrompt: options.continuePrompt,
-      publicState,
-    };
-    this.waitStates.set(options.agentId, runtime);
-    this.setRecoveryState(options.agentId, publicState);
-    this.scheduleWaitCheck(options.paseo, runtime, delayMs);
-  }
-
-  private scheduleWaitCheck(
-    paseo: PaseoApi,
-    runtime: WaitRuntimeState,
-    delayMs: number,
-  ): void {
-    if (this.disposed) return;
-    if (runtime.timer) clearTimeout(runtime.timer);
-    const bgPaseo = this.resolveBackgroundPaseo(paseo);
-    const generation = runtime.generation;
-    runtime.publicState = {
-      ...runtime.publicState,
-      nextCheckAt: new Date(this.now() + delayMs).toISOString(),
-      updatedAt: new Date(this.now()).toISOString(),
-    };
-    this.setRecoveryState(runtime.agentId, runtime.publicState);
-
-    const timer = setTimeout(() => {
-      runtime.timer = null;
-      void this.runWaitCheck(bgPaseo, runtime.agentId, generation).catch(() => {
-        const cur = this.waitStates.get(runtime.agentId);
-        if (!cur || cur.generation !== generation || this.disposed) return;
-        this.scheduleWaitCheck(bgPaseo, cur, this.fallbackCheckIntervalMs);
-      });
-    }, delayMs);
-    if (typeof timer.unref === "function") timer.unref();
-    runtime.timer = timer;
-  }
-
-  private async runWaitCheck(
-    paseo: PaseoApi,
-    agentId: string,
-    generation: number,
-  ): Promise<void> {
-    const runtime = this.waitStates.get(agentId);
-    const isCurrent = () =>
-      !this.disposed &&
-      this.waitStates.get(agentId) === runtime &&
-      runtime?.generation === generation;
-    if (!runtime || !isCurrent()) return;
-
-    const activityVersion = runtime.activityVersion;
-    runtime.publicState = {
-      ...runtime.publicState,
-      phase: "checking",
-      nextCheckAt: null,
-      updatedAt: new Date(this.now()).toISOString(),
-    };
-    this.setRecoveryState(agentId, runtime.publicState);
-
-    const handle = paseo.agents.ref(agentId);
-    const snap = (await handle.refresh().catch(() => null))?.agent as
-      | (AgentSnapshotLike & {
-          archivedAt?: string | null;
-          metadata?: Record<string, unknown>;
-        })
-      | undefined;
-    if (!isCurrent()) return;
-
-    if (
-      !snap ||
-      snap.status === "closed" ||
-      snap.archivedAt ||
-      this.isHandedOff(agentId, snap.metadata)
-    ) {
-      this.clearWaitTimer(agentId, true);
-      return;
-    }
-
-    if (
-      snap.activeTurn ||
-      snap.status === "running" ||
-      snap.status === "initializing" ||
-      (Array.isArray(snap.pendingPermissions) &&
-        snap.pendingPermissions.length > 0) ||
-      (snap.lastUserMessageAt ?? null) !== runtime.lastUserMessageAt
-    ) {
-      // User already interacted or a new turn started — cancel auto-resume safely.
-      this.clearWaitTimer(agentId, true);
-      return;
-    }
-
-    const usageResponse = await this.safeListUsage(paseo);
-    if (!isCurrent()) return;
-
-    const nowMs = this.now();
-    const assessment = assessProviderUsage({
-      usageResponse,
-      providerId: runtime.provider,
-      nowMs,
-      requiredWindowIds: runtime.exhaustedWindowIds,
-    });
-
-    if (assessment.exhaustedWindowIds.length > 0) {
-      runtime.exhaustedWindowIds = [
-        ...new Set([
-          ...runtime.exhaustedWindowIds,
-          ...assessment.exhaustedWindowIds,
-        ]),
-      ];
-    }
-
-    const canResume =
-      assessment.state === "ready" ||
-      (assessment.state === "no_source" &&
-        runtime.knownResetMs !== null &&
-        nowMs >= runtime.knownResetMs);
-
-    if (!canResume) {
-      const nextResetAt =
-        assessment.resetsAt ?? runtime.publicState.resetsAt ?? null;
-      const nextDelay = computeResetDelayMs({
-        resetsAt: nextResetAt,
-        nowMs,
-        jitterRatio: this.random(),
-        graceMs: this.resetGraceMs,
-        fallbackIntervalMs: this.fallbackCheckIntervalMs,
-      });
-      runtime.publicState = {
-        ...runtime.publicState,
-        phase: "waiting_reset",
-        reason: assessment.reason,
-        resetsAt: nextResetAt,
-        usedPct: assessment.usedPct ?? runtime.publicState.usedPct ?? null,
-        updatedAt: new Date(nowMs).toISOString(),
-      };
-      this.scheduleWaitCheck(paseo, runtime, nextDelay);
-      return;
-    }
-
-    // Child-first guard: if the coordinator is ready to resume under wait_reset,
-    // defer if any subagent in the same tree is still waiting_reset or running
-    // so subagents recover first and naturally wake the coordinator when done.
-    if (runtime.role === "coordinator") {
-      const hasWaitingSubagent = [...this.waitStates.values()].some(
-        (other) =>
-          other.agentId !== agentId &&
-          other.treeKey === runtime.treeKey &&
-          other.role !== "coordinator",
-      );
-      if (hasWaitingSubagent) {
-        runtime.publicState = {
-          ...runtime.publicState,
-          phase: "waiting_reset",
-          reason: "Waiting for paused subagent(s) in this team to resume first",
-          updatedAt: new Date(this.now()).toISOString(),
-        };
-        this.scheduleWaitCheck(
-          paseo,
-          runtime,
-          Math.min(this.fallbackCheckIntervalMs, 30_000),
-        );
-        return;
-      }
-    }
-
-    // Final anti-race snapshot refresh immediately before sending continuation.
-    const finalSnap = (await handle.refresh().catch(() => null))?.agent as
-      | (AgentSnapshotLike & {
-          archivedAt?: string | null;
-          metadata?: Record<string, unknown>;
-        })
-      | undefined;
-    if (
-      !isCurrent() ||
-      runtime.activityVersion !== activityVersion ||
-      !finalSnap ||
-      finalSnap.status === "closed" ||
-      finalSnap.archivedAt ||
-      this.isHandedOff(agentId, finalSnap.metadata) ||
-      finalSnap.activeTurn ||
-      finalSnap.status === "running" ||
-      finalSnap.status === "initializing" ||
-      (Array.isArray(finalSnap.pendingPermissions) &&
-        finalSnap.pendingPermissions.length > 0) ||
-      (finalSnap.lastUserMessageAt ?? null) !== runtime.lastUserMessageAt
-    ) {
-      this.clearWaitTimer(agentId, true);
-      return;
-    }
-
-    // Consume wait state BEFORE awaiting send so a single interruption never fires twice.
-    const continuePrompt = runtime.continuePrompt;
-    if (runtime.handledNoticeId) {
-      this.handledNotices.set(agentId, runtime.handledNoticeId);
-    }
-    this.clearWaitTimer(agentId, false);
-    this.setRecoveryState(agentId, {
-      ...runtime.publicState,
-      phase: "resuming",
-      nextCheckAt: null,
-      updatedAt: new Date(this.now()).toISOString(),
-    });
-
-    try {
-      await handle.send(continuePrompt);
-    } catch (err) {
-      console.error("[paseo-team] auto-resume send failed:", err);
-    } finally {
-      if (this.recoverySnapshots.get(agentId)?.phase === "resuming") {
-        this.setRecoveryState(agentId, null);
-      }
-    }
+    input: Parameters<QuotaFailoverController["controlRecovery"]>[1],
+  ): ReturnType<QuotaFailoverController["controlRecovery"]> {
+    return this.quotaFailover.controlRecovery(paseo, input);
   }
 
   dispose(): void {
     this.disposed = true;
-    for (const state of this.waitStates.values()) {
-      if (state.timer) clearTimeout(state.timer);
-    }
     for (const timer of this.batchFlushTimers.values()) {
       clearTimeout(timer);
     }
     for (const timer of this.deliveryRetryTimers.values()) {
       clearTimeout(timer);
     }
-    this.waitStates.clear();
     this.batchFlushTimers.clear();
     this.deliveryRetryTimers.clear();
-    this.recoverySnapshots.clear();
     this.inFlightHandoffs.clear();
-    this.pendingFreshRelays.clear();
-    for (const timer of this.pendingCompactTimers.values()) clearTimeout(timer);
-    this.pendingCompactTimers.clear();
-    this.pendingAutoCompacts.clear();
-    this.autoCompactTrackers.clear();
-    this.providerCompactSupport.clear();
-    this.lastObservedContextUsage.clear();
-    this.lastHandledCompactionKey.clear();
-    this.pendingDeliveryContextRefreshes.clear();
+    this.quotaFailover.dispose();
+    this.freshRelay.dispose();
+    this.compaction.dispose();
+    this.notices.dispose();
     this.handedOffTo.clear();
     this.pendingBridgeChildren.clear();
-    this.providerCooldownUntil.clear();
-    this.handledNotices.clear();
-    this.inFlightQuestionNotices.clear();
     this.agentLatestTurnEndArrival.clear();
-    this.turnRosterStates.clear();
     this.treeLocks.clear();
   }
 }

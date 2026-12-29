@@ -2352,21 +2352,21 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
   assert.match(env.sentMessages[0].text, /High context usage: 75%/);
 });
 
-test("formatSubagentDeliverySummary delivers <=14k verbatim inline and emits compact Thin Manifest on spill", (t) => {
+test("formatSubagentDeliverySummary delivers <=6k verbatim inline and emits compact Thin Manifest on spill", (t) => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-delivery-fmt-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-  assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 14_000);
-  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 12_000);
+  assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 6_000);
+  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 4_000);
 
-  // 1. Mid-sized report (~11k chars, <= 14,000) goes 100% verbatim inline with zero disk spill
+  // 1. Mid-sized report (~4.5k chars, <= 6,000) goes 100% verbatim inline with zero disk spill
   const midReply = [
     "REQUEST_CHANGES",
     "总体摘要：发现 1 处真实缺陷。",
-    "背景分析段落。".repeat(1_500),
+    "背景分析段落。".repeat(600),
     "- blocking: server/store.ts:88 并发写入丢数据",
   ].join("\n");
-  assert.ok(midReply.length > 10_000 && midReply.length <= 14_000);
+  assert.ok(midReply.length > 4_000 && midReply.length <= 6_000);
   const inlineRes = formatSubagentDeliverySummary({
     agentId: "rev-mid-1",
     turnKey: "turn-98",
@@ -2379,8 +2379,8 @@ test("formatSubagentDeliverySummary delivers <=14k verbatim inline and emits com
   assert.equal(inlineRes.verdict, "REQUEST_CHANGES");
   assert.equal(inlineRes.hasBlockingItems, true);
 
-  // 2. Oversized report (> 14,000 chars) writes full file and returns Thin Manifest
-  const longNoise = "背景分析段落。".repeat(2_200); // > 14,000 chars
+  // 2. Oversized report (> 6,000 chars) writes full file and returns Thin Manifest
+  const longNoise = "背景分析段落。".repeat(1_000); // > 6,000 chars
   const fullReply = [
     "REQUEST_CHANGES",
     "总体摘要：发现 2 处真实缺陷。",
@@ -6986,7 +6986,7 @@ test("B7/B8/A1/A2/A3: disk-save failure delivers full text, 120-blocker index st
   );
 });
 
-test("B5: queued callback to busy coordinator stages pending roster without advancing baseline until turn ends", async (t) => {
+test("B5: callback to busy coordinator prepends [Team Roster Updated] and immediately syncs baseline smoothly", async (t) => {
   const env = createFailoverEnv(t);
   const manager = new CoordinatorFailoverManager();
   t.after(() => manager.dispose());
@@ -7090,32 +7090,185 @@ test("B5: queued callback to busy coordinator stages pending roster without adva
   );
   assert.equal(env.sentMessages.length, 1);
   assert.match(env.sentMessages[0].text, /^\[Team Roster Updated\]/);
-  // Baseline MUST still be PresetA until coord-busy finishes its running turn!
-  assert.equal(manager.getLastSeenRoster("coord-busy")?.teamName, "PresetA");
-
-  // Once coord-busy finishes its turn, pending roster promotes to PresetB!
-  env.agents.get("coord-busy")!.status = "idle";
-  await manager.onTurnEnded(
-    {
-      agent: {
-        id: "coord-busy",
-        workspaceId: "wks_b",
-        parentAgentId: null,
-        provider: "claude",
-        cwd: env.cwd,
-        title: "Busy coord",
-        background: false,
-        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
-      },
-      turnId: "coord-t1",
-      outcome: { kind: "completed" },
-    },
-    env.paseo,
-  );
+  // Baseline immediately syncs to PresetB once the update notice is delivered.
   assert.equal(manager.getLastSeenRoster("coord-busy")?.teamName, "PresetB");
 });
 
-test("parallel batch delivery uses 9,000-char member threshold while standalone uses 14,000-char threshold", async (t) => {
+test("peekLiveAgentMap reuse skips redundant agents.list during subagent completion", async (t) => {
+  const env = createFailoverEnv(t);
+  let listCalls = 0;
+  const rawPaseo = env.paseo as unknown as {
+    agents: { list(): Promise<unknown> } & Record<string, unknown>;
+  } & Record<string, unknown>;
+  const countedPaseo = {
+    ...rawPaseo,
+    agents: {
+      ...rawPaseo.agents,
+      async list() {
+        listCalls += 1;
+        return rawPaseo.agents.list();
+      },
+    },
+  } as never;
+
+  env.agents.set("coord-warm", {
+    id: "coord-warm",
+    workspaceId: "wks_w",
+    parentAgentId: null,
+    provider: "claude",
+    cwd: env.cwd,
+    title: "Warm Coord",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+    labels: {},
+  });
+  env.agents.set("dev-warm", {
+    id: "dev-warm",
+    workspaceId: "wks_w",
+    parentAgentId: "coord-warm",
+    provider: "codex",
+    cwd: env.cwd,
+    title: "Developer",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-warm",
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+  });
+  env.timelines.set("dev-warm", [
+    {
+      turnId: "warm-t1",
+      item: { type: "assistant_message", text: "Warm result done." },
+    },
+  ]);
+
+  const warmMap = new Map([
+    [
+      "coord-warm",
+      {
+        id: "coord-warm",
+        workspaceId: "wks_w",
+        parentId: null,
+        provider: "claude",
+        cwd: env.cwd,
+        title: "Warm Coord",
+        status: "idle",
+        rawStatus: "idle",
+        hasActiveTurn: false,
+        hasPendingInteraction: false,
+        pendingInteractiveIds: [],
+        labels: {},
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+    [
+      "dev-warm",
+      {
+        id: "dev-warm",
+        workspaceId: "wks_w",
+        parentId: "coord-warm",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        status: "idle",
+        rawStatus: "idle",
+        hasActiveTurn: false,
+        hasPendingInteraction: false,
+        pendingInteractiveIds: [],
+        labels: {
+          "paseo.parent-agent-id": "coord-warm",
+          [TEAM_ROLE_LABEL_KEY]: "developer",
+        },
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+    ],
+  ]);
+
+  const manager = new CoordinatorFailoverManager({
+    peekLiveAgentMap: () => warmMap as never,
+  });
+  t.after(() => manager.dispose());
+
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-warm",
+        workspaceId: "wks_w",
+        parentAgentId: "coord-warm",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "warm-t1",
+      outcome: { kind: "completed" },
+    },
+    countedPaseo,
+  );
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /Warm result done\./);
+  assert.equal(
+    listCalls,
+    1,
+    "warm peekLiveAgentMap should leave only the single authoritative pre-send gate agents.list call",
+  );
+
+  // Lagging warm cache still reporting child as running MUST fall back to
+  // authoritative fetch instead of falsely dropping the completed turn.
+  const laggingWarm = warmMap.get("dev-warm")!;
+  laggingWarm.status = "running";
+  laggingWarm.rawStatus = "running";
+  laggingWarm.hasActiveTurn = true;
+  env.timelines.set("dev-warm", [
+    {
+      turnId: "warm-t2",
+      item: {
+        type: "assistant_message",
+        text: "Lagging cache still delivered.",
+      },
+    },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "dev-warm",
+        workspaceId: "wks_w",
+        parentAgentId: "coord-warm",
+        provider: "codex",
+        cwd: env.cwd,
+        title: "Developer",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "warm-t2",
+      outcome: { kind: "completed" },
+    },
+    countedPaseo,
+  );
+  assert.equal(env.sentMessages.length, 2);
+  assert.match(env.sentMessages[1].text, /Lagging cache still delivered\./);
+  assert.equal(
+    listCalls,
+    3,
+    "lagging running warm cache should fall back to authoritative entry list + pre-send gate",
+  );
+});
+
+test("parallel batch delivery uses 4,000-char member threshold while standalone uses 6,000-char threshold", async (t) => {
   const env = createFailoverEnv(t);
   const manager = new CoordinatorFailoverManager();
   t.after(() => manager.dispose());
@@ -7132,18 +7285,18 @@ test("parallel batch delivery uses 9,000-char member threshold while standalone 
     labels: {},
   });
 
-  // ~12,800-char reply: <= 14,000 (standalone inline), > 12,000 (parallel Thin Manifest)
+  // ~4,800-char reply: <= 6,000 (standalone inline), > 4,000 (parallel Thin Manifest)
   const mediumBody = [
     "# 详细审查报告",
     "",
     "核心结论：整体逻辑正确。",
     "",
     "## 一、代码分析",
-    "分析说明。".repeat(2_550),
+    "分析说明。".repeat(950),
     "",
     "Verdict: APPROVE | Blocking: 0",
   ].join("\n");
-  assert.ok(mediumBody.length > 12_000 && mediumBody.length < 14_000);
+  assert.ok(mediumBody.length > 4_000 && mediumBody.length < 6_000);
 
   // 1. Standalone reviewer -> full verbatim inline (NO Report Manifest!)
   env.agents.set("rev-solo", {
@@ -8706,7 +8859,7 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
       async list() {
         listCount += 1;
         const res = await baseListSync();
-        if (listCount >= 3 && triggerTurnStartOnSendCheck) {
+        if (listCount >= 2 && triggerTurnStartOnSendCheck) {
           triggerTurnStartOnSendCheck = false;
           manager.onTurnStarted("sub-a6c-sync", "a6c-sync-t1");
         }

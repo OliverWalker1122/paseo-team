@@ -24,6 +24,7 @@ import {
   createTeamDispatchTool,
   extractPendingInteractiveRequestIds,
   fetchLiveAgentMap,
+  fetchLiveAgentMapOrNull,
   hasPendingPostTurnInteraction,
   hasPendingQuestion,
   inferTeamRole,
@@ -1042,6 +1043,10 @@ test("resolveTeamGuideForCwd supports 4 dynamic reviewers, per-task count slicin
   assert.match(
     allRes.guide,
     /Code Reviewer #1 \(Independent full-scope code review\): `role="code-reviewer", slot=1` · model=`antigravity\/gemini-4-neon`/,
+  );
+  assert.match(
+    allRes.guide,
+    /Code Reviewer #2 \(Independent full-scope code review · high-risk, escalation, or multi-review\):/,
   );
   assert.match(
     allRes.guide,
@@ -5090,7 +5095,7 @@ test("one dispatch tool isolates in-flight and cached usage by Paseo client", as
   assert.deepEqual([firstCalls, secondCalls], [1, 1]);
 });
 
-test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, appends [Team Roster Updated] otherwise, and updates lastSeenRoster", async (t) => {
+test("paseo_team_dispatch dispatches smoothly with latest slot model on roster drift, appends [Team Roster Updated], and updates lastSeenRoster", async (t) => {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-roster-sync-"));
   const prevCfg = process.env.XDG_CONFIG_HOME;
   process.env.XDG_CONFIG_HOME = path.join(tmpDir, "config");
@@ -5220,8 +5225,8 @@ test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, 
     teams: { PresetA: presetA, PresetB: presetB },
   });
 
-  // Explicit slot=2 dispatch MUST be rejected to prevent silent misrouting!
-  const rejected = await dispatchTool.execute(
+  // Explicit slot=2 dispatch succeeds smoothly using latest PresetB model and surfaces [Team Roster Updated]!
+  const drifted = await dispatchTool.execute(
     {
       role: "code-reviewer",
       slot: 2,
@@ -5230,27 +5235,26 @@ test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, 
     },
     ctx,
   );
-  assert.equal(rejected.isError, true);
-  assert.equal(created.length, 0);
-  assert.match(rejected.text ?? "", /silent misrouting/i);
-  assert.match(rejected.text ?? "", /\[Team Roster Updated\]/);
-  assert.match(rejected.text ?? "", /`PresetA` -> `PresetB`/);
-  assert.match(rejected.text ?? "", /codex\/gpt-6\.2-astra/);
-  // Baseline stays PresetA during this turn so sibling parallel calls are still checked
-  assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetA");
+  assert.notEqual(drifted.isError, true);
+  assert.equal(created.length, 1);
+  assert.equal(created[0].provider, "codex/gpt-6.2-astra");
+  assert.match(drifted.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(drifted.text ?? "", /`PresetA` -> `PresetB`/);
+  assert.match(drifted.text ?? "", /codex\/gpt-6\.2-astra/);
+  assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetB");
 
-  // Immediate retry of rejected slot=2 now succeeds cleanly with PresetB
-  const retried = await dispatchTool.execute(
+  // Subsequent dispatch with no further drift does NOT repeat [Team Roster Updated]
+  const followUp = await dispatchTool.execute(
     { role: "code-reviewer", slot: 2, prompt: "Review diff" },
     ctx,
   );
-  assert.notEqual(retried.isError, true);
-  assert.equal(created.length, 1);
-  assert.equal(created[0].provider, "codex/gpt-6.2-astra");
-  assert.doesNotMatch(retried.text ?? "", /\[Team Roster Updated\]/);
+  assert.notEqual(followUp.isError, true);
+  assert.equal(created.length, 2);
+  assert.equal(created[1].provider, "codex/gpt-6.2-astra");
+  assert.doesNotMatch(followUp.text ?? "", /\[Team Roster Updated\]/);
 
   // 3. Reorder/edit developer model in PresetB while keeping reviewer slot=1 unchanged:
-  //    dispatching slot=1 (unchanged) MUST succeed and append [Team Roster Updated]!
+  //    dispatching slot=1 succeeds and appends [Team Roster Updated]!
   const presetBEdited = {
     ...presetB,
     developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
@@ -5266,11 +5270,11 @@ test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, 
     ctx,
   );
   assert.notEqual(okWithNotice.isError, true);
-  assert.equal(created.length, 2);
+  assert.equal(created.length, 3);
   assert.match(okWithNotice.text ?? "", /\[Team Roster Updated\]/);
   assert.match(okWithNotice.text ?? "", /antigravity\/gemini-4-neon/);
 
-  // 4. B5: Parallel same-turn [slot=1 (unchanged), slot=2 (changed)] MUST STILL reject slot=2!
+  // 4. Parallel same-turn [slot=1, slot=2] after in-place seat edit both dispatch smoothly with latest config!
   const presetC = {
     ...presetA,
     codeReviewers: [
@@ -5291,7 +5295,6 @@ test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, 
   await rosterTool.execute({ section: "roster" }, ctx);
   assert.equal(seenByCoord.get("coord-drift")?.teamName, "PresetA");
 
-  // Edit PresetA IN PLACE (slot 2 Gemini -> Codex) and test same-turn parallel + same-name preset!
   saveConfig({
     schemaVersion: 5,
     default: "PresetA",
@@ -5313,13 +5316,13 @@ test("paseo_team_dispatch rejects stale reviewer slot mismatch on roster drift, 
       ctx,
     ),
   ]);
-  assert.notEqual(par1.isError, true, "slot=1 unchanged should succeed");
-  assert.equal(
+  assert.notEqual(par1.isError, true, "slot=1 should succeed");
+  assert.notEqual(
     par2.isError,
     true,
-    "parallel slot=2 with same-name edited preset MUST still be rejected",
+    "parallel slot=2 should smoothly dispatch with latest model instead of rejecting",
   );
-  assert.match(par2.text ?? "", /silent misrouting/i);
+  assert.equal(created.at(-1)?.provider, "codex/gpt-6.2-astra");
 
   // 5. A4: Temporary rawArgs preset in paseo_team_roster does NOT pollute lastSeenRoster
   const beforeRawArgs = seenByCoord.get("coord-drift")?.hash;
@@ -5643,23 +5646,21 @@ test("Domain C1/C3 & A7 predicates: parallel duplicate slot drift, A->B->A flip-
     ),
   ]);
   assert.notEqual(r1.isError, true, "unchanged slot 1 succeeds");
-  assert.equal(
+  assert.notEqual(
     r2a.isError,
     true,
-    "first parallel slot=2 MUST be rejected on drift",
+    "parallel slot=2 dispatches smoothly with latest config",
   );
-  assert.equal(
+  assert.notEqual(
     r2b.isError,
     true,
-    "second parallel slot=2 MUST ALSO be rejected (immutable entry observation)",
+    "second parallel slot=2 also dispatches smoothly with latest config",
   );
-
-  // Subsequent retry after Promise.all succeeds (acknowledged for current generation)
-  const retryB = await dispatchTool.execute(
-    { role: "code-reviewer", slot: 2, prompt: "Retry slot 2 after seeing B" },
-    ctx,
+  assert.match(
+    `${r1.text ?? ""}\n${r2a.text ?? ""}\n${r2b.text ?? ""}`,
+    /\[Team Roster Updated\]/,
+    "at least one dispatch surfaces the updated roster",
   );
-  assert.notEqual(retryB.isError, true);
 
   // Same-turn A -> B -> A flip-back: switch config BACK to presetA!
   saveConfig({
@@ -5668,30 +5669,21 @@ test("Domain C1/C3 & A7 predicates: parallel duplicate slot drift, A->B->A flip-
     projects: {},
     teams: { PresetA: presetA },
   });
-  const flipBackReject = await dispatchTool.execute(
+  const flipBackOk = await dispatchTool.execute(
     {
       role: "code-reviewer",
       slot: 2,
-      prompt: "Expecting Codex after seeing B",
+      prompt: "Dispatch after flip-back to A",
     },
     ctx,
   );
-  assert.equal(
-    flipBackReject.isError,
+  assert.notEqual(
+    flipBackOk.isError,
     true,
-    "A -> B -> A flip-back MUST reject slot=2 again (comparing against surfaced B)",
+    "A -> B -> A flip-back dispatches smoothly with updated slot=2 model",
   );
-  assert.match(
-    flipBackReject.text ?? "",
-    /codex\/gpt-6\.2-astra.*antigravity\/gemini-4-neon/,
-  );
-
-  // Retry after seeing flip-back succeeds cleanly
-  const flipBackRetry = await dispatchTool.execute(
-    { role: "code-reviewer", slot: 2, prompt: "Retry slot 2 after seeing A" },
-    ctx,
-  );
-  assert.notEqual(flipBackRetry.isError, true);
+  assert.match(flipBackOk.text ?? "", /\[Team Roster Updated\]/);
+  assert.match(flipBackOk.text ?? "", /antigravity\/gemini-4-neon/);
 
   // --- C3: createTeamAnswerTool(deny) synchronizes text with hasPendingTurnReport ---
   let pendingReportFlag = true;
@@ -5801,4 +5793,53 @@ test("Domain C1/C3 & A7 predicates: parallel duplicate slot drift, A->B->A flip-
       ?.pendingTurnReport,
     undefined,
   );
+});
+
+test("fetchLiveAgentMapOrNull coalesces concurrent in-flight requests per Paseo client and isolates returned Maps", async () => {
+  let listCalls = 0;
+  let releaseFetch!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFetch = resolve;
+  });
+  const sharedClient = {
+    agents: {
+      list: async () => {
+        listCalls += 1;
+        await gate;
+        return {
+          entries: [
+            {
+              agent: {
+                id: "coord-1",
+                provider: "claude",
+                status: "idle",
+                cwd: "/repo",
+                title: "Team task",
+                metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+              },
+            },
+          ],
+        };
+      },
+    },
+  } as never;
+
+  const p1 = fetchLiveAgentMapOrNull(sharedClient);
+  const p2 = fetchLiveAgentMapOrNull(sharedClient);
+  const p3 = fetchLiveAgentMapOrNull(sharedClient);
+  releaseFetch();
+
+  const [m1, m2, m3] = await Promise.all([p1, p2, p3]);
+  assert.equal(listCalls, 1);
+  assert.ok(m1 && m2 && m3);
+  assert.equal(m1.size, 1);
+  // Mutating one returned Map must never affect sibling callers
+  m1.delete("coord-1");
+  assert.equal(m2.has("coord-1"), true);
+  assert.equal(m3.has("coord-1"), true);
+
+  // Subsequent call after settlement performs a fresh fetch
+  const m4 = await fetchLiveAgentMapOrNull(sharedClient);
+  assert.equal(listCalls, 2);
+  assert.equal(m4?.has("coord-1"), true);
 });
