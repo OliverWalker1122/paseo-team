@@ -50,7 +50,6 @@ import {
 import {
   buildCoordinatorRosterHint,
   buildCoordinatorSubagentPermissionNotice,
-  buildCoordinatorSubagentQuestionNotice,
   buildDeveloperPrompt,
   buildDevopsPrompt,
   buildExpertPrompt,
@@ -60,7 +59,6 @@ import {
 import {
   extractPermissionNoticeDetails,
   extractToolInput,
-  redactSensitiveText,
 } from "./server/redaction.ts";
 import { formatPaseoToolName } from "./server/tool-names.ts";
 
@@ -156,11 +154,15 @@ const CLAUDE_SUBAGENT_DISALLOWED_TOOLS = [
 ] as const;
 
 const SUBAGENT_PERMISSION_NOTIFY_DELAY_MS = 30_000;
+const DEFAULT_QUESTION_NOTIFY_DELAYS_MS = [10, 50, 200, 1_000, 3_000] as const;
+const DEFAULT_STARTUP_RECOVERY_DELAY_MS = 100;
 const MAX_NOTIFIED_PERMISSIONS = 200;
 
 export interface ContributeOptions {
   permissionNotifyDelayMs?: number;
   questionConfirmDelaysMs?: readonly number[];
+  questionNotifyDelaysMs?: readonly number[];
+  startupRecoveryDelayMs?: number;
 }
 
 export function isAutoAllowedTeamPermission(options: {
@@ -560,40 +562,110 @@ export default function contribute(
 ) {
   const cleanups: (() => void)[] = [];
   let pluginDisposed = false;
+  const serverPaseo = (server as { paseo?: PaseoApi }).paseo;
+  const supportsPermissionDecisionHook =
+    typeof (server as { registerAccessAuthenticator?: unknown })
+      .registerAccessAuthenticator === "function";
   const permissionNotifyDelayMs =
     options?.permissionNotifyDelayMs ?? SUBAGENT_PERMISSION_NOTIFY_DELAY_MS;
+  const questionNotifyDelaysMs =
+    options?.questionNotifyDelaysMs && options.questionNotifyDelaysMs.length > 0
+      ? options.questionNotifyDelaysMs
+      : DEFAULT_QUESTION_NOTIFY_DELAYS_MS;
+  const startupRecoveryDelayMs =
+    options?.startupRecoveryDelayMs ?? DEFAULT_STARTUP_RECOVERY_DELAY_MS;
   const permissionWatches = new Map<string, PendingPermissionWatch>();
+  const questionWatches = new Map<string, PendingPermissionWatch>();
   const notifiedPermissions = new Set<string>();
 
-  const cancelPermissionWatch = (agentId: string, requestId: string) => {
-    const key = `${agentId}:${requestId}`;
-    const watch = permissionWatches.get(key);
+  const cancelWatchFromMap = (
+    map: Map<string, PendingPermissionWatch>,
+    key: string,
+  ) => {
+    const watch = map.get(key);
     if (watch) {
       watch.cancelled = true;
       if (watch.timer) {
         clearTimeout(watch.timer);
         watch.timer = null;
       }
-      permissionWatches.delete(key);
+      map.delete(key);
     }
   };
 
-  const cancelPermissionWatchesForAgent = (agentId: string) => {
+  const cancelWatchesForAgentInMap = (
+    map: Map<string, PendingPermissionWatch>,
+    agentId: string,
+  ) => {
     const prefix = `${agentId}:`;
-    for (const [key, watch] of [...permissionWatches.entries()]) {
+    for (const [key, watch] of [...map.entries()]) {
       if (key.startsWith(prefix)) {
         watch.cancelled = true;
         if (watch.timer) {
           clearTimeout(watch.timer);
           watch.timer = null;
         }
-        permissionWatches.delete(key);
+        map.delete(key);
       }
     }
   };
 
+  const cancelPermissionWatch = (agentId: string, requestId: string) => {
+    const key = `${agentId}:${requestId}`;
+    cancelWatchFromMap(permissionWatches, key);
+    cancelWatchFromMap(questionWatches, key);
+  };
+
+  const cancelPermissionWatchesForAgent = (agentId: string) => {
+    cancelWatchesForAgentInMap(permissionWatches, agentId);
+  };
+
+  const cancelAllWatchesForAgent = (agentId: string) => {
+    cancelWatchesForAgentInMap(permissionWatches, agentId);
+    cancelWatchesForAgentInMap(questionWatches, agentId);
+  };
+
+  const decidePermission = async (
+    paseo: PaseoApi,
+    agentId: string,
+    request: {
+      id: string;
+      actions?: ReadonlyArray<{ id?: string; behavior?: string }>;
+    },
+    decision: { behavior: "allow" } | { behavior: "deny"; message: string },
+  ): Promise<void> => {
+    if (supportsPermissionDecisionHook) {
+      return (decision.behavior === "allow"
+        ? { type: "allow" }
+        : { type: "deny", message: decision.message }) as unknown as void;
+    }
+    const action = Array.isArray(request.actions)
+      ? request.actions.find((a) => a.behavior === decision.behavior)
+      : undefined;
+    await paseo.agents
+      .ref(agentId)
+      .respondToPermission({
+        requestId: request.id,
+        response: {
+          behavior: decision.behavior,
+          ...(decision.behavior === "deny"
+            ? { message: decision.message }
+            : {}),
+          ...(action?.id ? { selectedActionId: action.id } : {}),
+        },
+      })
+      .catch(() => {});
+    return undefined;
+  };
+
+  let startupRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
+
   cleanups.push(() => {
     pluginDisposed = true;
+    if (startupRecoveryTimer) {
+      clearTimeout(startupRecoveryTimer);
+      startupRecoveryTimer = null;
+    }
     for (const watch of permissionWatches.values()) {
       watch.cancelled = true;
       if (watch.timer) {
@@ -601,7 +673,15 @@ export default function contribute(
         watch.timer = null;
       }
     }
+    for (const watch of questionWatches.values()) {
+      watch.cancelled = true;
+      if (watch.timer) {
+        clearTimeout(watch.timer);
+        watch.timer = null;
+      }
+    }
     permissionWatches.clear();
+    questionWatches.clear();
     notifiedPermissions.clear();
   });
 
@@ -612,6 +692,19 @@ export default function contribute(
     onStateChange: () => notifyConfigChanges(),
   });
   cleanups.push(() => failover.dispose());
+
+  if (serverPaseo && startupRecoveryDelayMs >= 0) {
+    startupRecoveryTimer = setTimeout(() => {
+      startupRecoveryTimer = null;
+      if (pluginDisposed) return;
+      void failover.flushPendingDeliveries(serverPaseo).catch((err) => {
+        console.error("[paseo-team] startup outbox recovery failed:", err);
+      });
+    }, startupRecoveryDelayMs);
+    if (typeof startupRecoveryTimer.unref === "function") {
+      startupRecoveryTimer.unref();
+    }
+  }
 
   const historyPager = createHistoryTreePager();
   cleanups.push(() => historyPager.dispose());
@@ -1163,23 +1256,10 @@ export default function contribute(
               ? (agent.metadata[TEAM_HANDOFF_TO_METADATA_KEY] as string)
               : null);
           if (handedOffTo) {
-            const denyAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "deny")
-              : undefined;
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "deny",
-                  message: `Coordinator already handed off to ${handedOffTo}.`,
-                  ...(denyAction?.id
-                    ? { selectedActionId: denyAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
-            return;
+            return await decidePermission(paseo, agent.id, request, {
+              behavior: "deny",
+              message: `Coordinator already handed off to ${handedOffTo}.`,
+            });
           }
 
           // Track post-turn interactive cards (`question` / `plan`) against the
@@ -1195,116 +1275,79 @@ export default function contribute(
             });
           }
 
-          // 0. Native subagent questions (`request.kind === "question"`): route the
-          //    original question ID & payload to the current active coordinator so
-          //    it can formally answer and close the question card via Paseo.
+          // 0. Native subagent questions (`request.kind === "question"`):
+          //    Paseo >=0.23 runs `agent.permission.before` as a blocking gate
+          //    BEFORE inserting the request into `agent.pendingPermissions`.
+          //    Return passthrough immediately and confirm + forward the card
+          //    via a cancellable post-hook watch once it is registered.
           if (request.kind === "question") {
             if (!isTeamSubagent) return;
-            const childSnap = (
-              await paseo.agents
-                .ref(agent.id)
-                .refresh()
-                .catch(() => null)
-            )?.agent as
-              | {
-                  id?: string;
-                  parentAgentId?: string | null;
-                  title?: string | null;
-                  archivedAt?: string | null;
-                  labels?: Record<string, string>;
-                  pendingPermissions?: Array<{ id?: string; kind?: string }>;
+            const watchKey = `${agent.id}:${request.id}`;
+            if (!questionWatches.has(watchKey)) {
+              const bgPaseo = serverPaseo ?? paseo;
+              const watch: PendingPermissionWatch = {
+                permKey: watchKey,
+                agentId: agent.id,
+                requestId: request.id,
+                timer: null,
+                cancelled: false,
+              };
+              const scheduleAttempt = (attemptIndex: number) => {
+                if (watch.cancelled || pluginDisposed) {
+                  if (questionWatches.get(watchKey) === watch) {
+                    questionWatches.delete(watchKey);
+                  }
+                  return;
                 }
-              | undefined;
-            if (
-              !childSnap ||
-              childSnap.archivedAt ||
-              !Array.isArray(childSnap.pendingPermissions) ||
-              !childSnap.pendingPermissions.some((p) => p?.id === request.id)
-            ) {
-              return;
-            }
-            const rawParentId =
-              agent.parentAgentId ||
-              childSnap.parentAgentId ||
-              childSnap.labels?.["paseo.parent-agent-id"] ||
-              null;
-            if (!rawParentId) return;
-
-            const activeCoordId = await failover.resolveCurrentCoordinatorId(
-              paseo,
-              rawParentId,
-            );
-            if (!activeCoordId || activeCoordId === agent.id) return;
-
-            const questionKey = `question:${agent.id}:${request.id}`;
-            if (notifiedPermissions.has(questionKey)) return;
-
-            const coordSnap = (
-              await paseo.agents
-                .ref(activeCoordId)
-                .refresh()
-                .catch(() => null)
-            )?.agent as
-              | {
-                  id?: string;
-                  provider?: string;
-                  title?: string | null;
-                  status?: string;
-                  archivedAt?: string | null;
-                  capabilities?: { supportsSessionPersistence?: boolean };
-                  persistence?: {
-                    sessionId?: string | null;
-                    nativeHandle?: string | null;
-                  };
-                }
-              | undefined;
-            if (
-              !coordSnap ||
-              coordSnap.archivedAt ||
-              (coordSnap.status === "closed" &&
-                !isResumableClosedAgent(coordSnap))
-            ) {
-              return;
-            }
-            if (
-              coordSnap.provider &&
-              failover.getProviderCooldowns().has(coordSnap.provider)
-            ) {
-              return;
-            }
-
-            const role =
-              inferTeamRole({
-                labels: childSnap.labels,
-                title: childSnap.title?.trim() || agent.title?.trim(),
-              }) ?? "subagent";
-            const rawInputJson = redactSensitiveText(
-              JSON.stringify(
-                (request as { input?: unknown }).input ?? {},
-                null,
-                2,
-              ),
-            );
-            const notice = buildCoordinatorSubagentQuestionNotice({
-              role,
-              agentId: agent.id,
-              title: childSnap.title?.trim() || agent.title?.trim() || role,
-              requestId: request.id,
-              inputJson: rawInputJson,
-              coordinatorProvider: coordSnap.provider,
-            });
-            await failover.notifyCoordinator(
-              paseo,
-              activeCoordId,
-              agent.id,
-              notice,
-              `paseo-team:${questionKey}`,
-              coordSnap.provider,
-            );
-            notifiedPermissions.add(questionKey);
-            if (notifiedPermissions.size > MAX_NOTIFIED_PERMISSIONS) {
-              const first = notifiedPermissions.values().next().value;
-              if (first) notifiedPermissions.delete(first);
+                const delayMs = questionNotifyDelaysMs[attemptIndex] ?? 0;
+                const timer = setTimeout(() => {
+                  watch.timer = null;
+                  if (watch.cancelled || pluginDisposed) {
+                    if (questionWatches.get(watchKey) === watch) {
+                      questionWatches.delete(watchKey);
+                    }
+                    return;
+                  }
+                  void failover
+                    .notifySubagentQuestion({
+                      paseo: bgPaseo,
+                      subagentId: agent.id,
+                      requestId: request.id,
+                      parentAgentIdHint: agent.parentAgentId,
+                      titleHint: agent.title,
+                      requestInput: (request as { input?: unknown }).input,
+                      requireConfirmedPending: true,
+                      shouldAbort: () => watch.cancelled || pluginDisposed,
+                    })
+                    .then((outcome) => {
+                      if (
+                        outcome === "not_pending" &&
+                        attemptIndex + 1 < questionNotifyDelaysMs.length &&
+                        !watch.cancelled &&
+                        !pluginDisposed
+                      ) {
+                        scheduleAttempt(attemptIndex + 1);
+                        return;
+                      }
+                      if (questionWatches.get(watchKey) === watch) {
+                        questionWatches.delete(watchKey);
+                      }
+                    })
+                    .catch((err) => {
+                      console.error(
+                        "[paseo-team] subagent question notify error:",
+                        err,
+                      );
+                      if (questionWatches.get(watchKey) === watch) {
+                        questionWatches.delete(watchKey);
+                      }
+                    });
+                }, delayMs);
+                if (typeof timer.unref === "function") timer.unref();
+                watch.timer = timer;
+              };
+              questionWatches.set(watchKey, watch);
+              scheduleAttempt(0);
             }
             return;
           }
@@ -1332,24 +1375,11 @@ export default function contribute(
             isTeamSubagent &&
             isSubagentBlockedPaseoTool(toolName)
           ) {
-            const denyAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "deny")
-              : undefined;
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "deny",
-                  message:
-                    "Team subagents should not call Paseo agent or workspace management tools. Continue working directly on repository files for your assignment.",
-                  ...(denyAction?.id
-                    ? { selectedActionId: denyAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
-            return;
+            return await decidePermission(paseo, agent.id, request, {
+              behavior: "deny",
+              message:
+                "Team subagents should not call Paseo agent or workspace management tools. Continue working directly on repository files for your assignment.",
+            });
           }
 
           if (
@@ -1360,24 +1390,11 @@ export default function contribute(
             (isTeamDispatchTool(toolName) ||
               isNativeAgentDispatchTool(toolName))
           ) {
-            const denyAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "deny")
-              : undefined;
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "deny",
-                  message:
-                    "Fresh coordinator handoff checklist is in progress. Output the handoff checklist directly without dispatching subagents.",
-                  ...(denyAction?.id
-                    ? { selectedActionId: denyAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
-            return;
+            return await decidePermission(paseo, agent.id, request, {
+              behavior: "deny",
+              message:
+                "Fresh coordinator handoff checklist is in progress. Output the handoff checklist directly without dispatching subagents.",
+            });
           }
 
           if (
@@ -1386,27 +1403,14 @@ export default function contribute(
             !isTeamSubagent &&
             isNativeAgentDispatchTool(toolName)
           ) {
-            const denyAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "deny")
-              : undefined;
             const dispatchToolName = formatPaseoToolName(
               "paseo_team_dispatch",
               agent.provider,
             );
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "deny",
-                  message: `Use \`${dispatchToolName}\` instead of native \`create_agent\` / \`send_agent_prompt\` in Paseo Team mode.`,
-                  ...(denyAction?.id
-                    ? { selectedActionId: denyAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
-            return;
+            return await decidePermission(paseo, agent.id, request, {
+              behavior: "deny",
+              message: `Use \`${dispatchToolName}\` instead of native \`create_agent\` / \`send_agent_prompt\` in Paseo Team mode.`,
+            });
           }
 
           if (
@@ -1417,22 +1421,9 @@ export default function contribute(
               isTeamSubagent,
             })
           ) {
-            const allowAction = Array.isArray(request.actions)
-              ? request.actions.find((a) => a.behavior === "allow")
-              : undefined;
-            await paseo.agents
-              .ref(agent.id)
-              .respondToPermission({
-                requestId: request.id,
-                response: {
-                  behavior: "allow",
-                  ...(allowAction?.id
-                    ? { selectedActionId: allowAction.id }
-                    : {}),
-                },
-              })
-              .catch(() => {});
-            return;
+            return await decidePermission(paseo, agent.id, request, {
+              behavior: "allow",
+            });
           }
 
           // Scoped auto-allow: let an active Team coordinator formally answer
@@ -1492,22 +1483,9 @@ export default function contribute(
                 ),
               );
               if (isPendingQuestion) {
-                const allowAction = Array.isArray(request.actions)
-                  ? request.actions.find((a) => a.behavior === "allow")
-                  : undefined;
-                await paseo.agents
-                  .ref(agent.id)
-                  .respondToPermission({
-                    requestId: request.id,
-                    response: {
-                      behavior: "allow",
-                      ...(allowAction?.id
-                        ? { selectedActionId: allowAction.id }
-                        : {}),
-                    },
-                  })
-                  .catch(() => {});
-                return;
+                return await decidePermission(paseo, agent.id, request, {
+                  behavior: "allow",
+                });
               }
             }
           }
@@ -1521,6 +1499,7 @@ export default function contribute(
               !permissionWatches.has(permKey) &&
               !notifiedPermissions.has(permKey)
             ) {
+              const bgPaseo = serverPaseo ?? paseo;
               const watch: PendingPermissionWatch = {
                 permKey,
                 agentId: agent.id,
@@ -1543,7 +1522,7 @@ export default function contribute(
                 void (async () => {
                   try {
                     const snap = (
-                      await paseo.agents
+                      await bgPaseo.agents
                         .ref(agent.id)
                         .refresh()
                         .catch(() => null)
@@ -1565,7 +1544,7 @@ export default function contribute(
 
                     const activeCoordId =
                       await failover.resolveCurrentCoordinatorId(
-                        paseo,
+                        bgPaseo,
                         rawParentId,
                       );
                     if (
@@ -1578,7 +1557,7 @@ export default function contribute(
                     }
 
                     const coordSnap = (
-                      await paseo.agents
+                      await bgPaseo.agents
                         .ref(activeCoordId)
                         .refresh()
                         .catch(() => null)
@@ -1619,7 +1598,7 @@ export default function contribute(
                     // a request resolved or swapped to request B during the awaits
                     // above can never leak a stale alert for request A.
                     const finalSnap = (
-                      await paseo.agents
+                      await bgPaseo.agents
                         .ref(agent.id)
                         .refresh()
                         .catch(() => null)
@@ -1666,7 +1645,7 @@ export default function contribute(
                     });
                     await failover
                       .notifyCoordinator(
-                        paseo,
+                        bgPaseo,
                         activeCoordId,
                         agent.id,
                         notice,
@@ -1724,14 +1703,14 @@ export default function contribute(
 
   cleanups.push(
     server.addHook("agent.close.after", async ({ agent }, { paseo }) => {
-      cancelPermissionWatchesForAgent(agent.id);
+      cancelAllWatchesForAgent(agent.id);
       failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );
 
   cleanups.push(
     server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
-      cancelPermissionWatchesForAgent(agent.id);
+      cancelAllWatchesForAgent(agent.id);
       failover.onAgentClosedOrArchived(agent.id, paseo);
     }),
   );

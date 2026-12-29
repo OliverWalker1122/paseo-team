@@ -96,6 +96,10 @@ export interface TrackedInteractiveRequest {
   /** Upper-bound subagent turn epoch bound when this interactive card was observed. */
   boundEpoch: number;
   createdAt: string;
+  /** Active coordinator ID last notified about this interactive card. */
+  notifiedCoordinatorId?: string;
+  /** Timestamp when the coordinator notification was dispatched/queued. */
+  notifiedAt?: string;
 }
 
 export interface DeferredTurnRecord {
@@ -1701,6 +1705,13 @@ export class DeliveryOutboxStore {
               typeof req.createdAt === "string"
                 ? req.createdAt
                 : new Date(nowMs).toISOString(),
+            ...(typeof req.notifiedCoordinatorId === "string" &&
+            req.notifiedCoordinatorId.trim()
+              ? { notifiedCoordinatorId: req.notifiedCoordinatorId.trim() }
+              : {}),
+            ...(typeof req.notifiedAt === "string" && req.notifiedAt.trim()
+              ? { notifiedAt: req.notifiedAt.trim() }
+              : {}),
           });
         }
         while (
@@ -2112,6 +2123,10 @@ export class DeliveryOutboxStore {
     return false;
   }
 
+  listInteractiveRequests(): TrackedInteractiveRequest[] {
+    return [...this.interactiveRequests.values()];
+  }
+
   listInteractiveRequestsForAgent(
     agentId: string,
   ): TrackedInteractiveRequest[] {
@@ -2120,6 +2135,56 @@ export class DeliveryOutboxStore {
       if (req.agentId === agentId) out.push(req);
     }
     return out;
+  }
+
+  markInteractiveRequestNotified(options: {
+    agentId: string;
+    requestId: string;
+    coordinatorId: string;
+    kind?: "question" | "plan";
+    boundEpoch?: number;
+  }): TrackedInteractiveRequest {
+    const agentId = options.agentId.trim();
+    const requestId = options.requestId.trim();
+    const coordinatorId = options.coordinatorId.trim();
+    const key = this.interactiveRequestKey(agentId, requestId);
+    const nowIso = new Date(this.now()).toISOString();
+    const existing = this.interactiveRequests.get(key);
+    const next: TrackedInteractiveRequest = existing
+      ? {
+          ...existing,
+          notifiedCoordinatorId: coordinatorId,
+          notifiedAt: nowIso,
+        }
+      : {
+          requestId,
+          agentId,
+          kind: options.kind ?? "question",
+          boundEpoch: options.boundEpoch ?? this.getTurnEpoch(agentId),
+          createdAt: nowIso,
+          notifiedCoordinatorId: coordinatorId,
+          notifiedAt: nowIso,
+        };
+    this.interactiveRequests.set(key, next);
+    while (this.interactiveRequests.size > MAX_TRACKED_INTERACTIVE_REQUESTS) {
+      const oldest = this.interactiveRequests.keys().next().value;
+      if (oldest) this.interactiveRequests.delete(oldest);
+    }
+    this.persist();
+    return next;
+  }
+
+  isInteractiveRequestNotified(
+    agentId: string,
+    requestId: string,
+    coordinatorId: string,
+  ): boolean {
+    const rec = this.getInteractiveRequest(agentId.trim(), requestId.trim());
+    return Boolean(
+      rec &&
+      rec.notifiedCoordinatorId &&
+      rec.notifiedCoordinatorId === coordinatorId.trim(),
+    );
   }
 
   clearInteractiveRequestsForAgent(agentId: string): void {

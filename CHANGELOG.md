@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 
 - Coordinators now receive the final report when a subagent continues in the same turn after the Coordinator or user answers its question.
+- Subagent question cards now forward reliably under Paseo 0.23.0 blocking `agent.permission.before` hooks, and deferred turns or plugin reloads self-heal any unnotified pending questions instead of stalling silently.
 
 ## [0.7.4] - 2026-12-24
 

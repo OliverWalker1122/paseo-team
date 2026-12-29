@@ -65,6 +65,7 @@ import {
   hasSameTreeParent,
   inferTeamRole,
   isPostTurnInteractivePermission,
+  isQuestionPermission,
   isResumableClosedAgent,
   isTurnActivelyExecuting,
   type LiveAgentRecord,
@@ -85,6 +86,7 @@ import {
 import {
   buildBridgedSubagentResultPrompt,
   buildCoordinatorHandoffPrompt,
+  buildCoordinatorSubagentQuestionNotice,
   buildCoordinatorSubagentSwappedNotice,
   buildCoordinatorSubagentWaitingNotice,
   buildFreshCoordinatorChecklistRequestPrompt,
@@ -653,6 +655,7 @@ export class CoordinatorFailoverManager {
   private readonly pendingBridgeChildren = new Map<string, string>();
   private readonly providerCooldownUntil = new Map<string, number>();
   private readonly handledNotices = new Map<string, string>();
+  private readonly inFlightQuestionNotices = new Set<string>();
   private readonly agentLatestTurnEndArrival = new Map<
     string,
     { seq: number; turnId: string | null }
@@ -692,7 +695,10 @@ export class CoordinatorFailoverManager {
     this.recoverOutbox =
       this.outbox.listPendingDeliveries().length > 0 ||
       this.outbox.listBufferedBatches().length > 0 ||
-      this.outbox.listDeferredTurns().length > 0;
+      this.outbox.listDeferredTurns().length > 0 ||
+      this.outbox
+        .listInteractiveRequests()
+        .some((req) => req.kind === "question" && !req.notifiedCoordinatorId);
   }
 
   private emitStateChange(): void {
@@ -1018,6 +1024,303 @@ export class CoordinatorFailoverManager {
       }),
       snapshot: current,
     };
+  }
+
+  /**
+   * Routes a live pending subagent `question` card to the current active
+   * coordinator, deduplicating across post-hook watches, deferred-turn
+   * self-healing, and plugin reloads via persisted `notifiedCoordinatorId`.
+   */
+  async notifySubagentQuestion(options: {
+    paseo: PaseoApi;
+    subagentId: string;
+    requestId: string;
+    parentAgentIdHint?: string | null;
+    titleHint?: string | null;
+    requestInput?: unknown;
+    subagentSnapshot?: {
+      id?: string;
+      parentAgentId?: string | null;
+      title?: string | null;
+      status?: string;
+      archivedAt?: string | null;
+      labels?: Record<string, string>;
+      pendingPermissions?: unknown[];
+    } | null;
+    existingLiveMap?: Map<string, LiveAgentRecord>;
+    requireConfirmedPending?: boolean;
+    shouldAbort?: () => boolean;
+  }): Promise<"sent" | "already_notified" | "not_pending" | "skipped"> {
+    if (this.disposed || options.shouldAbort?.()) return "skipped";
+    const subagentId = options.subagentId.trim();
+    const requestId = options.requestId.trim();
+    if (!subagentId || !requestId) return "skipped";
+
+    let childSnap = options.subagentSnapshot ?? null;
+    if (!childSnap || !Array.isArray(childSnap.pendingPermissions)) {
+      const refreshed = await refreshAgentSafe(options.paseo, subagentId);
+      if (this.disposed || options.shouldAbort?.()) return "skipped";
+      if (!refreshed.ok) return "not_pending";
+      childSnap = refreshed.agent as typeof childSnap;
+    }
+    if (!childSnap || childSnap.archivedAt || childSnap.status === "closed") {
+      return "skipped";
+    }
+
+    const pendingList = Array.isArray(childSnap.pendingPermissions)
+      ? childSnap.pendingPermissions
+      : [];
+    const matched = pendingList.find(
+      (p): p is Record<string, unknown> =>
+        Boolean(p && typeof p === "object") &&
+        (p as Record<string, unknown>).id === requestId,
+    );
+    if (options.requireConfirmedPending !== false && !matched) {
+      return "not_pending";
+    }
+    if (
+      matched &&
+      typeof matched.kind === "string" &&
+      matched.kind !== "question"
+    ) {
+      return "skipped";
+    }
+
+    const rawParentId =
+      options.parentAgentIdHint?.trim() ||
+      childSnap.parentAgentId?.trim() ||
+      childSnap.labels?.["paseo.parent-agent-id"]?.trim() ||
+      null;
+    if (!rawParentId) return "skipped";
+
+    const activeCoordId = await this.resolveCurrentCoordinatorId(
+      options.paseo,
+      rawParentId,
+      options.existingLiveMap,
+    );
+    if (this.disposed || options.shouldAbort?.()) return "skipped";
+    if (!activeCoordId || activeCoordId === subagentId) return "skipped";
+
+    const dedupKey = `${subagentId}:${requestId}:${activeCoordId}`;
+    if (
+      this.outbox.isInteractiveRequestNotified(
+        subagentId,
+        requestId,
+        activeCoordId,
+      ) ||
+      this.inFlightQuestionNotices.has(dedupKey)
+    ) {
+      return "already_notified";
+    }
+
+    const wasTrackedOnEntry = Boolean(
+      this.outbox.getInteractiveRequest(subagentId, requestId),
+    );
+    this.inFlightQuestionNotices.add(dedupKey);
+    try {
+      const coordSnap = (
+        await options.paseo.agents
+          .ref(activeCoordId)
+          .refresh()
+          .catch(() => null)
+      )?.agent as
+        | {
+            id?: string;
+            provider?: string;
+            title?: string | null;
+            status?: string;
+            archivedAt?: string | null;
+            capabilities?: { supportsSessionPersistence?: boolean };
+            persistence?: {
+              sessionId?: string | null;
+              nativeHandle?: string | null;
+            };
+          }
+        | undefined;
+      if (this.disposed || options.shouldAbort?.()) return "skipped";
+      if (
+        wasTrackedOnEntry &&
+        !this.outbox.getInteractiveRequest(subagentId, requestId)
+      ) {
+        return "skipped";
+      }
+      if (
+        !coordSnap ||
+        coordSnap.archivedAt ||
+        (coordSnap.status === "closed" && !isResumableClosedAgent(coordSnap))
+      ) {
+        return "skipped";
+      }
+      if (
+        coordSnap.provider &&
+        this.getProviderCooldowns().has(coordSnap.provider)
+      ) {
+        return "skipped";
+      }
+
+      const role =
+        inferTeamRole({
+          labels: childSnap.labels,
+          title: childSnap.title?.trim() || options.titleHint?.trim(),
+        }) ?? "subagent";
+      const resolvedInput =
+        options.requestInput !== undefined
+          ? options.requestInput
+          : (matched?.input ?? {});
+      const rawInputJson = redactSensitiveText(
+        JSON.stringify(resolvedInput ?? {}, null, 2),
+      );
+      const notice = buildCoordinatorSubagentQuestionNotice({
+        role,
+        agentId: subagentId,
+        title: childSnap.title?.trim() || options.titleHint?.trim() || role,
+        requestId,
+        inputJson: rawInputJson,
+        coordinatorProvider: coordSnap.provider,
+      });
+      await this.notifyCoordinator(
+        options.paseo,
+        activeCoordId,
+        subagentId,
+        notice,
+        `paseo-team:question:${subagentId}:${requestId}`,
+        coordSnap.provider,
+      );
+      this.outbox.markInteractiveRequestNotified({
+        agentId: subagentId,
+        requestId,
+        coordinatorId: activeCoordId,
+        kind: "question",
+      });
+      return "sent";
+    } finally {
+      this.inFlightQuestionNotices.delete(dedupKey);
+    }
+  }
+
+  /**
+   * Defense-in-depth invariant: never hold a subagent turn in `deferredTurns`
+   * behind an unnotified pending `question` card. Refreshes full
+   * `pendingPermissions` if the caller only had a compact `LiveAgentRecord`.
+   */
+  private async ensurePendingQuestionsNotified(
+    paseo: PaseoApi,
+    subagentId: string,
+    snapHint?:
+      | {
+          id?: string;
+          parentAgentId?: string | null;
+          title?: string | null;
+          status?: string;
+          archivedAt?: string | null;
+          labels?: Record<string, string>;
+          pendingPermissions?: unknown[];
+        }
+      | null
+      | undefined,
+    existingLiveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<void> {
+    if (this.disposed) return;
+    type QuestionSnap = {
+      id?: string;
+      parentAgentId?: string | null;
+      title?: string | null;
+      status?: string;
+      archivedAt?: string | null;
+      labels?: Record<string, string>;
+      pendingPermissions?: unknown[];
+    };
+    let fullSnap: QuestionSnap | null =
+      snapHint && Array.isArray(snapHint.pendingPermissions) ? snapHint : null;
+    if (!fullSnap) {
+      const refreshed = await refreshAgentSafe(paseo, subagentId);
+      if (!refreshed.ok || !refreshed.agent) return;
+      fullSnap = refreshed.agent as QuestionSnap;
+    }
+    if (!fullSnap || !Array.isArray(fullSnap.pendingPermissions)) return;
+    for (const perm of fullSnap.pendingPermissions) {
+      if (!isQuestionPermission(perm)) continue;
+      const rec = perm as Record<string, unknown>;
+      const reqId = typeof rec.id === "string" ? rec.id.trim() : "";
+      if (!reqId) continue;
+      await this.notifySubagentQuestion({
+        paseo,
+        subagentId,
+        requestId: reqId,
+        subagentSnapshot: fullSnap,
+        requestInput: rec.input,
+        existingLiveMap,
+        requireConfirmedPending: true,
+      }).catch(() => {});
+    }
+  }
+
+  /**
+   * Cross-restart self-healing for persisted `interactiveRequests` (`question`):
+   * notifies the active coordinator for any still-pending unnotified question
+   * (including on running subagents) and prunes stale entries that disappeared
+   * while the plugin was offline.
+   */
+  private async reconcilePendingQuestions(
+    paseo: PaseoApi,
+    existingLiveMap?: Map<string, LiveAgentRecord>,
+  ): Promise<void> {
+    if (this.disposed) return;
+    const trackedQuestions = this.outbox
+      .listInteractiveRequests()
+      .filter((req) => req.kind === "question");
+    if (trackedQuestions.length === 0) return;
+
+    const byAgent = new Map<string, typeof trackedQuestions>();
+    for (const req of trackedQuestions) {
+      const list = byAgent.get(req.agentId) ?? [];
+      list.push(req);
+      byAgent.set(req.agentId, list);
+    }
+
+    for (const [subagentId, reqs] of byAgent.entries()) {
+      if (this.disposed) return;
+      const refreshed = await refreshAgentSafe(paseo, subagentId);
+      if (!refreshed.ok) continue;
+      const snap = refreshed.agent as {
+        id?: string;
+        parentAgentId?: string | null;
+        title?: string | null;
+        status?: string;
+        archivedAt?: string | null;
+        labels?: Record<string, string>;
+        pendingPermissions?: unknown[];
+      } | null;
+      if (!snap || snap.archivedAt || snap.status === "closed") {
+        for (const req of reqs) {
+          this.outbox.removeInteractiveRequest(subagentId, req.requestId);
+        }
+        continue;
+      }
+      const pendingList = Array.isArray(snap.pendingPermissions)
+        ? snap.pendingPermissions
+        : [];
+      for (const req of reqs) {
+        const matched = pendingList.find(
+          (p): p is Record<string, unknown> =>
+            Boolean(p && typeof p === "object") &&
+            (p as Record<string, unknown>).id === req.requestId,
+        );
+        if (!matched) {
+          this.outbox.removeInteractiveRequest(subagentId, req.requestId);
+          continue;
+        }
+        await this.notifySubagentQuestion({
+          paseo,
+          subagentId,
+          requestId: req.requestId,
+          subagentSnapshot: snap,
+          requestInput: matched.input,
+          existingLiveMap,
+          requireConfirmedPending: true,
+        }).catch(() => {});
+      }
+    }
   }
 
   /**
@@ -1563,6 +1866,12 @@ export class CoordinatorFailoverManager {
             snap,
             current.turnEpoch,
           );
+          await this.ensurePendingQuestionsNotified(
+            paseo,
+            current.childAgentId,
+            snap,
+            liveMap,
+          );
           return;
         }
         if (quiescence === "executing") {
@@ -1640,7 +1949,9 @@ export class CoordinatorFailoverManager {
   ): Promise<void> {
     if (this.disposed) return;
     if (!targetId) {
+      this.recoverOutbox = false;
       await this.reconcileDeferredTurns(paseo);
+      await this.reconcilePendingQuestions(paseo);
     }
     for (const rec of this.outbox.listPendingDeliveries()) {
       if (
@@ -2015,6 +2326,12 @@ export class CoordinatorFailoverManager {
                 member,
                 pendingRequestIds: reqIds,
               });
+              await this.ensurePendingQuestionsNotified(
+                paseo,
+                member.childAgentId,
+                stateToCheck,
+                freshLiveMap,
+              );
               membersChanged = true;
               continue;
             }
@@ -2410,6 +2727,12 @@ export class CoordinatorFailoverManager {
                 item,
                 pendingRequestIds: reqIds,
               });
+              await this.ensurePendingQuestionsNotified(
+                paseo,
+                item.childAgentId,
+                rec,
+                liveMap,
+              );
               changed = true;
               continue;
             }
@@ -2595,6 +2918,12 @@ export class CoordinatorFailoverManager {
             item,
             pendingRequestIds: reqIds,
           });
+          await this.ensurePendingQuestionsNotified(
+            paseo,
+            item.childAgentId,
+            stateToCheck,
+            liveMap,
+          );
           removedOrDemotedAny = true;
           continue;
         }
@@ -4022,6 +4351,12 @@ export class CoordinatorFailoverManager {
         pendingRequestIds,
         deferredAt: new Date(this.now()).toISOString(),
       });
+      await this.ensurePendingQuestionsNotified(
+        paseo,
+        agent.id,
+        liveMap.get(agent.id) ?? childSnapForCheck,
+        liveMap,
+      );
       return;
     }
 
@@ -6561,6 +6896,7 @@ export class CoordinatorFailoverManager {
     this.pendingBridgeChildren.clear();
     this.providerCooldownUntil.clear();
     this.handledNotices.clear();
+    this.inFlightQuestionNotices.clear();
     this.agentLatestTurnEndArrival.clear();
     this.turnRosterStates.clear();
     this.treeLocks.clear();

@@ -5844,6 +5844,11 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     },
   };
 
+  const resultMessages = () =>
+    env.sentMessages.filter(
+      (m) => !m.text.includes("[Team Subagent Question]"),
+    );
+
   await manager.onTurnEnded(
     {
       agent: opsHookAgent,
@@ -5853,10 +5858,16 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     0,
     "Turn 0 with pending async question must not be delivered",
   );
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "unnotified pending async question self-heals to coordinator",
+  );
+  assert.match(env.sentMessages[0].text, /\[Team Subagent Question\]/);
 
   // 2. Question answered -> Turn 1 is already running when a delayed Turn 0 callback arrives -> still suppressed!
   env.agents.get("ops-async")!.pendingPermissions = [];
@@ -5871,7 +5882,7 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     0,
     "Turn 0 superseded by active Turn 1 must not be delivered",
   );
@@ -5896,9 +5907,9 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 1);
-  assert.match(env.sentMessages[0].text, /Deployment verified healthy/);
-  assert.doesNotMatch(env.sentMessages[0].text, /waiting on confirmation/);
+  assert.equal(resultMessages().length, 1);
+  assert.match(resultMessages()[0].text, /Deployment verified healthy/);
+  assert.doesNotMatch(resultMessages()[0].text, /waiting on confirmation/);
 
   // 4. Parallel group: sub-a buffers stale Turn 0, then user UI answer restarts sub-a Turn 1,
   //    then sub-b finishes -> flushBufferedBatchLocked MUST evict sub-a's stale Turn 0 and keep waiting for sub-a Turn 1!
@@ -5968,7 +5979,7 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     1,
     "rev-a Turn 0 buffered while rev-b runs",
   );
@@ -6010,7 +6021,7 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     1,
     "rev-b must keep waiting after evicting rev-a's obsolete Turn 0",
   );
@@ -6047,11 +6058,11 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 2);
-  assert.match(env.sentMessages[1].text, /\[Team Parallel Results\]/);
-  assert.match(env.sentMessages[1].text, /FRESH_TURN_1_APPROVE/);
+  assert.equal(resultMessages().length, 2);
+  assert.match(resultMessages()[1].text, /\[Team Parallel Results\]/);
+  assert.match(resultMessages()[1].text, /FRESH_TURN_1_APPROVE/);
   assert.doesNotMatch(
-    env.sentMessages[1].text,
+    resultMessages()[1].text,
     /STALE_TURN_0_RESULT_SHOULD_BE_EVICTED/,
   );
 
@@ -6120,7 +6131,7 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     2,
     "dev-deny-b buffered waiting on dev-deny-a",
   );
@@ -6156,7 +6167,8 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 2);
+  assert.equal(resultMessages().length, 2);
+  assert.match(env.sentMessages.at(-1)!.text, /\[Team Subagent Question\]/);
 
   // Question dismissed -> dev-deny-a stays idle with no pending permissions ->
   // deferred Turn 0 joins dev-deny-b and flushes cleanly in one parallel batch!
@@ -6168,12 +6180,13 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     behavior: "deny",
     subagentSnapshot: { status: "idle", pendingPermissions: [] },
   });
-  assert.equal(env.sentMessages.length, 3);
-  assert.match(env.sentMessages[2].text, /\[Team Parallel Results\]/);
-  assert.match(env.sentMessages[2].text, /Module B finished/);
-  assert.match(env.sentMessages[2].text, /BLOCKED waiting on q-deny-1/);
+  assert.equal(resultMessages().length, 3);
+  assert.match(resultMessages()[2].text, /\[Team Parallel Results\]/);
+  assert.match(resultMessages()[2].text, /Module B finished/);
+  assert.match(resultMessages()[2].text, /BLOCKED waiting on q-deny-1/);
 
   // Idempotent duplicate permission.after fire produces ZERO extra messages
+  const countBeforeDup = env.sentMessages.length;
   await manager.onPermissionResolved(
     {
       agent: {
@@ -6194,7 +6207,7 @@ test("Assignment Quiescence suppresses stale async-question Turn 0 across single
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 3);
+  assert.equal(env.sentMessages.length, countBeforeDup);
 });
 
 test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL APPROVED, lock-entry seq catches overtaken turns, and pendingDeliveries strips restarted members", async (t) => {
@@ -6262,11 +6275,21 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
       [TEAM_DISPATCHED_METADATA_KEY]: true,
     },
   };
+  const resultMessages = () =>
+    env.sentMessages.filter(
+      (m) => !m.text.includes("[Team Subagent Question]"),
+    );
   await manager.onTurnEnded(
     { agent: soloHookAgent, turnId: "solo-t0", outcome: { kind: "completed" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 0, "staged while question pending");
+  assert.equal(resultMessages().length, 0, "staged while question pending");
+  assert.equal(
+    env.sentMessages.length,
+    1,
+    "unnotified question self-heals to coordinator",
+  );
+  assert.match(env.sentMessages[0].text, /\[Team Subagent Question\]/);
 
   // User clicks Deny in UI -> permission card disappears, agent stays idle -> permission.after delivers Turn 0!
   env.agents.get("solo-deny")!.pendingPermissions = [];
@@ -6278,8 +6301,8 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 1);
-  assert.match(env.sentMessages[0].text, /Turn 0 findings before question/);
+  assert.equal(resultMessages().length, 1);
+  assert.match(resultMessages()[0].text, /Turn 0 findings before question/);
 
   // --- B2: Idle peer with pending question counts as incomplete (no premature ALL APPROVED) ---
   env.agents.set("rev-q-wait", {
@@ -6351,20 +6374,20 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     1,
     "rev-ok-done must hold while rev-q-wait has pending question",
   );
 
   // Even after timeout flush, rev-q-wait is reported still in progress and ALL APPROVED is forbidden!
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal(env.sentMessages.length, 2);
-  assert.doesNotMatch(env.sentMessages[1].text, /ALL APPROVED/);
+  assert.equal(resultMessages().length, 2);
+  assert.doesNotMatch(resultMessages()[1].text, /ALL APPROVED/);
   assert.doesNotMatch(
-    env.sentMessages[1].text,
+    resultMessages()[1].text,
     /All reviewers for this round have reported/,
   );
-  assert.match(env.sentMessages[1].text, /`rev-q-wait`/);
+  assert.match(resultMessages()[1].text, /`rev-q-wait`/);
   env.agents.get("rev-q-wait")!.pendingPermissions = [];
 
   // --- B3: Stale Turn 0 waiting on tree lock is rejected when Turn 1 already started & completed ---
@@ -6435,9 +6458,9 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
   releaseLock();
   await Promise.all([lockBlocker, t0Promise, t1Promise]);
 
-  assert.equal(env.sentMessages.length, 3);
-  assert.match(env.sentMessages[2].text, /FRESH_RACE_T1/);
-  assert.doesNotMatch(env.sentMessages[2].text, /STALE_RACE_T0/);
+  assert.equal(resultMessages().length, 3);
+  assert.match(resultMessages()[2].text, /FRESH_RACE_T1/);
+  assert.doesNotMatch(resultMessages()[2].text, /STALE_RACE_T0/);
 
   // --- B4: pendingDeliveries strips restarted member and rebuilds prompt on retry ---
   let failCoordSend = true;
@@ -6557,7 +6580,7 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
     flakyPaseo as never,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     3,
     "delivery failed and queued for retry",
   );
@@ -6572,7 +6595,7 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
   failCoordSend = false;
   await manager.flushPendingDeliveries(flakyPaseo as never);
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     3,
     "b4-b returns to bufferedBatches to wait for b4-a Turn 1",
   );
@@ -6604,10 +6627,10 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
     },
     flakyPaseo as never,
   );
-  assert.equal(env.sentMessages.length, 4);
-  assert.match(env.sentMessages[3].text, /B4_B_VALID_T0/);
-  assert.match(env.sentMessages[3].text, /B4_A_FRESH_T1/);
-  assert.doesNotMatch(env.sentMessages[3].text, /B4_A_STALE_T0/);
+  assert.equal(resultMessages().length, 4);
+  assert.match(resultMessages()[3].text, /B4_B_VALID_T0/);
+  assert.match(resultMessages()[3].text, /B4_A_FRESH_T1/);
+  assert.doesNotMatch(resultMessages()[3].text, /B4_A_STALE_T0/);
 
   // Also verify pre-eviction via tracked question `allow` rebuilds rec.prompt before retry!
   failCoordSend = true;
@@ -6697,7 +6720,7 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
     },
     flakyPaseo as never,
   );
-  assert.equal(env.sentMessages.length, 4);
+  assert.equal(resultMessages().length, 4);
 
   // Tracked interactive question allow evicts b4-c from pendingDeliveries before retry runs
   manager.trackInteractivePermission({
@@ -6715,9 +6738,9 @@ test("B1/B2/B3/B4: UI deny delivers deferred Turn 0, pending question blocks ALL
   );
   failCoordSend = false;
   await manager.flushPendingDeliveries(flakyPaseo as never);
-  assert.equal(env.sentMessages.length, 5);
-  assert.match(env.sentMessages[4].text, /B4_D_SURVIVOR/);
-  assert.doesNotMatch(env.sentMessages[4].text, /B4_C_EVICTED_ON_ALLOW/);
+  assert.equal(resultMessages().length, 5);
+  assert.match(resultMessages()[4].text, /B4_D_SURVIVOR/);
+  assert.doesNotMatch(resultMessages()[4].text, /B4_C_EVICTED_ON_ALLOW/);
 });
 
 test("B7/B8/A1/A2/A3: disk-save failure delivers full text, 120-blocker index stays capped, redaction is ReDoS-safe, snapshot title fallback works, and LRU refreshes on same hash", async (t) => {
@@ -7654,11 +7677,17 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     background: false,
     metadata: subMeta,
   };
+  const resultMessages = () =>
+    env.sentMessages.filter(
+      (m) => !m.text.includes("[Team Subagent Question]"),
+    );
   await m1.onTurnEnded(
     { agent: a1aHook, turnId: "a1a-t0", outcome: { kind: "completed" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 0);
+  assert.equal(resultMessages().length, 0);
+  assert.equal(env.sentMessages.length, 1);
+  assert.match(env.sentMessages[0].text, /\[Team Subagent Question\]/);
   m1.dispose();
 
   // New manager on same configDir simulates daemon restart / plugin reload
@@ -7669,8 +7698,8 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     { agent: a1aHook, requestId: "q-a1a", resolution: { behavior: "deny" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 1);
-  assert.match(env.sentMessages[0].text, /A1A_PERSISTED_TURN_0/);
+  assert.equal(resultMessages().length, 1);
+  assert.match(resultMessages()[0].text, /A1A_PERSISTED_TURN_0/);
 
   // --- A1b: Restart misses permission.after while offline -> flushPendingDeliveries auto-reconciles ---
   env.agents.set("sub-a1b", {
@@ -7723,8 +7752,8 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
   const m3 = new CoordinatorFailoverManager({ configDir: cfgDir });
   t.after(() => m3.dispose());
   await m3.flushPendingDeliveries(env.paseo);
-  assert.equal(env.sentMessages.length, 2);
-  assert.match(env.sentMessages[1].text, /A1B_OFFLINE_RECOVERED_TURN_0/);
+  assert.equal(resultMessages().length, 2);
+  assert.match(resultMessages()[1].text, /A1B_OFFLINE_RECOVERED_TURN_0/);
 
   // --- A2a: Buffered parallel item demotes losslessly to deferredTurns on late question, recovers on deny ---
   env.agents.set("rev-a2a", {
@@ -7787,7 +7816,7 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     env.paseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     2,
     "rev-a2a buffered while rev-a2b runs",
   );
@@ -7823,8 +7852,10 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     },
     env.paseo,
   );
-  // rev-a2a demoted to deferredTurns, so rev-a2b stays buffered waiting on rev-a2a!
-  assert.equal(env.sentMessages.length, 2);
+  // rev-a2a demoted to deferredTurns (and its late unnotified question self-healed),
+  // so rev-a2b stays buffered waiting on rev-a2a!
+  assert.equal(resultMessages().length, 2);
+  assert.match(env.sentMessages.at(-1)!.text, /q-a2a-late/);
 
   // User denies q-a2a-late with no new turn -> rev-a2a recovers and merges with rev-a2b!
   env.agents.get("rev-a2a")!.pendingPermissions = [];
@@ -7836,9 +7867,9 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 3);
-  assert.match(env.sentMessages[2].text, /A2A_DEMOTED_THEN_RECOVERED/);
-  assert.match(env.sentMessages[2].text, /A2B_SIBLING_DONE/);
+  assert.equal(resultMessages().length, 3);
+  assert.match(resultMessages()[2].text, /A2A_DEMOTED_THEN_RECOVERED/);
+  assert.match(resultMessages()[2].text, /A2B_SIBLING_DONE/);
 
   // --- A2b: PendingDelivery demotes losslessly on late question, recovers on deny ---
   let failSendA2b = true;
@@ -7912,15 +7943,16 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     },
     flakyA2bPaseo,
   );
-  assert.equal(env.sentMessages.length, 3);
+  assert.equal(resultMessages().length, 3);
 
-  // Before retry succeeds, late question appears -> demotes to deferredTurns!
+  // Before retry succeeds, late question appears -> demotes to deferredTurns and notifies question!
   failSendA2b = false;
   env.agents.get("solo-a2b")!.pendingPermissions = [
     { id: "q-solo-a2b", kind: "question", name: "request_user_input_async" },
   ];
   await m3.flushPendingDeliveries(flakyA2bPaseo);
-  assert.equal(env.sentMessages.length, 3, "must demote instead of sending");
+  assert.equal(resultMessages().length, 3, "must demote instead of sending");
+  assert.match(env.sentMessages.at(-1)!.text, /q-solo-a2b/);
 
   // User denies q-solo-a2b -> Turn 0 recovers and delivers!
   env.agents.get("solo-a2b")!.pendingPermissions = [];
@@ -7932,8 +7964,8 @@ test("Domain A1/A2: deferredTurns persist across restart (UI deny & missed permi
     },
     flakyA2bPaseo,
   );
-  assert.equal(env.sentMessages.length, 4);
-  assert.match(env.sentMessages[3].text, /A2B_PENDING_DEMOTED_RECOVERED/);
+  assert.equal(resultMessages().length, 4);
+  assert.match(resultMessages()[3].text, /A2B_PENDING_DEMOTED_RECOVERED/);
 });
 
 test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool/t0, pre-failover fence blocks stale 429, pre-send gate fails closed & refreshes ALL APPROVED, and plan cards defer cleanly", async (t) => {
@@ -8418,15 +8450,20 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     background: false,
     metadata: subMeta,
   };
+  const resultMessages = () =>
+    env.sentMessages.filter(
+      (m) => !m.text.includes("[Team Subagent Question]"),
+    );
   await manager.onTurnEnded(
     { agent: a6bHook, turnId: "a6b-race-t0", outcome: { kind: "completed" } },
     refetchRacePaseo,
   );
   assert.equal(
-    env.sentMessages.length,
+    resultMessages().length,
     2,
     "must defer when question mounted during timeline.refetch",
   );
+  assert.match(env.sentMessages.at(-1)!.text, /q-refetch-race/);
   env.agents.get("sub-a6b")!.pendingPermissions = [];
   await manager.onPermissionResolved(
     {
@@ -8436,8 +8473,8 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 3);
-  assert.match(env.sentMessages[2].text, /A6B_DEFERRED_DURING_REFETCH/);
+  assert.equal(resultMessages().length, 3);
+  assert.match(resultMessages()[2].text, /A6B_DEFERRED_DURING_REFETCH/);
 
   // --- A7: Codex `kind: "plan"` on idle subagent defers (never dropped as running!),
   //         recovers on deny, and invalidates on allow -> Turn 1 ---
@@ -8487,7 +8524,7 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     { agent: planHook, turnId: "plan-t0", outcome: { kind: "completed" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 3, "deferred while plan card pending");
+  assert.equal(resultMessages().length, 3, "deferred while plan card pending");
 
   // User denies plan-a7-1 with no new turn -> Turn 0 recovers!
   env.agents.get("sub-plan-a7")!.pendingPermissions = [];
@@ -8499,8 +8536,8 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 4);
-  assert.match(env.sentMessages[3].text, /A7_PLAN_TURN_0_PROPOSAL/);
+  assert.equal(resultMessages().length, 4);
+  assert.match(resultMessages()[3].text, /A7_PLAN_TURN_0_PROPOSAL/);
 
   // Second plan card: user approves (allow) -> Turn 0 invalidated -> Turn 1 delivers!
   manager.onTurnStarted("sub-plan-a7", "plan-t2");
@@ -8522,7 +8559,7 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     { agent: planHook, turnId: "plan-t2", outcome: { kind: "completed" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 4);
+  assert.equal(resultMessages().length, 4);
 
   env.agents.get("sub-plan-a7")!.pendingPermissions = [];
   await manager.onPermissionResolved(
@@ -8544,9 +8581,9 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     { agent: planHook, turnId: "plan-t3", outcome: { kind: "completed" } },
     env.paseo,
   );
-  assert.equal(env.sentMessages.length, 5);
-  assert.match(env.sentMessages[4].text, /A7_PLAN_T3_EXECUTED_FINAL/);
-  assert.doesNotMatch(env.sentMessages[4].text, /A7_PLAN_T2_SUPERSEDED/);
+  assert.equal(resultMessages().length, 5);
+  assert.match(resultMessages()[4].text, /A7_PLAN_T3_EXECUTED_FINAL/);
+  assert.doesNotMatch(resultMessages()[4].text, /A7_PLAN_T2_SUPERSEDED/);
 
   // --- A6c (member refresh throw Fail-Closed + zero-await sync final check before send) ---
   let failRefreshMember = true;
@@ -8630,11 +8667,11 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     a6cPaseo,
   );
   // First attempt fails refresh (Fail-Closed!) -> does not send; retry after recovery delivers!
-  assert.equal(env.sentMessages.length, 5);
+  assert.equal(resultMessages().length, 5);
   failRefreshMember = false;
   await manager.flushPendingDeliveries(a6cPaseo);
-  assert.equal(env.sentMessages.length, 6);
-  assert.match(env.sentMessages[5].text, /A6C_MEMBER_REFRESH_RECOVERED/);
+  assert.equal(resultMessages().length, 6);
+  assert.match(resultMessages()[5].text, /A6C_MEMBER_REFRESH_RECOVERED/);
 
   // Zero-await sync final check catches turn started right before send!
   env.agents.set("sub-a6c-sync", {
@@ -8694,7 +8731,7 @@ test("Domain A3/A4/A5/A6/A7: epoch-scoped eviction isolates A1 from late q0/tool
     },
     syncRacePaseo,
   );
-  assert.equal(env.sentMessages.length, 6, "sync final check aborted stale T0");
+  assert.equal(resultMessages().length, 6, "sync final check aborted stale T0");
 });
 
 test("compaction barrier defers single-subagent callbacks and notices during /compact until post-compact reload finishes, then flushes with refresh prefix", async (t) => {

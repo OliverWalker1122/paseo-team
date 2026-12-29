@@ -76,12 +76,20 @@ function createServerHarness(
   t: test.TestContext,
   opts?: {
     permissionNotifyDelayMs?: number;
+    questionNotifyDelaysMs?: readonly number[];
+    startupRecoveryDelayMs?: number;
+    exposeServerPaseo?: boolean;
+    supportsPermissionDecisionHook?: boolean;
+    configRoot?: string;
     reload?: () => Promise<void>;
     onPermissionResponse?: () => void;
   },
 ) {
   const onPermissionResponse = opts?.onPermissionResponse;
-  const baseDir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-v7-int-"));
+  const ownsBaseDir = !opts?.configRoot;
+  const baseDir =
+    opts?.configRoot ??
+    mkdtempSync(path.join(os.tmpdir(), "paseo-team-v7-int-"));
   const prevCfg = process.env.XDG_CONFIG_HOME;
   const workspaceDir = path.join(baseDir, "workspace");
   mkdirSync(workspaceDir, { recursive: true });
@@ -306,6 +314,10 @@ function createServerHarness(
   };
 
   const serverMock = {
+    ...(opts?.exposeServerPaseo ? { paseo: paseoMock } : {}),
+    ...(opts?.supportsPermissionDecisionHook
+      ? { registerAccessAuthenticator: () => () => {} }
+      : {}),
     handle(def: { name: string }, handler: RpcHandler) {
       rpcs.set(def.name, handler);
     },
@@ -315,16 +327,32 @@ function createServerHarness(
     },
   };
 
-  const dispose = contribute(serverMock as never, opts);
+  const dispose = contribute(serverMock as never, {
+    ...opts,
+    questionNotifyDelaysMs: opts?.questionNotifyDelaysMs ?? [0, 5, 10],
+  });
   t.after(() => {
     dispose();
     if (prevCfg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = prevCfg;
-    rmSync(baseDir, { recursive: true, force: true });
+    if (ownsBaseDir) {
+      rmSync(baseDir, { recursive: true, force: true });
+    }
   });
+
+  const waitForCondition = async (
+    predicate: () => boolean,
+    timeoutMs = 500,
+  ) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
 
   const controller = new AbortController();
   return {
+    baseDir,
     workspaceDir,
     hooks,
     rpcs,
@@ -337,6 +365,8 @@ function createServerHarness(
     sdk,
     paseo: paseoMock,
     listRequests,
+    waitForCondition,
+    dispose,
     getStreamStats: () => ({ streamListCalls, streamReleased }),
     emitAgentUpsert: (agent: Record<string, unknown>) => {
       agentDirectory.set(String(agent.id), agent);
@@ -1322,6 +1352,7 @@ test("subagent question events route to active coordinator and scoped respond_to
       },
     },
   });
+  await h.waitForCondition(() => h.sentMessages.length >= 1);
   assert.equal(h.sentMessages.length, 1);
   assert.equal(h.sentMessages[0].agentId, "coord-q");
   assert.match(h.sentMessages[0].text, /\[Team Subagent Question\]/);
@@ -1349,6 +1380,7 @@ test("subagent question events route to active coordinator and scoped respond_to
       },
     },
   });
+  await new Promise((r) => setTimeout(r, 25));
   assert.equal(h.sentMessages.length, 1);
 
   // 3. Active coordinator calling respond_to_permission for its own subagent's pending QUESTION -> auto-allowed!
@@ -1428,6 +1460,7 @@ test("subagent question events route to active coordinator and scoped respond_to
       input: { questions: [{ header: "Question 2", title: "Confirm format" }] },
     },
   });
+  await h.waitForCondition(() => h.sentMessages.length >= 2);
   assert.equal(h.sentMessages.length, 2);
   assert.equal(h.sentMessages[1].agentId, "coord-q-next");
   assert.match(h.sentMessages[1].text, /mcp__paseo__paseo_team_answer/);
@@ -2514,6 +2547,7 @@ test("permission stall alert extracts redacted description and command/path summ
       input: { questions: [{ id: "0", header: "Q1", question: "Proceed?" }] },
     },
   });
+  await h.waitForCondition(() => h.sentMessages.length >= 2);
   assert.equal(h.sentMessages.length, 2);
   assert.match(h.sentMessages[1].text, /\(devops · DevOps \(prod\)\)/);
 });
@@ -2774,11 +2808,19 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     turnId: "rev2-t0",
     outcome: { kind: "completed" },
   });
+  const resultMsgs = () =>
+    h.sentMessages.filter((m) => !m.text.includes("[Team Subagent Question]"));
   assert.equal(
-    h.sentMessages.length,
+    resultMsgs().length,
     0,
     "Turn 0 with pending question must be suppressed",
   );
+  assert.equal(
+    h.sentMessages.length,
+    1,
+    "unnotified question self-heals on deferred turn",
+  );
+  assert.match(h.sentMessages[0].text, /q-e2e-1/);
 
   // Coordinator answers via paseo_team_answer -> closes card
   const ansRes = await answerTool.execute(
@@ -2818,10 +2860,10 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     turnId: "rev2-t1",
     outcome: { kind: "completed" },
   });
-  assert.equal(h.sentMessages.length, 1);
-  assert.match(h.sentMessages[0].text, /Code Reviewer #2/);
-  assert.match(h.sentMessages[0].text, /Final review complete/);
-  assert.doesNotMatch(h.sentMessages[0].text, /BLOCKED waiting on q-e2e-1/);
+  assert.equal(resultMsgs().length, 1);
+  assert.match(resultMsgs()[0].text, /Code Reviewer #2/);
+  assert.match(resultMsgs()[0].text, /Final review complete/);
+  assert.doesNotMatch(resultMsgs()[0].text, /BLOCKED waiting on q-e2e-1/);
 
   // 4. Parallel batch + `paseo_team_answer` allow evicts stale buffered Turn 0 synchronously,
   //    and `paseo_team_answer` deny flushes waiting sibling cleanly without hanging!
@@ -2870,11 +2912,7 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     turnId: "deva-t0",
     outcome: { kind: "completed" },
   });
-  assert.equal(
-    h.sentMessages.length,
-    1,
-    "devA Turn 0 buffered while devB runs",
-  );
+  assert.equal(resultMsgs().length, 1, "devA Turn 0 buffered while devB runs");
 
   // Question card appears on devA -> coordinator answers with allow -> evicts devA's buffered Turn 0!
   h.agentDirectory.get(devAId)!.pendingPermissions = [
@@ -2914,7 +2952,7 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     outcome: { kind: "completed" },
   });
   assert.equal(
-    h.sentMessages.length,
+    resultMsgs().length,
     1,
     "devB waits for devA Turn 1 after stale devA Turn 0 was evicted",
   );
@@ -2938,10 +2976,10 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     turnId: "deva-t1",
     outcome: { kind: "completed" },
   });
-  assert.equal(h.sentMessages.length, 2);
-  assert.match(h.sentMessages[1].text, /DEV_B_DONE/);
-  assert.match(h.sentMessages[1].text, /DEV_A_TURN_1_DONE/);
-  assert.doesNotMatch(h.sentMessages[1].text, /OBSOLETE_DEV_A_TURN_0/);
+  assert.equal(resultMsgs().length, 2);
+  assert.match(resultMsgs()[1].text, /DEV_B_DONE/);
+  assert.match(resultMsgs()[1].text, /DEV_A_TURN_1_DONE/);
+  assert.doesNotMatch(resultMsgs()[1].text, /OBSOLETE_DEV_A_TURN_0/);
 
   // 5. Kickoff RPC seeds lastSeenRoster -> preset switch -> next callback prepends [Team Roster Updated]
   const coordKick = {
@@ -3097,13 +3135,17 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     background: false,
     metadata: h.agentDirectory.get(uiDenySubId)!.metadata,
   };
-  const beforeUiDeny = h.sentMessages.length;
+  const beforeUiDenyResults = resultMsgs().length;
   await h.invokeHook("agent.turn.after", {
     agent: uiDenyHookAgent,
     turnId: "uideny-t0",
     outcome: { kind: "completed" },
   });
-  assert.equal(h.sentMessages.length, beforeUiDeny);
+  assert.equal(resultMsgs().length, beforeUiDenyResults);
+  assert.match(
+    h.sentMessages.at(-1)?.text ?? "",
+    /\[Team Subagent Question\][\s\S]*q-ui-deny-e2e/,
+  );
 
   h.agentDirectory.get(uiDenySubId)!.pendingPermissions = [];
   await h.invokeHook("agent.permission.after", {
@@ -3111,8 +3153,8 @@ test("integration: Assignment Quiescence + Roster Hash sync + slot-mismatch guar
     requestId: "q-ui-deny-e2e",
     resolution: { behavior: "deny" },
   });
-  assert.equal(h.sentMessages.length, beforeUiDeny + 1);
-  assert.match(h.sentMessages.at(-1)!.text, /UI_DENY_STAGED_TURN_0/);
+  assert.equal(resultMsgs().length, beforeUiDenyResults + 1);
+  assert.match(resultMsgs().at(-1)!.text, /UI_DENY_STAGED_TURN_0/);
 });
 
 test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle, cancellable permission watches with exact id + secondary refresh, and answer(deny) text sync", async (t) => {
@@ -3488,6 +3530,9 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
   h.timelines.set(subC3.id, [
     { item: { type: "assistant_message", text: "C3_DEFERRED_TURN_0_BODY" } },
   ]);
+  const resultMsgsC3 = () =>
+    h.sentMessages.filter((m) => !m.text.includes("[Team Subagent Question]"));
+  const beforeC3Results = resultMsgsC3().length;
   await h.invokeHook("agent.turn.after", {
     agent: {
       id: subC3.id,
@@ -3502,7 +3547,15 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
     turnId: "c3-e2e-t0",
     outcome: { kind: "completed" },
   });
-  assert.equal(h.sentMessages.length, 2, "deferred while question pending");
+  assert.equal(
+    resultMsgsC3().length,
+    beforeC3Results,
+    "deferred while question pending",
+  );
+  assert.match(
+    h.sentMessages.at(-1)?.text ?? "",
+    /\[Team Subagent Question\][\s\S]*q-c3-e2e/,
+  );
 
   const c3DenyRes = await answerTool.execute(
     { agentId: subC3.id, requestId: "q-c3-e2e", behavior: "deny" },
@@ -3515,6 +3568,341 @@ test("integration Domain A7 & C2 & C3: plan stall alerts & defer/deny lifecycle,
   );
   assert.doesNotMatch(c3DenyRes.text ?? "", /paseo_team_dispatch/);
   assert.equal(c3DenyRes.structuredContent?.pendingTurnReport, true);
-  assert.equal(h.sentMessages.length, 3);
-  assert.match(h.sentMessages[2].text, /C3_DEFERRED_TURN_0_BODY/);
+  assert.equal(resultMsgsC3().length, beforeC3Results + 1);
+  assert.match(resultMsgsC3().at(-1)!.text, /C3_DEFERRED_TURN_0_BODY/);
+});
+
+test("Paseo 0.23 blocking agent.permission.before delivers post-registration questions, ignores resolved cards, survives fast turn.after, self-heals on reload, and returns native decisions", async (t) => {
+  const sharedRoot = mkdtempSync(
+    path.join(os.tmpdir(), "paseo-team-023-timing-"),
+  );
+  t.after(() => rmSync(sharedRoot, { recursive: true, force: true }));
+
+  const h = createServerHarness(t, {
+    configRoot: sharedRoot,
+    questionNotifyDelaysMs: [5, 15, 30],
+    startupRecoveryDelayMs: 5,
+    exposeServerPaseo: true,
+    supportsPermissionDecisionHook: true,
+  });
+
+  const coord = {
+    id: "coord-023",
+    workspaceId: "wks_023",
+    cwd: h.workspaceDir,
+    provider: "antigravity",
+    title: "Paseo 0.23 Timing",
+    status: "idle",
+    metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+  };
+  h.agentDirectory.set(coord.id, coord);
+
+  // 1. Exact Paseo 0.23.0 order: agent.permission.before runs BEFORE request enters pendingPermissions!
+  const dev1 = {
+    id: "dev-023-1",
+    workspaceId: "wks_023",
+    parentAgentId: coord.id,
+    cwd: h.workspaceDir,
+    provider: "codex",
+    title: "Developer (0.23 timing)",
+    status: "running",
+    activeTurn: { turnId: "turn-023-1" },
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [] as Array<Record<string, unknown>>,
+  };
+  h.agentDirectory.set(dev1.id, dev1);
+
+  const q1 = {
+    id: "perm-023-q1",
+    kind: "question",
+    provider: "codex",
+    name: "request_user_input_async",
+    input: {
+      questions: [
+        { id: "0", header: "Question 1", question: "Allow temp git repo?" },
+      ],
+    },
+  };
+  const q1Decision = await h.invokeHook("agent.permission.before", {
+    agent: dev1,
+    request: q1,
+  });
+  assert.equal(q1Decision, undefined, "questions must pass through");
+  // Daemon registers the pending permission only AFTER agent.permission.before returns!
+  dev1.pendingPermissions.push(q1);
+
+  await h.waitForCondition(() => h.sentMessages.length >= 1);
+  assert.equal(h.sentMessages.length, 1);
+  assert.equal(h.sentMessages[0].agentId, coord.id);
+  assert.match(h.sentMessages[0].text, /\[Team Subagent Question\]/);
+  assert.match(h.sentMessages[0].text, /perm-023-q1/);
+  assert.match(h.sentMessages[0].text, /Allow temp git repo\?/);
+
+  // 2. Question never registered (e.g., sibling plugin resolved it) -> zero phantom notices
+  const qPhantom = {
+    id: "perm-023-phantom",
+    kind: "question",
+    provider: "codex",
+    name: "request_user_input_async",
+    input: {
+      questions: [{ id: "0", header: "Q", question: "Should not send" }],
+    },
+  };
+  await h.invokeHook("agent.permission.before", {
+    agent: dev1,
+    request: qPhantom,
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(
+    h.sentMessages.length,
+    1,
+    "resolved-in-before question must never send a phantom notice",
+  );
+
+  // 3. Fast async question + immediate turn.after race -> question watch not cancelled,
+  //    turn deferred, and coordinator gets [Team Subagent Question] EXACTLY ONCE.
+  const dev2 = {
+    id: "dev-023-2",
+    workspaceId: "wks_023",
+    parentAgentId: coord.id,
+    cwd: h.workspaceDir,
+    provider: "codex",
+    title: "Developer (fast end)",
+    status: "running",
+    activeTurn: { turnId: "turn-023-2" },
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [] as Array<Record<string, unknown>>,
+  };
+  h.agentDirectory.set(dev2.id, dev2);
+  h.timelines.set(dev2.id, [
+    {
+      item: { type: "assistant_message", text: "DEV2_FINAL_REPORT_BODY" },
+    },
+  ]);
+
+  const q2 = {
+    id: "perm-023-q2",
+    kind: "question",
+    provider: "codex",
+    name: "request_user_input_async",
+    input: {
+      questions: [{ id: "0", header: "Question 1", question: "Keep archive?" }],
+    },
+  };
+  await h.invokeHook("agent.turn.before", {
+    agent: dev2,
+    turnId: "turn-023-2",
+  });
+  await h.invokeHook("agent.permission.before", { agent: dev2, request: q2 });
+  dev2.pendingPermissions.push(q2);
+  dev2.status = "idle";
+  dev2.activeTurn = null as never;
+  await h.invokeHook("agent.turn.after", {
+    agent: dev2,
+    turnId: "turn-023-2",
+    outcome: { kind: "completed" },
+  });
+  await new Promise((r) => setTimeout(r, 60));
+
+  const q2Notices = h.sentMessages.filter((m) =>
+    m.text.includes("perm-023-q2"),
+  );
+  assert.equal(q2Notices.length, 1, "q2 must be delivered exactly once");
+  assert.equal(
+    h.sentMessages.some((m) => m.text.includes("DEV2_FINAL_REPORT_BODY")),
+    false,
+    "dev2 turn report stays deferred until q2 is closed",
+  );
+
+  // 4. Paseo 0.23.0 native decision return values (no respondToPermission side-call!)
+  const beforeResp = h.permissionResponses.length;
+  const allowDecision = await h.invokeHook("agent.permission.before", {
+    agent: coord,
+    request: {
+      id: "perm-023-allow",
+      kind: "tool",
+      toolName: "mcp_paseo_paseo_team_dispatch",
+      actions: [{ id: "a1", behavior: "allow" }],
+    },
+  });
+  const denyDecision = await h.invokeHook("agent.permission.before", {
+    agent: coord,
+    request: {
+      id: "perm-023-deny",
+      kind: "tool",
+      toolName: "mcp_paseo_create_agent",
+      actions: [{ id: "d1", behavior: "deny" }],
+    },
+  });
+  assert.deepEqual(allowDecision, { type: "allow" });
+  assert.equal(
+    (denyDecision as { type?: string; message?: string })?.type,
+    "deny",
+  );
+  assert.match(
+    (denyDecision as { message?: string })?.message ?? "",
+    /paseo_team_dispatch/,
+  );
+  assert.equal(
+    h.permissionResponses.length,
+    beforeResp,
+    "decision hook mode must return decision instead of calling respondToPermission",
+  );
+
+  // 5. Cross-reload startup self-healing via server.paseo:
+  //    simulate an already-stuck deferredTurn + unnotified question persisted from before upgrade.
+  h.dispose();
+  const outboxPath = path.join(
+    sharedRoot,
+    "config",
+    "paseo-team",
+    "delivery-outbox.json",
+  );
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const outbox = JSON.parse(readFileSync(outboxPath, "utf8")) as Record<
+    string,
+    unknown
+  >;
+  (outbox.deferredTurns as Record<string, unknown>)["dev-023-stuck"] = {
+    childAgentId: "dev-023-stuck",
+    parentId: coord.id,
+    treeKey: coord.id,
+    batchKey: null,
+    isPluginDispatched: true,
+    turnEpoch: 1,
+    turnId: "turn-stuck-1",
+    item: {
+      deliveryItemKey: "dev-023-stuck:turn-stuck-1",
+      childAgentId: "dev-023-stuck",
+      role: "developer",
+      title: "Stuck Dev",
+      outcomeKind: "completed",
+      summary: "STUCK_DEV_FINAL_REPORT",
+      verdict: null,
+      hasBlockingItems: false,
+      blockingCount: 0,
+      turnEpoch: 1,
+      turnId: "turn-stuck-1",
+      completedAt: new Date().toISOString(),
+    },
+    pendingRequestIds: ["perm-023-stuck-q"],
+    deferredAt: new Date().toISOString(),
+  };
+  (outbox.interactiveRequests as Record<string, unknown>)[
+    "dev-023-stuck:perm-023-stuck-q"
+  ] = {
+    requestId: "perm-023-stuck-q",
+    agentId: "dev-023-stuck",
+    kind: "question",
+    boundEpoch: 1,
+    createdAt: new Date().toISOString(),
+  };
+  writeFileSync(outboxPath, JSON.stringify(outbox, null, 2));
+
+  const h2 = createServerHarness(t, {
+    configRoot: sharedRoot,
+    questionNotifyDelaysMs: [5, 15],
+    startupRecoveryDelayMs: 5,
+    exposeServerPaseo: true,
+    supportsPermissionDecisionHook: true,
+  });
+  h2.agentDirectory.set(coord.id, coord);
+  h2.agentDirectory.set("dev-023-stuck", {
+    id: "dev-023-stuck",
+    workspaceId: "wks_023",
+    parentAgentId: coord.id,
+    cwd: h2.workspaceDir,
+    provider: "codex",
+    title: "Stuck Dev",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [
+      {
+        id: "perm-023-stuck-q",
+        kind: "question",
+        provider: "codex",
+        name: "request_user_input_async",
+        input: {
+          questions: [
+            { id: "0", header: "Question 1", question: "Unblock stuck dev?" },
+          ],
+        },
+      },
+    ],
+  });
+
+  await h2.waitForCondition(() => h2.sentMessages.length >= 1);
+  assert.equal(h2.sentMessages.length, 1);
+  assert.equal(h2.sentMessages[0].agentId, coord.id);
+  assert.match(h2.sentMessages[0].text, /\[Team Subagent Question\]/);
+  assert.match(h2.sentMessages[0].text, /perm-023-stuck-q/);
+  assert.match(h2.sentMessages[0].text, /Unblock stuck dev\?/);
+  h2.dispose();
+
+  // Reloading a second time must NOT re-send the already-notified question!
+  const h3 = createServerHarness(t, {
+    configRoot: sharedRoot,
+    questionNotifyDelaysMs: [5, 15],
+    startupRecoveryDelayMs: 5,
+    exposeServerPaseo: true,
+    supportsPermissionDecisionHook: true,
+  });
+  h3.agentDirectory.set(coord.id, coord);
+  h3.agentDirectory.set("dev-023-stuck", {
+    id: "dev-023-stuck",
+    workspaceId: "wks_023",
+    parentAgentId: coord.id,
+    cwd: h3.workspaceDir,
+    provider: "codex",
+    title: "Stuck Dev",
+    status: "idle",
+    labels: {
+      "paseo.parent-agent-id": coord.id,
+      [TEAM_ROLE_LABEL_KEY]: "developer",
+    },
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    pendingPermissions: [
+      {
+        id: "perm-023-stuck-q",
+        kind: "question",
+        provider: "codex",
+        name: "request_user_input_async",
+        input: {
+          questions: [
+            { id: "0", header: "Question 1", question: "Unblock stuck dev?" },
+          ],
+        },
+      },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(
+    h3.sentMessages.length,
+    0,
+    "persisted notifiedCoordinatorId prevents duplicate question notices across reloads",
+  );
 });
