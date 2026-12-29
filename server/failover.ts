@@ -19,7 +19,7 @@ import {
   type BufferedBatchState,
   DeliveryOutboxStore,
   formatSubagentDeliverySummary,
-  PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
+  resolveDefaultInlineReplyMaxChars,
   type PendingDeliveryContext,
   type PendingDeliveryMemberEntry,
   type PendingDeliveryRecord,
@@ -2344,15 +2344,16 @@ export class CoordinatorFailoverManager {
       ((existingBatch && existingBatch.items.length > 0) ||
         healthyPeers.length > 0),
     );
+    const defaultInlineMaxChars = resolveDefaultInlineReplyMaxChars({
+      role,
+      isParallel: isParallelBatch,
+    });
     const effectiveInlineMaxChars = isParallelBatch
       ? (this.parallelInlineReplyMaxChars ??
         (this.inlineReplyMaxChars !== undefined
-          ? Math.min(
-              this.inlineReplyMaxChars,
-              PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
-            )
-          : PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS))
-      : this.inlineReplyMaxChars;
+          ? Math.min(this.inlineReplyMaxChars, defaultInlineMaxChars)
+          : defaultInlineMaxChars))
+      : (this.inlineReplyMaxChars ?? defaultInlineMaxChars);
 
     const currentItem: BufferedBatchResult =
       preformattedItem ??
@@ -2362,6 +2363,7 @@ export class CoordinatorFailoverManager {
           turnKey,
           rawText: rawReply ?? "",
           role,
+          isParallel: isParallelBatch,
           configDir: this.configDir,
           nowMs: this.now(),
           inlineMaxChars: effectiveInlineMaxChars,
@@ -2766,20 +2768,22 @@ export class CoordinatorFailoverManager {
         ((existingBatch && existingBatch.items.length > 0) ||
           healthyPeers.length > 0),
       );
+      const defaultInlineMaxChars = resolveDefaultInlineReplyMaxChars({
+        role,
+        isParallel: isParallelBatch,
+      });
       const effectiveInlineMaxChars = isParallelBatch
         ? (this.parallelInlineReplyMaxChars ??
           (this.inlineReplyMaxChars !== undefined
-            ? Math.min(
-                this.inlineReplyMaxChars,
-                PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
-              )
-            : PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS))
-        : this.inlineReplyMaxChars;
+            ? Math.min(this.inlineReplyMaxChars, defaultInlineMaxChars)
+            : defaultInlineMaxChars))
+        : (this.inlineReplyMaxChars ?? defaultInlineMaxChars);
       const formatted = formatSubagentDeliverySummary({
         agentId: agent.id,
         turnKey,
         rawText: rawReply,
         role,
+        isParallel: isParallelBatch,
         configDir: this.configDir,
         nowMs: this.now(),
         inlineMaxChars: effectiveInlineMaxChars,

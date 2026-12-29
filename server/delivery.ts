@@ -13,8 +13,24 @@ import type { UiLanguage } from "../shared/i18n.ts";
 import { resolveConfigDir } from "./config-store.ts";
 import { redactSensitiveText } from "./redaction.ts";
 
-export const INLINE_FULL_REPLY_MAX_CHARS = 6_000;
-export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 4_000;
+export const INLINE_FULL_REPLY_MAX_CHARS = 10_000;
+export const PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 9_000;
+export const EXPERT_INLINE_FULL_REPLY_MAX_CHARS = 6_000;
+export const EXPERT_PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS = 4_000;
+
+export function resolveDefaultInlineReplyMaxChars(options: {
+  role?: string;
+  isParallel?: boolean;
+}): number {
+  if (options.role === "expert") {
+    return options.isParallel
+      ? EXPERT_PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS
+      : EXPERT_INLINE_FULL_REPLY_MAX_CHARS;
+  }
+  return options.isParallel
+    ? PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS
+    : INLINE_FULL_REPLY_MAX_CHARS;
+}
 const THIN_MANIFEST_ABSTRACT_MAX_CHARS = 360;
 const THIN_MANIFEST_BLOCKING_ITEM_MAX_CHARS = 200;
 const THIN_MANIFEST_BLOCKING_TOTAL_MAX_CHARS = 900;
@@ -307,9 +323,13 @@ export function detectReplyVerdict(
 const EMPTY_BLOCKING_VALUE_RE =
   /^(?:none|n\/a|na|nil|null|0|无阻断项|无阻塞项|无阻断|无阻塞|暂无|没有|无)(?:[*_`）)\]]*(?:$|[。.!！,，;；:：—–\-（(]|\s))/i;
 const INLINE_BLOCKING_RE =
-  /^(?:[-*+]\s+|\d+\.\s+)?(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(.*)$/i;
+  /^(?:[-*+]\s+|\d+\.\s+)?(?:[*_`]+)?blocking(?:[*_`]+)?\s*[:：]\s*(.*)$/i;
 const HEADING_BLOCKING_ITEM_RE =
-  /^#{1,6}\s+(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*(\S.*)$/i;
+  /^#{1,6}\s+(?:[*_`]+)?blocking(?:[*_`]+)?\s*[:：]\s*(\S.*)$/i;
+const STANDALONE_BLOCKING_LABEL_RE =
+  /^(?:[*_`]+)?blocking(?:[*_`]+)?\s*[:：]\s*(?:[*_`]+)?$/i;
+const ADVICE_OR_NON_BLOCKING_LABEL_RE =
+  /^(?:[-*+]\s+|\d+\.\s+)?(?:[*_`]+)?(?:advice|non[-_\s]?blocking)(?:[*_`]+)?\s*[:：]/i;
 const SECTION_HEADING_RE = /^(#{1,4})\s+(.+)$/;
 const BLOCKING_SECTION_EXCLUDE_RE =
   /(?:non[-_\s]?blocking|非阻断|非阻塞|advice|建议|复核结果|销项|verdict|裁决|摘要|summary|check|修复明细|修复清单|修复情况|修复汇总|修复记录|收口明细|已修复|已解决|已收口|已闭环|(?:^|[^\u4e00-\u9fff])blocking\s*(?:修复|收口|核验|验证|闭环)|(?:fixed|resolved|closed|addressed|verified)\s+blocking)/i;
@@ -463,11 +483,7 @@ function flushBlockingSectionBlocks(
         continue;
       }
       if (currentHeader && !skipCurrent) {
-        if (
-          /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
-            trimmed,
-          )
-        ) {
+        if (ADVICE_OR_NON_BLOCKING_LABEL_RE.test(trimmed)) {
           commitCurrent();
           continue;
         }
@@ -481,7 +497,7 @@ function flushBlockingSectionBlocks(
     if (listMatch && !/^\s{2,}/.test(raw.text)) {
       commitCurrent();
       const value = listMatch[1].replace(
-        /^(?:`|\*\*|__)?blocking(?:`|\*\*|__)?\s*[:：]\s*/i,
+        /^(?:[*_`]+)?blocking(?:[*_`]+)?\s*[:：]\s*/i,
         "",
       );
       if (!isEmptyBlockingPlaceholder(value)) {
@@ -493,11 +509,7 @@ function flushBlockingSectionBlocks(
       continue;
     }
     if (currentHeader && !skipCurrent) {
-      if (
-        /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
-          trimmed,
-        )
-      ) {
+      if (ADVICE_OR_NON_BLOCKING_LABEL_RE.test(trimmed)) {
         commitCurrent();
         continue;
       }
@@ -590,8 +602,13 @@ export function extractBlockingBlocks(text: string): BlockingItemBlock[] {
     }
 
     // 1. Heading-prefixed explicit blocking item (`### blocking: 1. ...`)
+    // Only treat as a single item when non-wrapper text follows the colon;
+    // bare wrapped headings like ``### `blocking:` `` fall through to section parsing.
     const headingItem = HEADING_BLOCKING_ITEM_RE.exec(trimmed);
-    if (headingItem) {
+    const headingItemBody = headingItem
+      ? headingItem[1].replace(/^[\s*_`]+|[\s*_`]+$/g, "")
+      : "";
+    if (headingItem && headingItemBody.length > 0) {
       closeInline();
       const lvl = /^#+/.exec(trimmed)?.[0].length ?? 6;
       if (activeSectionLevel !== null) {
@@ -648,11 +665,23 @@ export function extractBlockingBlocks(text: string): BlockingItemBlock[] {
       continue;
     }
 
+    // 2b. Bare standalone `blocking:` label line (e.g. `` `blocking:` `` or `**blocking:**`)
+    // opening a following numbered/bulleted blocking section without `#` headings.
+    if (STANDALONE_BLOCKING_LABEL_RE.test(trimmed) && !/^\s{2,}/.test(line)) {
+      closeInline();
+      closeStandalone();
+      closeSection();
+      activeSectionLevel = 7;
+      activeSectionLines = [];
+      continue;
+    }
+
     if (activeSectionLevel !== null) {
       const cleaned = normalizeVerdictLine(trimmed);
       if (
         EXPLICIT_VERDICT_RE.test(cleaned) ||
-        STANDALONE_VERDICT_RE.test(cleaned)
+        STANDALONE_VERDICT_RE.test(cleaned) ||
+        (!/^\s{2,}/.test(line) && ADVICE_OR_NON_BLOCKING_LABEL_RE.test(trimmed))
       ) {
         closeSection();
         continue;
@@ -666,9 +695,7 @@ export function extractBlockingBlocks(text: string): BlockingItemBlock[] {
       if (
         EXPLICIT_VERDICT_RE.test(cleaned) ||
         STANDALONE_VERDICT_RE.test(cleaned) ||
-        /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
-          trimmed,
-        )
+        ADVICE_OR_NON_BLOCKING_LABEL_RE.test(trimmed)
       ) {
         closeStandalone();
         continue;
@@ -700,11 +727,7 @@ export function extractBlockingBlocks(text: string): BlockingItemBlock[] {
         closeInline();
         continue;
       }
-      if (
-        /^(?:[-*+]\s+|\d+\.\s+)?`?(?:advice|non[-_\s]?blocking)\s*[:：]/i.test(
-          trimmed,
-        )
-      ) {
+      if (ADVICE_OR_NON_BLOCKING_LABEL_RE.test(trimmed)) {
         closeInline();
         continue;
       }
@@ -1023,6 +1046,7 @@ function extractOpeningAbstract(
 
     // Stop before inline blocking items or blocking sections so they aren't duplicated.
     if (
+      STANDALONE_BLOCKING_LABEL_RE.test(trimmed) ||
       INLINE_BLOCKING_RE.test(trimmed) ||
       HEADING_BLOCKING_ITEM_RE.test(trimmed)
     ) {
@@ -1106,8 +1130,10 @@ function formatCompactTocLines(entries: MarkdownTocEntry[]): string[] {
 
 /**
  * Bimodal delivery formatting:
- * - Replies <= threshold (6,000 chars single / 4,000 chars parallel member)
- *   are delivered 100% verbatim inline with zero disk spill.
+ * - Replies <= role/mode threshold (10,000 chars single / 9,000 chars parallel
+ *   member for decision payloads; 6,000 / 4,000 chars for `expert` specs that
+ *   are typically passed by path to downstream reviewers) are delivered 100%
+ *   verbatim inline with zero disk spill.
  * - Longer replies save the full redacted text to `reports/reply-*.md` and
  *   return a compact Thin Manifest (~1.5k–2k chars): Verdict + blocking count
  *   (reviewer roles only), concise blocking index with line anchors,
@@ -1119,6 +1145,7 @@ export function formatSubagentDeliverySummary(options: {
   turnKey: string;
   rawText: string;
   role?: string;
+  isParallel?: boolean;
   lang?: UiLanguage;
   configDir?: string;
   nowMs?: number;
@@ -1152,7 +1179,12 @@ export function formatSubagentDeliverySummary(options: {
       : blockingBlocks.length
     : 0;
   const hasBlockingItems = blockingCount > 0;
-  const maxInline = options.inlineMaxChars ?? INLINE_FULL_REPLY_MAX_CHARS;
+  const maxInline =
+    options.inlineMaxChars ??
+    resolveDefaultInlineReplyMaxChars({
+      role: options.role,
+      isParallel: options.isParallel,
+    });
 
   if (normalized.length <= maxInline) {
     return {

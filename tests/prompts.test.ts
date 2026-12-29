@@ -366,7 +366,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   assert.match(exp, /git status/);
   assert.match(
     exp,
-    /Source-grounded design[\s\S]*Address root causes cleanly[\s\S]*simpler scoped option[\s\S]*full-coverage option/,
+    /Source-grounded design[\s\S]*boundary counterexamples[\s\S]*Address root causes cleanly[\s\S]*strict complexity budget[\s\S]*simpler scoped option[\s\S]*full-coverage option/,
   );
 
   const planPrompt = buildReviewerPrompt({ stage: "plan" });
@@ -400,6 +400,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
     assert.match(prompt, /Verdict: APPROVE/);
     assert.match(prompt, /Verdict: REQUEST_CHANGES/);
     assert.match(prompt, /Verdict: BLOCKED/);
+    assert.match(prompt, /keep each `blocking:` item compact/);
     assert.match(prompt, /findings first[\s\S]*final line/i);
     assert.match(prompt, /blocking:/);
     assert.match(prompt, /advice:/);

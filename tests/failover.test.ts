@@ -16,12 +16,15 @@ import {
   DeliveryOutboxStore,
   detectReplyVerdict,
   detectReplyVerdictMetadata,
+  EXPERT_INLINE_FULL_REPLY_MAX_CHARS,
+  EXPERT_PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
   extractBlockingBlocks,
   extractBlockingLines,
   extractMarkdownToc,
   formatSubagentDeliverySummary,
   INLINE_FULL_REPLY_MAX_CHARS,
   PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS,
+  resolveDefaultInlineReplyMaxChars,
 } from "../server/delivery.ts";
 import { computeRosterSnapshot } from "../server/handlers.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
@@ -2352,25 +2355,44 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
   assert.match(env.sentMessages[0].text, /High context usage: 75%/);
 });
 
-test("formatSubagentDeliverySummary delivers <=6k verbatim inline and emits compact Thin Manifest on spill", (t) => {
+test("formatSubagentDeliverySummary uses role-aware thresholds (10k/9k decision payloads, 6k/4k expert specs) and emits compact Thin Manifest on spill", (t) => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "paseo-team-delivery-fmt-"));
   t.after(() => rmSync(tmp, { recursive: true, force: true }));
 
-  assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 6_000);
-  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 4_000);
+  assert.equal(INLINE_FULL_REPLY_MAX_CHARS, 10_000);
+  assert.equal(PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 9_000);
+  assert.equal(EXPERT_INLINE_FULL_REPLY_MAX_CHARS, 6_000);
+  assert.equal(EXPERT_PARALLEL_MEMBER_INLINE_REPLY_MAX_CHARS, 4_000);
+  assert.equal(
+    resolveDefaultInlineReplyMaxChars({
+      role: "plan-reviewer",
+      isParallel: true,
+    }),
+    9_000,
+  );
+  assert.equal(
+    resolveDefaultInlineReplyMaxChars({ role: "expert", isParallel: false }),
+    6_000,
+  );
+  assert.equal(
+    resolveDefaultInlineReplyMaxChars({ role: "expert", isParallel: true }),
+    4_000,
+  );
 
-  // 1. Mid-sized report (~4.5k chars, <= 6,000) goes 100% verbatim inline with zero disk spill
+  // 1. Mid-sized decision report (~8.5k chars, <= 10,000 standalone & <= 9,000 parallel) stays verbatim inline
   const midReply = [
     "REQUEST_CHANGES",
     "总体摘要：发现 1 处真实缺陷。",
-    "背景分析段落。".repeat(600),
+    "背景分析段落。".repeat(1_200),
     "- blocking: server/store.ts:88 并发写入丢数据",
   ].join("\n");
-  assert.ok(midReply.length > 4_000 && midReply.length <= 6_000);
+  assert.ok(midReply.length > 6_000 && midReply.length <= 9_000);
   const inlineRes = formatSubagentDeliverySummary({
     agentId: "rev-mid-1",
     turnKey: "turn-98",
     rawText: midReply,
+    role: "plan-reviewer",
+    isParallel: true,
     lang: "zh",
     configDir: tmp,
   });
@@ -2379,8 +2401,20 @@ test("formatSubagentDeliverySummary delivers <=6k verbatim inline and emits comp
   assert.equal(inlineRes.verdict, "REQUEST_CHANGES");
   assert.equal(inlineRes.hasBlockingItems, true);
 
-  // 2. Oversized report (> 6,000 chars) writes full file and returns Thin Manifest
-  const longNoise = "背景分析段落。".repeat(1_000); // > 6,000 chars
+  // 1b. Same ~8.5k reply from `expert` spills to disk (> 6,000 expert threshold) for pass-by-reference handoff
+  const expertSpill = formatSubagentDeliverySummary({
+    agentId: "exp-mid-1",
+    turnKey: "turn-98e",
+    rawText: midReply,
+    role: "expert",
+    lang: "zh",
+    configDir: tmp,
+  });
+  assert.ok(expertSpill.reportPath && existsSync(expertSpill.reportPath));
+  assert.match(expertSpill.summary, /\[Report Manifest\]/);
+
+  // 2. Oversized decision report (> 10,000 chars) writes full file and returns Thin Manifest
+  const longNoise = "背景分析段落。".repeat(1_500); // > 10,000 chars
   const fullReply = [
     "REQUEST_CHANGES",
     "总体摘要：发现 2 处真实缺陷。",
@@ -5575,6 +5609,89 @@ test("extractBlockingBlocks and formatSubagentDeliverySummary emit a compact Thi
     hugeFormatted.summary.length < 2_200,
     `Even 8-blocker manifest should remain compact, got ${hugeFormatted.summary.length}`,
   );
+
+  // Backtick/bold-wrapped heading (`### \`blocking:\``) and bare standalone label lines
+  // (`\`blocking:\`` / `**\`blocking:\`**`) must extract every blocker and stop at `\`advice:\``
+  const wrappedHeadingReport = [
+    "### `blocking:`",
+    "",
+    "1. **Missing config-only safety gate**",
+    "   - Location: `deploy/core.mjs:196-204`",
+    "   - Impact: skips mandatory backup verification.",
+    "2. **Cargo profile breaks PGO hash parity**",
+    "   - Location: `Cargo.toml:42`",
+    "",
+    "### `advice:`",
+    "- Not a blocker.",
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 2",
+  ].join("\n");
+  const wrappedHeadingBlocks = extractBlockingBlocks(wrappedHeadingReport);
+  assert.equal(wrappedHeadingBlocks.length, 2);
+  assert.match(
+    wrappedHeadingBlocks[0].header,
+    /Missing config-only safety gate/,
+  );
+  assert.match(
+    wrappedHeadingBlocks[1].header,
+    /Cargo profile breaks PGO hash parity/,
+  );
+
+  const bareLabelReport = [
+    "`blocking:`",
+    "",
+    "1. **Shortfall check uses unsigned abs**",
+    "   - Location: `src/invariants.rs:233-246`",
+    `   - Details: ${"extra context ".repeat(750)}`,
+    "2. **Early return skips accounting finality promotion**",
+    "   - Location: `src/redis_cursor.rs:1254-1305`",
+    "",
+    "`advice:`",
+    "- Should never enter Blocking Index.",
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 2",
+  ].join("\n");
+  const bareLabelBlocks = extractBlockingBlocks(bareLabelReport);
+  assert.equal(bareLabelBlocks.length, 2);
+  const bareManifest = formatSubagentDeliverySummary({
+    agentId: "rev-bare-label",
+    turnKey: "turn-bare",
+    rawText: bareLabelReport,
+    role: "plan-reviewer",
+    configDir: dir,
+  });
+  assert.match(bareManifest.summary, /\[Blocking Index \(2\)\]/);
+  assert.match(bareManifest.summary, /Shortfall check uses unsigned abs/);
+  assert.match(
+    bareManifest.summary,
+    /Early return skips accounting finality promotion/,
+  );
+  assert.doesNotMatch(
+    bareManifest.summary,
+    /Should never enter Blocking Index/,
+  );
+
+  const boldCodeLabelReport = [
+    "**`blocking:`**",
+    "",
+    "1. **First real defect**",
+    "   - Location: `src/a.rs:10`",
+    "",
+    "**`advice:`**",
+    "- Advisory bullet.",
+    "",
+    "Verdict: REQUEST_CHANGES | Blocking: 1",
+  ].join("\n");
+  assert.equal(extractBlockingBlocks(boldCodeLabelReport).length, 1);
+
+  const emptyWrappedHeading = [
+    "### `blocking:` 无",
+    "",
+    "1. Looks good overall.",
+    "",
+    "Verdict: APPROVE | Blocking: 0",
+  ].join("\n");
+  assert.equal(extractBlockingBlocks(emptyWrappedHeading).length, 0);
 });
 
 test("bridged subagent results use steer for Antigravity coordinators and queue for non-Antigravity coordinators", async (t) => {
@@ -7268,7 +7385,7 @@ test("peekLiveAgentMap reuse skips redundant agents.list during subagent complet
   );
 });
 
-test("parallel batch delivery uses 4,000-char member threshold while standalone uses 6,000-char threshold", async (t) => {
+test("parallel batch delivery uses 9,000-char member threshold while standalone uses 10,000-char threshold and expert uses 6,000-char threshold", async (t) => {
   const env = createFailoverEnv(t);
   const manager = new CoordinatorFailoverManager();
   t.after(() => manager.dispose());
@@ -7285,18 +7402,18 @@ test("parallel batch delivery uses 4,000-char member threshold while standalone 
     labels: {},
   });
 
-  // ~4,800-char reply: <= 6,000 (standalone inline), > 4,000 (parallel Thin Manifest)
+  // ~9,500-char reply: <= 10,000 (standalone inline), > 9,000 (parallel Thin Manifest)
   const mediumBody = [
     "# 详细审查报告",
     "",
     "核心结论：整体逻辑正确。",
     "",
     "## 一、代码分析",
-    "分析说明。".repeat(950),
+    "分析说明。".repeat(1_890),
     "",
     "Verdict: APPROVE | Blocking: 0",
   ].join("\n");
-  assert.ok(mediumBody.length > 4_000 && mediumBody.length < 6_000);
+  assert.ok(mediumBody.length > 9_000 && mediumBody.length < 10_000);
 
   // 1. Standalone reviewer -> full verbatim inline (NO Report Manifest!)
   env.agents.set("rev-solo", {
@@ -7438,6 +7555,60 @@ test("parallel batch delivery uses 4,000-char member threshold while standalone 
   assert.match(env.sentMessages[1].text, /\[Team Parallel Results\]/);
   assert.match(env.sentMessages[1].text, /\[Report Manifest\]/);
   assert.match(env.sentMessages[1].text, /- ## 一、代码分析 \(L5-L8\)/);
+
+  // 3. Standalone expert (~7,000-char spec, > 6,000 expert threshold) spills to Thin Manifest
+  const expertBody = [
+    "# 架构设计方案",
+    "",
+    "核心决策：复用既有状态机。",
+    "",
+    "## 一、模块边界",
+    "架构细节。".repeat(1_400),
+  ].join("\n");
+  assert.ok(expertBody.length > 6_000 && expertBody.length < 9_000);
+  env.agents.set("exp-solo", {
+    id: "exp-solo",
+    workspaceId: "wks_bi",
+    parentAgentId: "coord-bi",
+    provider: "antigravity",
+    cwd: env.cwd,
+    title: "Expert Design",
+    status: "idle",
+    metadata: {
+      [TEAM_SUBAGENT_METADATA_KEY]: true,
+      [TEAM_DISPATCHED_METADATA_KEY]: true,
+    },
+    labels: {
+      "paseo.parent-agent-id": "coord-bi",
+      [TEAM_ROLE_LABEL_KEY]: "expert",
+    },
+  });
+  env.timelines.set("exp-solo", [
+    { turnId: "exp-1", item: { type: "assistant_message", text: expertBody } },
+  ]);
+  await manager.onTurnEnded(
+    {
+      agent: {
+        id: "exp-solo",
+        workspaceId: "wks_bi",
+        parentAgentId: "coord-bi",
+        provider: "antigravity",
+        cwd: env.cwd,
+        title: "Expert Design",
+        background: false,
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+      turnId: "exp-1",
+      outcome: { kind: "completed" },
+    },
+    env.paseo,
+  );
+  assert.equal(env.sentMessages.length, 3);
+  assert.match(env.sentMessages[2].text, /\[Report Manifest\]/);
+  assert.match(env.sentMessages[2].text, /- ## 一、模块边界 \(L5-L6\)/);
 });
 
 test("resumed subagent with empty event.agent.title falls back to liveMap title for display and role inference", async (t) => {
