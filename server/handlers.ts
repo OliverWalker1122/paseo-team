@@ -4429,14 +4429,33 @@ export function listHistoryTreesFromMap(
 }
 
 export function createHistoryTreePager() {
-  const slots = new Map<PaseoApi, HistorySlot>();
-  async function snapshotFor(paseo: PaseoApi) {
-    let slot = slots.get(paseo);
+  const slots = new Map<string, HistorySlot>();
+  const apiKeyIds = new WeakMap<PaseoApi, number>();
+  let nextApiKeyId = 1;
+
+  function resolveSlotKey(paseo: PaseoApi, sessionId?: string | null): string {
+    const trimmed = sessionId?.trim();
+    if (trimmed) return `session:${trimmed}`;
+    let id = apiKeyIds.get(paseo);
+    if (!id) {
+      id = nextApiKeyId++;
+      apiKeyIds.set(paseo, id);
+    }
+    return `api:${id}`;
+  }
+
+  async function snapshotFor(paseo: PaseoApi, sessionId?: string | null) {
+    const key = resolveSlotKey(paseo, sessionId);
+    let slot = slots.get(key);
     if (!slot) {
       if (slots.size >= MAX_CACHED_CLIENTS)
         slots.delete(slots.keys().next().value!);
       slot = { snapshot: null, inFlight: null };
-      slots.set(paseo, slot);
+      slots.set(key, slot);
+    } else {
+      // Refresh insertion order for LRU eviction.
+      slots.delete(key);
+      slots.set(key, slot);
     }
     if (slot.snapshot && Date.now() < slot.snapshot.expiresAt)
       return slot.snapshot;
@@ -4458,8 +4477,9 @@ export function createHistoryTreePager() {
       paseo: PaseoApi,
       input: HistoryInput,
       peek?: () => HistoryOverlay,
+      sessionId?: string | null,
     ) {
-      const snapshot = await snapshotFor(paseo);
+      const snapshot = await snapshotFor(paseo, sessionId);
       return listHistoryTreesFromMap(snapshot, input, peek?.());
     },
     dispose() {

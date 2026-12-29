@@ -811,10 +811,15 @@ export default function contribute(
   server.handle(listHistoryTreesRpc, (input, context) => {
     const { paseo } = context;
     const sessionId = readOriginSessionId(context);
-    return historyPager.listHistoryTrees(paseo, input, () => ({
-      liveMap: liveAgentHubs.peek(paseo, sessionId),
-      recoveryStates: failover.getAllRecoveryStates(),
-    }));
+    return historyPager.listHistoryTrees(
+      paseo,
+      input,
+      () => ({
+        liveMap: liveAgentHubs.peek(paseo, sessionId),
+        recoveryStates: failover.getAllRecoveryStates(),
+      }),
+      sessionId,
+    );
   });
 
   server.handle(getConfigBundleRpc, async ({ cwd }, { paseo }) => {

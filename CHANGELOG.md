@@ -12,7 +12,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - Coordinators now receive the final report when a subagent continues in the same turn after the Coordinator or user answers its question.
 - Subagent question cards now forward reliably under Paseo 0.23.0 blocking `agent.permission.before` hooks, and deferred turns or plugin reloads self-heal any unnotified pending questions instead of stalling silently.
-- Coalesced sidebar workspace badges onto one shared active-trees subscription and keyed server live-agent hubs by caller session (`origin.sessionId`) with seamless stream migration, eliminating Paseo 0.23.0 per-subscription connection/polling storms while restoring history cache hits and preserving collaborator session isolation.
+- Coalesced sidebar workspace badges onto one shared active-trees subscription and keyed server live-agent hubs and archived history scan caches by caller session (`origin.sessionId`) with seamless stream migration, eliminating Paseo 0.23.0 per-subscription connection/polling storms and repeated full history scans while preserving collaborator session isolation.
 - Declared explicit least-privilege `permissions` on all RPC and subscription contracts so collaborators retain read and workspace-write access while keeping daemon-wide settings writes restricted to `daemon.manage`.
 - Bound background failover retry and wait timers to the plugin's long-lived `server.paseo` client so retries outlive ephemeral Paseo 0.23.0 RPC call scopes, and updated `tests/e2e/live-paseo.test.mjs` to connect via `@getpaseo/client/node` and `paseo daemon status --json`.
 

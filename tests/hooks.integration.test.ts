@@ -4079,22 +4079,54 @@ test("Paseo 0.23 liveAgentHubs: coalesces per-subscription scoped clients by ori
   assert.equal(treeEvents.length, 1);
   assert.equal(treeEvents[0].trees[0].rootAgentId, "coord-s1");
 
-  // Short-lived RPC on the SAME session hits the warm hub cache without fetching live agents!
-  const s1HistoryRpc = makeScopedClient(h.agentDirectory);
-  const historyRes = (await h.rpcs.get(listHistoryTreesRpc.name)!(
+  // Short-lived RPC on the SAME session hits the warm hub cache without fetching live agents,
+  // and subsequent pagination calls with a fresh ephemeral RPC client reuse the 45s history snapshot!
+  const s1HistoryRpcPage1 = makeScopedClient(h.agentDirectory);
+  const historyRes1 = (await h.rpcs.get(listHistoryTreesRpc.name)!(
     { language: "zh" },
     {
-      paseo: s1HistoryRpc.paseo,
+      paseo: s1HistoryRpcPage1.paseo,
       origin: { sessionId: "sess-owner-1" },
     },
   )) as { trees: unknown[] };
-  assert.ok(Array.isArray(historyRes.trees));
+  assert.ok(Array.isArray(historyRes1.trees));
   assert.equal(
-    s1HistoryRpc.stats().plainListCalls,
+    s1HistoryRpcPage1.stats().plainListCalls,
     1,
-    "listHistoryTreesRpc should only fetch archived list, reusing warm liveMap from sess-owner-1 hub",
+    "listHistoryTreesRpc page 1 should scan history once and reuse warm liveMap from sess-owner-1 hub",
   );
-  assert.equal(s1HistoryRpc.stats().streamListCalls, 0);
+  assert.equal(s1HistoryRpcPage1.stats().streamListCalls, 0);
+
+  const s1HistoryRpcPage2 = makeScopedClient(h.agentDirectory);
+  const historyRes2 = (await h.rpcs.get(listHistoryTreesRpc.name)!(
+    { language: "zh" },
+    {
+      paseo: s1HistoryRpcPage2.paseo,
+      origin: { sessionId: "sess-owner-1" },
+    },
+  )) as { trees: unknown[] };
+  assert.ok(Array.isArray(historyRes2.trees));
+  assert.equal(
+    s1HistoryRpcPage2.stats().plainListCalls,
+    0,
+    "listHistoryTreesRpc page 2 with a fresh ephemeral Paseo 0.23 RPC client must hit sess-owner-1 history cache",
+  );
+
+  // Separate collaborator session MUST NOT reuse owner's history snapshot!
+  const s2HistoryRpc = makeScopedClient(new Map());
+  const collabHistory = (await h.rpcs.get(listHistoryTreesRpc.name)!(
+    { language: "zh" },
+    {
+      paseo: s2HistoryRpc.paseo,
+      origin: { sessionId: "sess-collab-2" },
+    },
+  )) as { trees: unknown[] };
+  assert.equal(collabHistory.trees.length, 0);
+  assert.equal(
+    s2HistoryRpc.stats().plainListCalls,
+    1,
+    "collaborator session must perform its own scoped history scan",
+  );
 
   // Separate collaborator session MUST remain isolated (separate hub, separate liveMap)
   const collabDirectory = new Map<string, Record<string, unknown>>([
