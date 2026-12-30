@@ -4,26 +4,36 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.5] - 2026-12-30
+
 ### Added
 
 - Added layered Git worktree permission governance for Claude Team subagents running in `bypassPermissions`: verified safe worktree false positives (compound Bash commands/pipelines, cross-worktree main-repo reads, and Developer/DevOps edits strictly inside the worktree root) are auto-approved natively while strictly preserving every user/project `permissions.ask`/`deny` rule, `PreToolUse` hook, secret path, and destructive/git-mutation redline.
+- Added the `[Complexity Check]` review circuit breaker that fires on `BLOCKED` verdicts or high blocking volume (`>=4` from one reviewer or `>=6` total), prompting the Coordinator to pause and evaluate both design over-complexity and reviewer severity inflation before patching item-by-item.
 - Setup now offers speed choices for each role and backup, including Coordinator backups. New sessions use the selected provider tier or Fast toggle. Existing presets keep the host default until you choose a speed.
 
 ### Changed
 
-- Reworked Plan and Code Review prompts and Coordinator adjudication for pragmatic convergence and lower token waste: reviewers default to `APPROVE` when requirements are met, enforce a materiality and complexity-budget gate on `blocking:` items, keep `APPROVE` replies concise (<=10 lines), avoid redundant full test re-runs when passing Developer checks are reported, and treat Round 2 strictly as a fix-verification and P0/P1 regression gate (no new low-probability edge-case hunting or re-raising rejected R1 items).
-- Empowered the Coordinator to default to 1 cross-provider Code Reviewer for standard changes (escalating Reviewer #2+ for high-risk changes, disputes, or explicit multi-review requests), directly reject low-probability or complexity-inflating `blocking:` items and ship with 0 rework, skip R2 when small localized fixes are verified by tests and diff, and evaluate both design complexity and reviewer severity inflation when the `[Complexity Check]` circuit breaker fires.
-- Reduced Coordinator context bloat, daemon RPC overhead, and internal orchestration complexity: compressed Coordinator protocol (~25% shorter), roster hint, reviewer prompts, and tool schemas; switched bimodal inline reply thresholds to role-aware budgets (10,000/9,000 chars for decision payloads, 6,000/4,000 chars for `expert` design specs); strengthened Expert complexity-budget / boundary-counterexample self-checks and compact `REQUEST_CHANGES` reviewer formatting; reused live-agent hub caches and coalesced concurrent `agents.list` fetches to cut redundant per-callback `agents.list` RPCs; removed stale slot-drift dispatch rejections in favor of smooth latest-config dispatch with `[Team Roster Updated]` notices; skipped synchronous outbox writes and turn-end lock allocations for non-team chats; deduplicated blocking-item parsing in `server/delivery.ts` (including backtick/bold-wrapped `` ### `blocking:` `` headings and standalone `` `blocking:` `` label sections) and simplified command short-flag redaction in `server/redaction.ts`; modularized `server/failover.ts` into dedicated `server/quota-failover.ts`, `server/compaction.ts`, `server/subagent-notices.ts`, `server/fresh-relay.ts`, and `server/failover-helpers.ts` controllers; and generalized `server/worktree-permissions.ts` high-risk command redlines.
+- Reworked Plan and Code Review prompts to decouple independent adversarial discovery from pragmatic triage: reviewers actively probe assumptions, diffs, and call chains without assuming correctness, then enforce a materiality and complexity-budget gate on `blocking:` items, defaulting to `APPROVE` (<=10 lines) only when no genuine blockers survive triage, avoiding redundant full test re-runs, and treating Round 2 strictly as a fix-verification and P0/P1 regression gate.
+- Empowered the Coordinator to default to 1 cross-provider Code Reviewer for standard changes (escalating Reviewer #2+ for high-risk changes, disputes, or explicit multi-review requests), directly reject low-probability or complexity-inflating `blocking:` items and ship with 0 rework, skip R2 when small localized fixes are verified by tests and diff, and require fresh sessions for new user requests.
+- Reduced Coordinator context bloat, daemon RPC overhead, and internal orchestration complexity: compressed Coordinator protocol (~25% shorter), roster hint, reviewer prompts, and tool schemas; switched bimodal inline reply thresholds to role-aware budgets (10,000/9,000 chars for decision payloads, 6,000/4,000 chars for `expert` design specs); strengthened Expert positive complexity-budget and boundary-counterexample self-checks and compact `REQUEST_CHANGES` formatting; reused live-agent hub caches and coalesced concurrent `agents.list` fetches; replaced stale slot-drift rejections with smooth latest-config dispatch plus `[Team Roster Updated]` notices; skipped synchronous outbox writes and lock allocations for ordinary non-team chats; and modularized `server/failover.ts` into dedicated `quota-failover.ts`, `compaction.ts`, `subagent-notices.ts`, `fresh-relay.ts`, and `failover-helpers.ts` controllers.
 
 ### Fixed
 
+- Hardened subagent turn fences, roster consistency, bimodal Thin Manifest reports, compaction barriers, tiered high-context R2 fresh-session hints (>=75%), dual-channel permission redaction, and wrapped/standalone `blocking:` section parsing (including `` ### `blocking:` `` headings and standalone `` `blocking:` `` / ``**`blocking:`**`` label sections).
 - Shortened subagent manual approval alerts from 30s to 10s, persisted pending approval watches across plugin reloads in the delivery outbox, included `requestId` in `[Team Subagent Awaiting Approval]` notices, and allowed Coordinators to safely unblock stalled non-question approval cards via `paseo_team_answer(..., behavior: "deny", message: "...")` while keeping `behavior: "allow"` strictly forbidden for non-question permissions.
-
 - Coordinators now receive the final report when a subagent continues in the same turn after the Coordinator or user answers its question.
 - Subagent question cards now forward reliably under Paseo 0.23.0 blocking `agent.permission.before` hooks, and deferred turns or plugin reloads self-heal any unnotified pending questions instead of stalling silently.
 - Coalesced sidebar workspace badges onto one shared active-trees subscription and keyed server live-agent hubs and archived history scan caches by caller session (`origin.sessionId`) with seamless stream migration, eliminating Paseo 0.23.0 per-subscription connection/polling storms and repeated full history scans while preserving collaborator session isolation.
 - Declared explicit least-privilege `permissions` on all RPC and subscription contracts so collaborators retain read and workspace-write access while keeping daemon-wide settings writes restricted to `daemon.manage`.
 - Bound background failover retry and wait timers to the plugin's long-lived `server.paseo` client so retries outlive ephemeral Paseo 0.23.0 RPC call scopes, and updated `tests/e2e/live-paseo.test.mjs` to connect via `@getpaseo/client/node` and `paseo daemon status --json`.
+
+### 中文摘要
+
+- 新增 Claude 团队子代理（`bypassPermissions`）的 Git worktree 分层权限治理：原生自动放行经验证安全的 worktree 误报（复合 Bash 管道、跨 worktree 主仓只读、工作树内合法编辑），同时严格保留全部用户/项目 `permissions.ask`/`deny` 规则、`PreToolUse` 钩子、密钥路径与高危/变更红线；手动审批卡顿提示缩短至 10 秒并持久化跨重载恢复，主控可通过 `paseo_team_answer(..., behavior: "deny", message)` 安全引导解围，继续严禁非提问卡片 `allow`。
+- 重构方案与代码审查及主控裁决机制：审查员解耦「独立对抗式排查」与「务实定级」，先不预设正确深入查证，再按实质影响与复杂度预算筛除低概率/过度防御条目，无真实阻塞时默认 `APPROVE`（≤10 行），免除冗余全量测试重跑，R2 严格限定为修复核验与 P0/P1 回归门禁；主控常规改动默认 1 位跨服务商代码审查员（高风险升配 2+）、支持直接驳回吹毛求疵项零返工交付、局部小改验完 diff 即跳过 R2，并引入 `[Complexity Check]` 高阻塞量第一性原理熔断提示；Expert 指南加入正向复杂度举证预算与边界反例自验。
+- 大幅降低主控上下文、Daemon RPC 与磁盘 I/O 开销：精简主控协议（约缩短 25%）与工具 schema；双模态内联阈值改为按角色语义分层（决策必读载荷 10,000/9,000 字符，`expert` 长方案 6,000/4,000 字符），修复 `` ### `blocking:` `` 与独立行 `` `blocking:` `` 索引漏提；复用实时代理缓存、合并并发 `agents.list` 请求、消除普通非团队对话的同步写盘与锁开销，并将 `server/failover.ts` 拆分为职责清晰的子模块。
+- 全面适配 Paseo 0.23.0：为所有 RPC 与订阅声明最小权限、按调用者会话隔离实时代理中心与归档历史缓存并合并侧边栏徽标订阅、修复阻塞式 `agent.permission.before` 下的子代理提问转发与同回合续跑报告留存、后台重试定时器改绑长生命周期 `server.paseo` 客户端，配置页支持按角色与备用席位选择模型速度。
 
 ## [0.7.4] - 2026-12-24
 
@@ -187,6 +197,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
+[0.7.5]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.1...v0.7.2
