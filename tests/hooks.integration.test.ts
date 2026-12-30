@@ -754,7 +754,7 @@ test("agent.open.before directly injects full team roster on Turn 1 when Team to
   })) as { appendSystemPrompt: string[]; tools: Array<{ name: string }> };
   assert.match(
     revOut.appendSystemPrompt[0],
-    /Presume APPROVE & independent review/i,
+    /Independent adversarial discovery/i,
   );
   assert.deepEqual(revOut.tools, []);
 });

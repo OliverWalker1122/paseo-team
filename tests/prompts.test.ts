@@ -376,7 +376,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   );
   assert.match(
     planPrompt,
-    /Presume APPROVE[\s\S]*relevant installed skills[\s\S]*simpler designs without workaround debt/,
+    /Independent adversarial discovery[\s\S]*relevant installed skills[\s\S]*without assuming it is sound[\s\S]*simpler designs without workaround debt[\s\S]*Materiality & complexity budget[\s\S]*after thorough discovery, triage strictly[\s\S]*default to `APPROVE`/,
   );
   assert.match(planPrompt, /R2/);
   assert.match(
@@ -391,7 +391,7 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   );
   assert.match(
     codePrompt,
-    /Presume APPROVE[\s\S]*relevant installed skills[\s\S]*Cold-read independence[\s\S]*unverified claims to check, never your scope or outline[\s\S]*In R2/,
+    /Independent adversarial discovery[\s\S]*relevant installed skills[\s\S]*without assuming the change is bug-free[\s\S]*Cold-read independence[\s\S]*unverified claims to check, never your scope or outline[\s\S]*Materiality & complexity budget[\s\S]*after thorough discovery, triage strictly[\s\S]*default to `APPROVE`[\s\S]*In R2/,
   );
 
   for (const prompt of [planPrompt, codePrompt]) {

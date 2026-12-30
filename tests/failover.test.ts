@@ -9756,7 +9756,7 @@ test("Paseo 0.23 backgroundPaseo: delivery retry timers outlive a disposed ephem
     prompt: "Subagent swapped to fallback model.",
     treeKey: "coord-1",
     attempts: 0,
-    createdAt: "2026-12-29T04:00:00.000Z",
+    createdAt: new Date().toISOString(),
   });
 
   const manager = new CoordinatorFailoverManager({
