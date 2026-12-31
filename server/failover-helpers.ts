@@ -1,4 +1,4 @@
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "./paseo-types.ts";
 import {
   type AgentRoleDto,
   type BaseRoleModelSpecDto,

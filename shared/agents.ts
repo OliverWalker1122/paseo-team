@@ -1,4 +1,3 @@
-import type { PaseoAgentListOptions, PaseoApi } from "@getpaseo/client";
 import {
   TEAM_DISPATCHED_METADATA_KEY,
   TEAM_ROLE_LABEL_KEY,
@@ -48,10 +47,18 @@ export function canLinkTeamWorkspaces(
   );
 }
 
-export async function listWorkspaceAgents(
-  paseo: PaseoApi,
-  options: PaseoAgentListOptions,
-) {
+type WorkspaceAgentListFn<TOptions extends object, TResult> = (
+  options?: TOptions & { includeBackground?: boolean },
+) => Promise<TResult>;
+
+export async function listWorkspaceAgents<TOptions extends object, TResult>(
+  paseo: {
+    agents: {
+      list: WorkspaceAgentListFn<TOptions, TResult>;
+    };
+  },
+  options: NoInfer<TOptions>,
+): Promise<TResult> {
   const withBackground = { ...options, includeBackground: true };
   try {
     return await paseo.agents.list(withBackground);

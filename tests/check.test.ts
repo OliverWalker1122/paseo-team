@@ -14,6 +14,20 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import type {
+  PaseoAgent as ClientPaseoAgent,
+  PaseoAgentConfig as ClientPaseoAgentConfig,
+  PaseoAgentHandle as ClientPaseoAgentHandle,
+  PaseoApi as ClientPaseoApi,
+  PaseoProviderUsageResult as ClientPaseoProviderUsageResult,
+} from "@getpaseo/client";
+import type {
+  PaseoAgent as DerivedPaseoAgent,
+  PaseoAgentConfig as DerivedPaseoAgentConfig,
+  PaseoAgentHandle as DerivedPaseoAgentHandle,
+  PaseoApi as DerivedPaseoApi,
+  PaseoProviderUsageResult as DerivedPaseoProviderUsageResult,
+} from "../server/paseo-types.ts";
 import pkg from "../package.json" with { type: "json" };
 import {
   auditClientOrSharedSource,
@@ -59,6 +73,57 @@ test("auditClientOrSharedSource catches DOM globals, HTML tags, and server/node 
   assert.ok(
     auditClientOrSharedSource(badServerImport, "client/Bad.tsx", "client")
       .length > 0,
+  );
+
+  const badDevTypeImport = `import type { PaseoApi } from "@getpaseo/client";`;
+  assert.ok(
+    auditClientOrSharedSource(badDevTypeImport, "shared/agents.ts", "shared")
+      .length > 0,
+  );
+  assert.ok(
+    auditClientOrSharedSource(badDevTypeImport, "server/handlers.ts", "server")
+      .length > 0,
+  );
+  assert.ok(
+    auditClientOrSharedSource(
+      `import { x } from "../client/locale.ts";`,
+      "server/bad.ts",
+      "server",
+    ).length > 0,
+  );
+  assert.deepEqual(
+    auditClientOrSharedSource(
+      `import path from "node:path";\nimport type { PluginHandlerContext } from "@getpaseo/plugin/server";\nexport const p = path;`,
+      "server/ok.ts",
+      "server",
+    ),
+    [],
+  );
+});
+
+test("server/paseo-types aliases stay exact with @getpaseo/client types", () => {
+  type AssertExact<A, B> = [A] extends [B]
+    ? [B] extends [A]
+      ? true
+      : never
+    : never;
+  const exactApi: AssertExact<DerivedPaseoApi, ClientPaseoApi> = true;
+  const exactAgent: AssertExact<DerivedPaseoAgent, ClientPaseoAgent> = true;
+  const exactConfig: AssertExact<
+    DerivedPaseoAgentConfig,
+    ClientPaseoAgentConfig
+  > = true;
+  const exactHandle: AssertExact<
+    DerivedPaseoAgentHandle,
+    ClientPaseoAgentHandle
+  > = true;
+  const exactUsage: AssertExact<
+    DerivedPaseoProviderUsageResult,
+    ClientPaseoProviderUsageResult
+  > = true;
+  assert.deepEqual(
+    [exactApi, exactAgent, exactConfig, exactHandle, exactUsage],
+    [true, true, true, true, true],
   );
 });
 
@@ -210,11 +275,12 @@ test("listing validates packaged files, both image headers and symlink boundarie
   const temp = await mkdtemp(path.join(tmpdir(), "paseo-listing-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const root = path.join(temp, "plugin");
-  for (const dir of ["client", "shared", "assets"])
+  for (const dir of ["client", "shared", "server", "assets"])
     await mkdir(path.join(root, dir), { recursive: true });
   for (const doc of markdownSources)
     await writeFile(path.join(root, doc), "# Paseo 团队\n");
   await writeFile(path.join(root, "index.client.tsx"), "");
+  await writeFile(path.join(root, "index.server.ts"), "");
   const writeMetadata = (en: string[], zh: string[]) =>
     writeFile(
       path.join(root, "paseo-plugin.json"),

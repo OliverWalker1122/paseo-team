@@ -242,28 +242,75 @@ export function validateOverviewContent(source, name = "OVERVIEW.md") {
   return errors;
 }
 
+const allowedRuntimeSpecifiers = Object.freeze({
+  client: new Set([
+    "@getpaseo/plugin",
+    "@getpaseo/plugin/client",
+    "@getpaseo/plugin/client/ui",
+    "@tanstack/react-query",
+    "react",
+    "react-native",
+    "zod",
+  ]),
+  shared: new Set(["@getpaseo/plugin", "zod"]),
+  server: new Set([
+    "@getpaseo/plugin",
+    "@getpaseo/plugin/server",
+    "@getpaseo/plugin/server/acp",
+    "@getpaseo/plugin/server/provider",
+    "@getpaseo/plugin/server/usage",
+    "zod",
+  ]),
+});
+
+function extractImportSpecifiers(source) {
+  const specifiers = new Set();
+  const staticImportRe =
+    /(?:^|[;\n])\s*(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?["']([^"'\n]+)["']/g;
+  for (const match of source.matchAll(staticImportRe)) {
+    specifiers.add(match[1]);
+  }
+  const dynamicImportRe = /\bimport\s*\(\s*["']([^"'\n]+)["']\s*\)/g;
+  for (const match of source.matchAll(dynamicImportRe)) {
+    specifiers.add(match[1]);
+  }
+  return [...specifiers];
+}
+
 export function auditClientOrSharedSource(source, relativePath, kind) {
   const errors = [];
-  if (
-    /\bfrom\s+["']node:/.test(source) ||
-    /\bimport\s*\(\s*["']node:/.test(source)
-  ) {
-    errors.push(`${relativePath}: ${kind} modules must not import node:*.`);
-  }
-  if (kind === "client" && /\bfrom\s+["'](?:\.\.?\/)+server\//.test(source)) {
-    errors.push(
-      `${relativePath}: client code must not import server/ modules.`,
-    );
-  }
-  if (
-    kind === "shared" &&
-    /\bfrom\s+["'](?:(?:\.\.?\/)+(?:client|server)\/|react|react-native)/.test(
-      source,
-    )
-  ) {
-    errors.push(
-      `${relativePath}: shared/ modules must not depend on client, server or React.`,
-    );
+  const specifiers = extractImportSpecifiers(source);
+  for (const specifier of specifiers) {
+    if (specifier.startsWith("node:")) {
+      if (kind !== "server") {
+        errors.push(`${relativePath}: ${kind} modules must not import node:*.`);
+      }
+      continue;
+    }
+    if (specifier.startsWith(".")) {
+      if (kind === "client" && /^(?:\.\.?\/)+server\//.test(specifier)) {
+        errors.push(
+          `${relativePath}: client code must not import server/ modules.`,
+        );
+      } else if (kind === "server" && /^(?:\.\.?\/)+client\//.test(specifier)) {
+        errors.push(
+          `${relativePath}: server code must not import client/ modules.`,
+        );
+      } else if (
+        kind === "shared" &&
+        /^(?:\.\.?\/)+(?:client|server)\//.test(specifier)
+      ) {
+        errors.push(
+          `${relativePath}: shared/ modules must not depend on client, server or React.`,
+        );
+      }
+      continue;
+    }
+    if (!allowedRuntimeSpecifiers[kind]?.has(specifier)) {
+      errors.push(
+        `${relativePath}: ${kind} module imports disallowed or dev-only dependency "${specifier}" (must resolve without node_modules on Paseo 0.23+).`,
+      );
+    }
   }
   if (kind === "client") {
     const domHit =
@@ -441,15 +488,19 @@ export async function checkRepository(
       }
     }
 
-    for (const kind of ["client", "shared"]) {
+    for (const [kind, entry] of [
+      ["client", "index.client.tsx"],
+      ["shared", null],
+      ["server", "index.server.ts"],
+    ]) {
       const files = await listTsFiles(path.join(resolvedRoot, kind)).catch(
         () => {
           errors.push(`Could not audit ${kind} sources.`);
           return [];
         },
       );
-      if (kind === "client") {
-        files.unshift(path.join(resolvedRoot, "index.client.tsx"));
+      if (entry) {
+        files.unshift(path.join(resolvedRoot, entry));
       }
       for (const file of files) {
         const rel = path.relative(resolvedRoot, file).replaceAll("\\", "/");

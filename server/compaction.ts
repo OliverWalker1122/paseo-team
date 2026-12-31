@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.ts";
 import type { PluginTurnOutcome } from "@getpaseo/plugin/server";
 import {
   COORDINATOR_COMPACT_TIMELINE_KIND,

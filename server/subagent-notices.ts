@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./paseo-types.ts";
 import type { DeliveryOutboxStore } from "./delivery.ts";
 import { refreshAgentSafe } from "./failover-helpers.ts";
 import {

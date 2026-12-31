@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgent, PaseoApi } from "./paseo-types.ts";
 import type {
   PluginHookAgent,
   PluginTurnOutcome,

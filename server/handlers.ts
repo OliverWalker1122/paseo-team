@@ -5,7 +5,7 @@ import type {
   PaseoAgentHandle,
   PaseoApi,
   PaseoProviderUsageResult,
-} from "@getpaseo/client";
+} from "./paseo-types.ts";
 import {
   defineAgentTool,
   type AgentToolDefinition,

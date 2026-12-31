@@ -1,4 +1,4 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PaseoApi } from "./server/paseo-types.ts";
 import {
   listWorkspaceAgents,
   hasTeamSubagentIdentity,
