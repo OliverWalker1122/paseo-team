@@ -4,11 +4,24 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.6] - 2026-12-31
+
 ### Fixed
 
-- Handle UTF-8 BOMs in configuration, delivery state and Claude permission rules. Match equivalent host directories when a workspace ID is missing.
-- Use host temporary directories for verification and keep ambiguous Windows paths and nested shell commands subject to host approval.
-- Run offline checks on Windows, macOS and Linux. The opt-in live test also accepts Windows CLI launchers and CRLF output.
+- Read team settings, delivery records and Claude permission rules saved with a UTF-8 byte order mark. This prevents configuration errors, lost delivery history and skipped permission rules.
+- Recognize equivalent workspace paths when a session has no workspace ID. A trailing slash or a Windows path separator no longer lets a review start while the developer is still working.
+- Use the host's temporary directory for verification. Claude worktree checks leave ambiguous Windows paths and nested PowerShell, cmd and WSL commands to the host for approval.
+
+### Changed
+
+- Document how to select the correct host when Windows and WSL run separate Paseo daemons. Add Windows and macOS to Linux CI. The opt-in live test now handles Windows npm launchers and CRLF output.
+
+### 中文摘要
+
+- 兼容带 UTF-8 BOM 的团队配置、投递记录与 Claude 权限规则，避免配置读取失败、投递历史丢失或权限规则被跳过。
+- 会话缺少工作区 ID 时，能识别末尾斜杠或 Windows 路径分隔符不同的同一目录，避免开发者仍在工作时提前启动审查。
+- 临时验证使用主机的系统临时目录。Claude 工作树权限检查遇到含义不明确的 Windows 路径，或嵌套调用 PowerShell、cmd、WSL 时，保留宿主审批。
+- 补充 Windows 与 WSL 各自运行 Paseo 服务时的主机选择说明。持续集成新增 Windows 和 macOS，按需运行的端到端测试适配 Windows npm 启动器与 CRLF 换行。
 
 ## [0.7.5] - 2026-12-30
 
@@ -203,6 +216,7 @@ First public release as a native Paseo plugin.
 - Live team graph for each chat, and a history view with every review round and its findings.
 - English and Chinese UI that follows the Paseo app language.
 
+[0.7.6]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.5...v0.7.6
 [0.7.5]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.4...v0.7.5
 [0.7.4]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.3...v0.7.4
 [0.7.3]: https://github.com/OliverWalker1122/paseo-team/compare/v0.7.2...v0.7.3
