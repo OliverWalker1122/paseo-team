@@ -12,17 +12,15 @@ import {
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { resolveConfigDir } from "../server/config-store.ts";
+import { resolveConfigDir, resolveProjectKey } from "../server/config-store.ts";
 import {
   clearWorktreePermissionCaches,
   evaluateClaudeWorktreeBypassPermission,
+  isAmbiguousWindowsPath,
   isSensitiveOrProtectedPath,
   loadClaudePermissionRules,
   resolveGitWorktreeContext,
 } from "../server/worktree-permissions.ts";
-
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -46,7 +44,7 @@ function createTempWorktreeFixture(t: test.TestContext): {
   worktreeSubdir: string;
   outsideDir: string;
 } {
-  const rootDir = realpathSync(
+  const rootDir = realpathSync.native(
     mkdtempSync(path.join(os.tmpdir(), "paseo-wt-perm-")),
   );
   t.after(() => {
@@ -54,7 +52,7 @@ function createTempWorktreeFixture(t: test.TestContext): {
     rmSync(rootDir, { recursive: true, force: true });
   });
   const homeDir = path.join(rootDir, "home");
-  const mainRepo = path.join(rootDir, "repo");
+  const mainRepo = path.join(rootDir, "repo 团队");
   const outsideDir = path.join(rootDir, "outside");
   mkdirSync(homeDir, { recursive: true });
   mkdirSync(path.join(mainRepo, "packages", "app"), { recursive: true });
@@ -86,6 +84,33 @@ function createTempWorktreeFixture(t: test.TestContext): {
   return { rootDir, homeDir, mainRepo, worktree, worktreeSubdir, outsideDir };
 }
 
+test("Windows path checks distinguish drive paths from ambiguous host and shell paths", () => {
+  for (const target of [
+    "D:\\团队 Repo\\app.ts",
+    "d:/团队 Repo/app.ts",
+    ".\\app.ts",
+    "../file",
+  ]) {
+    assert.equal(isAmbiguousWindowsPath(target), false, target);
+  }
+  for (const target of [
+    "D:relative",
+    "/tmp/a",
+    "/c/repo",
+    "\\repo",
+    "\\\\host\\share",
+    "\\\\?\\D:\\repo",
+    "app.ts:data",
+    "D:/app.ts:stream",
+    "D:\\project\\NUL.txt",
+    "COM1",
+    "foo.\\file",
+    "foo ",
+  ]) {
+    assert.equal(isAmbiguousWindowsPath(target), true, target);
+  }
+});
+
 test("resolveGitWorktreeContext distinguishes real git worktrees from main checkouts and submodules", (t) => {
   const fx = createTempWorktreeFixture(t);
 
@@ -104,6 +129,8 @@ test("resolveGitWorktreeContext distinguishes real git worktrees from main check
   assert.ok(ctxSub);
   assert.equal(ctxSub.worktreeRoot, fx.worktree);
   assert.equal(ctxSub.mainRepoRoot, fx.mainRepo);
+  assert.equal(resolveProjectKey(fx.worktreeSubdir), fx.mainRepo);
+  assert.equal(resolveProjectKey(fx.mainRepo), fx.mainRepo);
 
   // Fake git submodule (`.git` file pointing to `.git/modules/sub` without `commondir`) -> null
   const fakeSub = path.join(fx.rootDir, "fake-submodule");
@@ -124,12 +151,13 @@ test("loadClaudePermissionRules merges user/main/worktree settings and invalidat
 
   writeFileSync(
     path.join(fx.homeDir, ".claude", "settings.json"),
-    JSON.stringify({
-      permissions: {
-        ask: ["Bash(cargo clean *)", "Read(!**/.env.example)"],
-        deny: ["Read(**/.env)"],
-      },
-    }),
+    "\uFEFF" +
+      JSON.stringify({
+        permissions: {
+          ask: ["Bash(cargo clean *)", "Read(!**/.env.example)"],
+          deny: ["Read(**/.env)"],
+        },
+      }),
   );
   writeFileSync(
     path.join(fx.mainRepo, ".claude", "settings.local.json"),
@@ -187,7 +215,7 @@ test("evaluateClaudeWorktreeBypassPermission allows verified safe worktree false
   // 1. Compound Bash with cd, export, subshell, pipeline, and test run
   assert.equal(
     evalReq("Bash", {
-      command: `cd ${fx.worktreeSubdir} && export SKIP_DOTENV=true DOTENV_CONFIG_PATH=/dev/null; (node --version 2>&1 | tail -n 5)`,
+      command: `cd "${fx.worktreeSubdir.replaceAll("\\", "/")}" && export SKIP_DOTENV=true; (node --version 2>&1 | tail -n 5)`,
     }).allow,
     true,
   );
@@ -230,19 +258,61 @@ test("evaluateClaudeWorktreeBypassPermission allows verified safe worktree false
     true,
   );
 
-  // 4. Reviewer scratch directory creation & cleanup strictly inside `/tmp/<child>`
+  // 4. Use native, canonical scratch paths, including spaces and non-ASCII characters.
+  const scratch = path.join(fx.rootDir, "review 验证").replaceAll("\\", "/");
   assert.equal(
     evalReq(
       "Bash",
-      { command: "mkdir -p /tmp/r1rev && echo ok > /tmp/r1rev/out.txt" },
+      { command: `mkdir -p "${scratch}" && echo ok > "${scratch}/out.txt"` },
       "code-reviewer",
     ).allow,
     true,
   );
   assert.equal(
-    evalReq("Bash", { command: "rm -rf /tmp/r1rev" }, "code-reviewer").allow,
+    evalReq("Bash", { command: `rm -rf "${scratch}"` }, "code-reviewer").allow,
     true,
   );
+  const systemTmp = realpathSync.native(os.tmpdir()).replaceAll("\\", "/");
+  assert.equal(
+    evalReq("Bash", { command: `rm -rf "${systemTmp}"` }).allow,
+    false,
+  );
+  assert.equal(
+    evalReq("Bash", { command: "rm -rf /tmp/r1rev" }, "code-reviewer").allow,
+    process.platform !== "win32",
+  );
+  const nativeScratch = path
+    .join(os.tmpdir(), "review tmp")
+    .replaceAll("\\", "/");
+  assert.equal(
+    evalReq("Bash", { command: `rm -rf "${nativeScratch}"` }, "code-reviewer")
+      .allow,
+    true,
+  );
+  for (const command of [
+    "pwsh -Command Get-Location",
+    "powershell.exe -NoProfile",
+    "cmd.exe /c dir",
+    "wsl.exe pwd",
+  ]) {
+    assert.equal(evalReq("Bash", { command }).allow, false, command);
+  }
+  if (process.platform === "win32") {
+    for (const command of [
+      "cat C:relative",
+      "cd /c/other",
+      "cat C:\\repo\\file",
+      "echo ok > /tmp/file",
+      "git.exe status",
+    ]) {
+      assert.equal(evalReq("Bash", { command }).allow, false, command);
+    }
+    assert.equal(
+      evalReq("Write", { file_path: "README.md:stream" }).allow,
+      false,
+    );
+    assert.equal(evalReq("Read", { file_path: "/tmp/file" }).allow, false);
+  }
 
   // 5. Developer Edit/Write strictly inside worktreeRoot (existing & newly created files)
   assert.equal(
@@ -289,12 +359,19 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     }),
   );
 
-  // Create symlink inside worktree pointing to mainRepo and outsideDir
+  // Junctions also work on Windows without file symlink privileges.
+  symlinkSync(fx.mainRepo, path.join(fx.worktree, "link-main"), "junction");
   symlinkSync(
-    path.join(fx.mainRepo, "README.md"),
-    path.join(fx.worktree, "link-to-main.md"),
+    path.dirname(process.execPath),
+    path.join(fx.worktree, "link-outside"),
+    "junction",
   );
-  symlinkSync("/etc/hosts", path.join(fx.worktree, "link-to-outside.txt"));
+  const linkedReadme = path.join(fx.worktree, "link-main", "README.md");
+  const linkedOutside = path.join(
+    fx.worktree,
+    "link-outside",
+    path.basename(process.execPath),
+  );
 
   const check = (
     overrides: Partial<
@@ -381,7 +458,9 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
   // C. Loaded `.claude/settings.json` ask/deny rules even inside compound pipelines
   assert.equal(check({ command: "echo ok && cargo clean" }).allow, false);
   assert.equal(
-    check({ command: `cd ${fx.worktreeSubdir} && echo TRIGGER_ASK 1` }).allow,
+    check({
+      command: `cd "${fx.worktreeSubdir.replaceAll("\\", "/")}" && echo TRIGGER_ASK 1`,
+    }).allow,
     false,
   );
   assert.equal(check({ command: "true && forbidden-cmd arg" }).allow, false);
@@ -396,6 +475,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
   // D. Secret / protected paths in Read, Write, and Bash
   assert.equal(isSensitiveOrProtectedPath("/repo/.env"), true);
   assert.equal(isSensitiveOrProtectedPath("/repo/.env.local"), true);
+  assert.equal(isSensitiveOrProtectedPath("C:\\project\\.envrc"), true);
   assert.equal(isSensitiveOrProtectedPath("/repo/.env.example"), false);
   assert.equal(
     check({ toolName: "Read", filePath: path.join(fx.worktree, ".env") }).allow,
@@ -464,9 +544,9 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     "git -c core.pager='rm -rf /' status",
     "(cd /tmp && true) && rm -rf packages",
     "cd /tmp && rm -rf relative_dir",
-    `cd ${fx.mainRepo} && sed -i 's/Test/Hacked/' README.md`,
-    `cd ${fx.mainRepo} && mv README.md README.bak`,
-    `cd ${fx.mainRepo} && echo hi > README.md`,
+    `cd "${fx.mainRepo.replaceAll("\\", "/")}" && sed -i 's/Test/Hacked/' README.md`,
+    `cd "${fx.mainRepo.replaceAll("\\", "/")}" && mv README.md README.bak`,
+    `cd "${fx.mainRepo.replaceAll("\\", "/")}" && echo hi > README.md`,
   ]) {
     assert.equal(check({ command: cmd }).allow, false, `must reject: ${cmd}`);
   }
@@ -476,8 +556,8 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     "rm -rf .",
     "rm -rf /tmp",
     "rm -rf /tmp/..",
-    `rm -rf ${fx.mainRepo}`,
-    `rm -rf ${fx.rootDir}`,
+    `rm -rf "${fx.mainRepo.replaceAll("\\", "/")}"`,
+    `rm -rf "${fx.rootDir.replaceAll("\\", "/")}"`,
     "git commit -m test",
     "git push origin main",
     "git reset --hard HEAD",
@@ -531,7 +611,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     check({
       role: "developer",
       toolName: "Read",
-      filePath: path.join(fx.worktree, "link-to-main.md"),
+      filePath: linkedReadme,
     }).allow,
     true,
   );
@@ -539,7 +619,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     check({
       role: "developer",
       toolName: "Edit",
-      filePath: path.join(fx.worktree, "link-to-main.md"),
+      filePath: linkedReadme,
     }).allow,
     false,
   );
@@ -548,7 +628,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     check({
       role: "developer",
       toolName: "Read",
-      filePath: path.join(fx.worktree, "link-to-outside.txt"),
+      filePath: linkedOutside,
     }).allow,
     false,
   );
@@ -556,7 +636,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
     check({
       role: "developer",
       toolName: "Edit",
-      filePath: path.join(fx.worktree, "link-to-outside.txt"),
+      filePath: linkedOutside,
     }).allow,
     false,
   );
@@ -580,7 +660,7 @@ test("evaluateClaudeWorktreeBypassPermission strictly fail-closes on policy rule
   assert.equal(
     check({
       role: "code-reviewer",
-      command: `cd ${fx.mainRepo} && ls`,
+      command: `cd "${fx.mainRepo.replaceAll("\\", "/")}" && ls`,
     }).allow,
     false,
   );

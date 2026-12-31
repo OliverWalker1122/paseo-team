@@ -1345,7 +1345,9 @@ export class DeliveryOutboxStore {
   private load(): void {
     try {
       const raw = readFileSync(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<OutboxFileSchema>;
+      const parsed = JSON.parse(
+        raw.replace(/^\uFEFF/, ""),
+      ) as Partial<OutboxFileSchema>;
       if (!parsed || typeof parsed !== "object") return;
       const nowMs = this.now();
 

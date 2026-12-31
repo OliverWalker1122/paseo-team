@@ -8,7 +8,7 @@
  * and Code Reviewer subagents via `paseo_team_dispatch`.
  *
  * Usage:
- *   PASEO_E2E_LIVE=1 PASEO_E2E_CWD=/path/to/test-repo npm run test:e2e
+ *   Set PASEO_E2E_CWD to a disposable workspace, then run npm run test:e2e.
  */
 
 import assert from "node:assert/strict";
@@ -26,28 +26,54 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-const LIVE_ENABLED = process.env.PASEO_E2E_LIVE === "1";
+const LIVE_ENABLED =
+  process.argv.includes("--live") || process.env.PASEO_E2E_LIVE === "1";
 const PASEO_HOME =
   process.env.PASEO_E2E_HOME || path.join(os.homedir(), ".paseo");
 const TIMEOUT_MS = Number(process.env.PASEO_E2E_TIMEOUT_MS || 420_000);
 const POLL_MS = 4_000;
 
 function resolvePaseoBinaryRealpath() {
+  if (process.platform === "win32") {
+    // Avoid decoding where.exe output through the active console code page.
+    // Run npm's JS entry directly so paths never pass through cmd.exe.
+    for (const item of (process.env.PATH ?? "").split(path.delimiter)) {
+      const dir = item.replace(/^"(.*)"$/, "$1");
+      if (!path.isAbsolute(dir)) continue;
+      const exe = path.join(dir, "paseo.exe");
+      if (existsSync(exe)) return realpathSync.native(exe);
+      if (!existsSync(path.join(dir, "paseo.cmd"))) continue;
+      const modules =
+        path.basename(dir) === ".bin"
+          ? path.dirname(dir)
+          : path.join(dir, "node_modules");
+      const entry = path.join(modules, "@getpaseo", "cli", "bin", "paseo");
+      if (existsSync(entry)) return realpathSync.native(entry);
+    }
+    throw new Error(
+      "Cannot locate the Windows Paseo CLI executable or npm entry.",
+    );
+  }
   const paseoBin = execFileSync("which", ["paseo"], {
     encoding: "utf8",
   }).trim();
   return realpathSync(paseoBin);
 }
 
-function readDaemonStatus() {
+function runPaseo(cli, args) {
   const env = process.env.PASEO_E2E_HOME
     ? { ...process.env, PASEO_HOME }
     : undefined;
-  const raw = execFileSync("paseo", ["daemon", "status", "--json"], {
-    encoding: "utf8",
-    ...(env ? { env } : {}),
-  });
-  return JSON.parse(raw);
+  const useNode = process.platform === "win32" && !/\.exe$/i.test(cli);
+  return execFileSync(
+    useNode ? process.execPath : cli,
+    useNode ? [cli, ...args] : args,
+    {
+      encoding: "utf8",
+      windowsHide: true,
+      ...(env ? { env } : {}),
+    },
+  );
 }
 
 async function importClientNodeModule(cliRealpath) {
@@ -105,8 +131,7 @@ function resolveLegacyCliClientPath(cliRealpath) {
   return null;
 }
 
-async function connectLiveDaemon() {
-  const cliRealpath = resolvePaseoBinaryRealpath();
+async function connectLiveDaemon(cliRealpath) {
   if (process.env.PASEO_CLI_CLIENT) {
     const legacyPath = resolveLegacyCliClientPath(cliRealpath);
     if (!legacyPath) {
@@ -120,7 +145,9 @@ async function connectLiveDaemon() {
     });
   }
 
-  const status = readDaemonStatus();
+  const status = JSON.parse(
+    runPaseo(cliRealpath, ["daemon", "status", "--json"]),
+  );
   const endpoint =
     process.env.PASEO_E2E_ENDPOINT?.trim() ||
     status?.ownerEndpoint ||
@@ -151,8 +178,8 @@ async function connectLiveDaemon() {
   );
 }
 
-function assertPluginRunning() {
-  const out = execFileSync("paseo", ["plugin", "ls"], { encoding: "utf8" });
+function assertPluginRunning(cli) {
+  const out = runPaseo(cli, ["plugin", "ls"]);
   const line = out.split(/\r?\n/).find((l) => l.includes("paseo-team"));
   assert.ok(line, "paseo-team plugin must be installed in Paseo");
   assert.match(line, /\brunning\b/, `paseo-team must be running, got: ${line}`);
@@ -194,14 +221,15 @@ test(
   "L3 live Paseo E2E: composer Team toggle metadata starts team directly on Turn 1 and spawns Developer + Reviewers",
   { skip: !LIVE_ENABLED, timeout: TIMEOUT_MS + 60_000 },
   async () => {
-    assertPluginRunning();
-    const cwd = path.resolve(process.env.PASEO_E2E_CWD || "");
+    const workspace = process.env.PASEO_E2E_CWD?.trim();
     assert.ok(
-      cwd && existsSync(cwd),
+      workspace && existsSync(workspace),
       "Set PASEO_E2E_CWD to an existing workspace",
     );
-
-    const client = await connectLiveDaemon();
+    const cwd = path.resolve(workspace);
+    const cli = resolvePaseoBinaryRealpath();
+    assertPluginRunning(cli);
+    const client = await connectLiveDaemon(cli);
     const workspaceId = await resolveWorkspaceId(client, cwd);
     const probeFile = path.join(cwd, `.paseo-team-l3-${Date.now()}.txt`);
     writeFileSync(probeFile, "before=v7\n", "utf8");
@@ -261,7 +289,7 @@ test(
         if (
           allIdle &&
           existsSync(probeFile) &&
-          readFileSync(probeFile, "utf8") === "after=v7\n"
+          /^after=v7\r?\n$/.test(readFileSync(probeFile, "utf8"))
         ) {
           done = true;
           break;
@@ -274,7 +302,7 @@ test(
         true,
         `expected coordinator to finish via Developer + Reviewers (children=${children.length})`,
       );
-      assert.equal(readFileSync(probeFile, "utf8"), "after=v7\n");
+      assert.match(readFileSync(probeFile, "utf8"), /^after=v7\r?\n$/);
       assert.ok(
         children.some(
           (c) =>

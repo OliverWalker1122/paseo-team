@@ -11,7 +11,7 @@ Thanks for helping improve Paseo Team.
 
 ## Development setup
 
-Use Node.js 22.18 or later. Clone the repository and run `npm ci`. Offline checks use local fixtures and do not require a running Paseo host. Keep provider credentials out of these checks.
+Use Node.js 22.18 or later and Git. Clone the repository and run `npm ci`. Offline checks use local fixtures and do not require a running Paseo host. Keep provider credentials out of these checks. CI runs on Ubuntu with Node 22.18 and 24 and on Windows and macOS with Node 24. WSL uses the Linux commands.
 
 ```bash
 SKIP_DOTENV=true DOTENV_CONFIG_PATH=/dev/null npm run ci
@@ -20,11 +20,22 @@ SKIP_DOTENV=true DOTENV_CONFIG_PATH=/dev/null npm run test:coverage
 SKIP_DOTENV=true DOTENV_CONFIG_PATH=/dev/null git diff --check
 ```
 
+In a dedicated PowerShell session on Windows, run the same checks with the native null device.
+
+```powershell
+$env:SKIP_DOTENV = 'true'
+$env:DOTENV_CONFIG_PATH = 'NUL'
+npm run ci
+npm run check:listing
+npm run test:coverage
+git diff --check
+```
+
 ## Testing tiers
 
 - **L1** runs offline unit, SDK transport, prompt, configuration and client interaction tests via `npm run test:unit`. The client harness simulates components and hooks. Check rendering separately on target devices.
 - **L2** runs `npm run test:integration` against an in-memory host for lifecycle hooks, RPCs and subscriptions. CI runs L1 and L2. The coverage gate requires at least 80% line coverage.
-- **L3** is opt-in. Only on a dedicated test host with permission to change plugin state, install a local checkout using `paseo plugin add "$(pwd)"`. Reload it with `paseo plugin reload paseo-team` when needed. The separate `npm run test:e2e` command enables live testing. Set `PASEO_E2E_CWD` to a disposable test project first. The test creates real sessions, asks a provider to edit a temporary file and can incur charges.
+- **L3** is opt-in. Only on a dedicated test host with permission to change plugin state, install a local checkout using `paseo plugin add .` from the repository root. Reload it with `paseo plugin reload paseo-team` when needed. The separate `npm run test:e2e` command enables live testing. Set `PASEO_E2E_CWD` to a disposable test project first. The test creates real sessions, asks a provider to edit a temporary file and can incur charges.
 
 ## Listing preflight
 

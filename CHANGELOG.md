@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+### Fixed
+
+- Handle UTF-8 BOMs in configuration, delivery state and Claude permission rules. Match equivalent host directories when a workspace ID is missing.
+- Use host temporary directories for verification and keep ambiguous Windows paths and nested shell commands subject to host approval.
+- Run offline checks on Windows, macOS and Linux. The opt-in live test also accepts Windows CLI launchers and CRLF output.
+
 ## [0.7.5] - 2026-12-30
 
 ### Added

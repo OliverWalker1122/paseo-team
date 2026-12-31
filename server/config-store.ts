@@ -141,21 +141,21 @@ export function resolveProjectKey(cwd: string): string {
       "--path-format=absolute",
       "--git-common-dir",
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", windowsHide: true },
   );
   if (git.status === 0) {
-    const commonDir = git.stdout.trim();
-    if (commonDir.endsWith(`${path.sep}.git`) || commonDir.endsWith("/.git")) {
+    const commonDir = path.normalize(git.stdout.trim());
+    if (path.isAbsolute(commonDir) && path.basename(commonDir) === ".git") {
       const repoRoot = path.dirname(commonDir);
       try {
-        return realpathSync(repoRoot);
+        return realpathSync.native(repoRoot);
       } catch {
         return repoRoot;
       }
     }
   }
   try {
-    return realpathSync(resolvedCwd);
+    return realpathSync.native(resolvedCwd);
   } catch {
     return resolvedCwd;
   }
@@ -422,7 +422,7 @@ export function loadConfig(configPath = defaultConfigPath()): {
   const text = readFileSync(resolved, "utf8");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch {
     throw new Error("paseo-team config.json is not valid JSON.");
   }

@@ -51,9 +51,6 @@ import {
   watchConversationGraphSubscription,
 } from "../shared/contracts.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
-
 type HookHandler = (
   payload: Record<string, unknown>,
   context: { paseo: unknown; signal: AbortSignal },
@@ -4230,7 +4227,8 @@ test("Claude worktree layered permission governance: safe auto-allow, fail-close
   });
 
   const mainRepo = path.join(sharedRoot, "repo");
-  const worktree = path.join(mainRepo, ".worktrees", "wt-live");
+  const worktree = path.join(mainRepo, ".worktrees", "wt 工作区");
+  const bashDir = worktree.replaceAll("\\", "/");
   mkdirSync(mainRepo, { recursive: true });
   writeFileSync(path.join(mainRepo, "README.md"), "# Demo\n");
   mkdirSync(path.join(mainRepo, ".claude"), { recursive: true });
@@ -4305,7 +4303,7 @@ test("Claude worktree layered permission governance: safe auto-allow, fail-close
       id: "perm-safe-bash",
       kind: "tool",
       name: "Bash",
-      input: { command: `cd ${worktree} && echo ok | cat` },
+      input: { command: `cd "${bashDir}" && echo ok | cat` },
     },
   });
   assert.deepEqual(safeBashDecision, { type: "allow" });
@@ -4329,7 +4327,7 @@ test("Claude worktree layered permission governance: safe auto-allow, fail-close
       id: "perm-downgraded",
       kind: "tool",
       name: "Bash",
-      input: { command: `cd ${worktree} && echo ok | cat` },
+      input: { command: `cd "${bashDir}" && echo ok | cat` },
     },
   });
   assert.equal(downgradedDecision, undefined);
@@ -4348,7 +4346,7 @@ test("Claude worktree layered permission governance: safe auto-allow, fail-close
     kind: "tool",
     name: "Bash",
     description: "Claude asked for permission",
-    input: { command: `cd ${worktree} && echo TRIGGER_ASK 1` },
+    input: { command: `cd "${bashDir}" && echo TRIGGER_ASK 1` },
   };
   claudeDev.pendingPermissions = [askReq];
   const askDecision = await h.invokeHook("agent.permission.before", {

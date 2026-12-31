@@ -2,6 +2,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+process.env.SKIP_DOTENV = "true";
+process.env.DOTENV_CONFIG_PATH = os.devNull;
+
 const SANDBOX_SYMBOL = Symbol.for("paseo-team.test-xdg-sandbox");
 const globalRecord = globalThis as Record<PropertyKey, unknown>;
 

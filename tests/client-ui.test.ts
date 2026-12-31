@@ -20,9 +20,6 @@ import {
   createWorkspaceBadgeStore,
 } from "../client/workspace-badges.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
-
 const uiSandbox = createUiSandbox({ defaultHovered: true });
 
 const THEME = {

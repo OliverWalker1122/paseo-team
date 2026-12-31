@@ -28,9 +28,6 @@ import {
   saveConfig,
 } from "../server/config-store.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
-
 test("speed survives config round trips and distinguishes otherwise identical review seats", (t) => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "paseo-team-speed-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -187,13 +184,20 @@ test("migrateConfig upgrades v3/v4 schemas to v5 and resolves effective teams", 
   assert.equal(loaded.exists, true);
   assert.equal(loaded.rawVersion, 5);
   assert.equal(loaded.config.default, "标准");
+  writeFileSync(
+    cfgPath,
+    "\uFEFF" + JSON.stringify(migrated, null, 2).replaceAll("\n", "\r\n"),
+  );
+  assert.deepEqual(loadConfig(cfgPath).config, loaded.config);
 
   const badJsonPath = path.join(tmp, "bad.json");
   writeFileSync(badJsonPath, "{broken", "utf8");
   assert.throws(() => loadConfig(badJsonPath), /not valid JSON/);
 
   const symPath = path.join(tmp, "link.json");
-  symlinkSync(cfgPath, symPath);
+  // A directory junction exercises lstat without Windows Developer Mode.
+  if (process.platform === "win32") symlinkSync(projDir, symPath, "junction");
+  else symlinkSync(cfgPath, symPath);
   assert.throws(() => loadConfig(symPath), /symlinked/);
   assert.throws(() => saveConfig(migrated, symPath), /symlinked/);
 });
@@ -205,8 +209,12 @@ test("defaultConfigPath respects XDG_CONFIG_HOME overrides", (t) => {
     else process.env.XDG_CONFIG_HOME = prevCfg;
   });
 
-  process.env.XDG_CONFIG_HOME = "/tmp/xdg-cfg";
-  assert.equal(defaultConfigPath(), "/tmp/xdg-cfg/paseo-team/config.json");
+  const root = path.join(os.tmpdir(), "xdg 团队");
+  process.env.XDG_CONFIG_HOME = root;
+  assert.equal(
+    defaultConfigPath(),
+    path.join(root, "paseo-team", "config.json"),
+  );
 });
 
 test("migrateConfig normalizes and persists coordinatorFailover settings safely", () => {

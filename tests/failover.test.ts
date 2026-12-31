@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -60,8 +61,18 @@ import {
   TEAM_SLOT_LABEL_KEY,
 } from "../shared/contracts.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
+test("outbox preserves delivered IDs after a UTF-8 BOM and CRLF round trip", (t) => {
+  const configDir = mkdtempSync(path.join(os.tmpdir(), "team 队列 "));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const store = new DeliveryOutboxStore({ configDir });
+  store.markDelivered("sent");
+  const file = path.join(configDir, "delivery-outbox.json");
+  writeFileSync(
+    file,
+    "\uFEFF" + readFileSync(file, "utf8").replaceAll("\n", "\r\n"),
+  );
+  assert.ok(new DeliveryOutboxStore({ configDir }).hasDelivered("sent"));
+});
 
 test("quota classification matches real 5h/rate limits while excluding context, billing, and prose", () => {
   assert.equal(isQuotaFailureMessage("You've hit your 5-hour limit"), true);

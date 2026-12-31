@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { devNull } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -92,7 +93,7 @@ if (
   const env = {
     ...process.env,
     SKIP_DOTENV: "true",
-    DOTENV_CONFIG_PATH: "/dev/null",
+    DOTENV_CONFIG_PATH: devNull,
   };
   const run = spawnSync(
     process.execPath,

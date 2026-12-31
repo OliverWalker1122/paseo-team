@@ -14,11 +14,16 @@ Paseo Team lets your [Paseo](https://paseo.sh) chat coordinate work across separ
 
 Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one provider, check model access and review the permissions you grant. Multiple sessions, retries and handoffs can cost money. Cross-provider review and recovery require multiple providers. We have not tested every platform and provider combination.
 
-To install the GitHub version on the intended host, run the following command.
+The same plugin runs on native Windows, macOS, Linux and WSL. WSL is optional on Windows. If Windows and WSL each run a Paseo daemon, choose the host that owns the project in **Settings → Plugins**. Enable plugins and enter `git:OliverWalker1122/paseo-team` as the plugin source. Each host manages its own plugins.
 
-```bash
+You can also run these commands in PowerShell or a terminal on the target host. The Git source requires Git and access to GitHub on that host.
+
+```text
 paseo plugin add git:OliverWalker1122/paseo-team
+paseo plugin ls paseo-team
 ```
+
+Look for `running`. For `disabled`, check both the host and plugin switches. For load failures, check the plugin logs on the same host. If the download times out, you can clone the repository yourself and use the absolute path of the checkout on that host as the plugin source. Keep the directory in place because Paseo uses it directly.
 
 A Git install uses the remote repository. Local changes are visible only in a checkout that contains them. See [Contributing](./CONTRIBUTING.md) for development and local testing.
 
@@ -103,7 +108,9 @@ With auto-compact enabled, the plugin can send `/compact` to an idle Coordinator
 
 Paseo can send prompts, code, tool results, reports and handoff context to your chosen providers, including backups. Pattern-based redaction can miss secrets. Keep sensitive material out of prompts and screenshots. Host history and provider retention policies apply separately.
 
-The host uses `$XDG_CONFIG_HOME/paseo-team/` or `~/.config/paseo-team/` by default.
+Settings belong to the account running the daemon. When set, `XDG_CONFIG_HOME` holds the `paseo-team` directory. The default is `%USERPROFILE%\.config\paseo-team` on Windows and `~/.config/paseo-team/` on macOS, Linux and WSL.
+
+For Claude team members using `bypassPermissions` in a Git worktree, the plugin checks file paths and Bash commands. PowerShell, cmd, cross-system shell calls and ambiguous paths retain host approval. Experts and reviewers use a private subdirectory of the system temp directory for scratch work.
 
 | Path                   | What to expect                                                                                                                                                                    |
 | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

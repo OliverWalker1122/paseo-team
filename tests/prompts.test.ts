@@ -40,9 +40,6 @@ import {
 } from "../server/redaction.ts";
 import { formatPaseoToolName } from "../server/tool-names.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
-
 const OUT_OF_DOMAIN_PATTERNS = [
   /SKIP_DOTENV/,
   /DOTENV_CONFIG_PATH/,
@@ -362,7 +359,8 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
   assert.doesNotMatch(exp, /paseo_team/);
   assert.doesNotMatch(exp, /Never spawn subagents/i);
   assert.match(exp, /relevant installed skills/i);
-  assert.match(exp, /\/tmp/);
+  assert.match(exp, /system temp directory/);
+  assert.doesNotMatch(exp, /\/tmp/);
   assert.match(exp, /git status/);
   assert.match(
     exp,
@@ -404,7 +402,8 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
     assert.match(prompt, /findings first[\s\S]*final line/i);
     assert.match(prompt, /blocking:/);
     assert.match(prompt, /advice:/);
-    assert.match(prompt, /\/tmp/);
+    assert.match(prompt, /system temp directory/);
+    assert.doesNotMatch(prompt, /\/tmp/);
     assert.match(prompt, /git status/);
   }
 

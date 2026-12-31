@@ -50,6 +50,10 @@ const MAX_COMMAND_CHARS = 16_384;
 const MAX_SUBSHELL_DEPTH = 3;
 const WORKTREE_CACHE_TTL_MS = 10_000;
 const MAX_WORKTREE_CACHE_ENTRIES = 64;
+const WINDOWS = process.platform === "win32";
+// macOS resolves /tmp to /private/tmp. Git Bash's /tmp, on the other hand,
+// has no reliable mapping to a Windows drive in the daemon process.
+const POSIX_TMP = WINDOWS ? null : safeRealpath("/tmp");
 
 const worktreeCache = new Map<
   string,
@@ -197,7 +201,7 @@ const SYSTEM_EXECUTABLE_PREFIXES = [
 
 function safeRealpath(target: string): string {
   try {
-    return realpathSync(target);
+    return realpathSync.native(target);
   } catch {
     return path.resolve(target);
   }
@@ -211,7 +215,7 @@ function safeRealpath(target: string): string {
 function resolveRealpathWithMissingTail(target: string): string {
   const abs = path.resolve(target);
   try {
-    return realpathSync(abs);
+    return realpathSync.native(abs);
   } catch {
     const tail: string[] = [];
     let cur = abs;
@@ -221,7 +225,7 @@ function resolveRealpathWithMissingTail(target: string): string {
       tail.unshift(path.basename(cur));
       cur = parent;
       try {
-        const realAncestor = realpathSync(cur);
+        const realAncestor = realpathSync.native(cur);
         return path.join(realAncestor, ...tail);
       } catch {
         // Keep walking up until an existing ancestor is found.
@@ -377,7 +381,7 @@ export function loadClaudePermissionRules(
     }
     let parsed: Record<string, unknown>;
     try {
-      const obj = JSON.parse(raw);
+      const obj = JSON.parse(raw.replace(/^\uFEFF/, ""));
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
       parsed = obj as Record<string, unknown>;
     } catch {
@@ -423,7 +427,10 @@ function globToRegExp(glob: string): RegExp {
     .replace(/\*\*/g, "\u0000")
     .replace(/\*/g, "[^/]*")
     .replace(/\u0000/g, ".*");
-  return new RegExp(`^${escaped}$`);
+  return new RegExp(
+    `^${escaped}$`,
+    WINDOWS || process.platform === "darwin" ? "i" : "",
+  );
 }
 
 function bashRulePatternToRegExp(pattern: string): RegExp {
@@ -502,7 +509,7 @@ export function isSensitiveOrProtectedPath(targetPath: string): boolean {
     const seg = segments[i];
     const lower = seg.toLowerCase();
     // `.env*` secret files (exact `.env.example` is allowed as a non-secret template).
-    if (/^\.env(?:$|\.)/i.test(seg) && lower !== ".env.example") {
+    if (lower.startsWith(".env") && seg !== ".env.example") {
       return true;
     }
     if (
@@ -857,19 +864,25 @@ function parseShellNodes(command: string, depth = 0): ParsedShellNode[] | null {
   return nodes;
 }
 
+function isInTempDirectory(target: string, tmpDir: string): boolean {
+  return (
+    (path.dirname(tmpDir) !== tmpDir && isWithinDir(tmpDir, target)) ||
+    (POSIX_TMP !== null && POSIX_TMP !== "/" && isWithinDir(POSIX_TMP, target))
+  );
+}
+
 function isStrictTmpChildPath(
   resolvedPath: string,
   tmpDir: string,
   ctx?: GitWorktreeContext,
 ): boolean {
-  let underTmp = false;
-  for (const root of [tmpDir, "/tmp"]) {
-    if (isWithinDir(root, resolvedPath) && resolvedPath !== root) {
-      underTmp = true;
-      break;
-    }
-  }
-  if (!underTmp) return false;
+  // Protect both roots and their ancestors even if TMPDIR is nested in /tmp.
+  if (
+    !isInTempDirectory(resolvedPath, tmpDir) ||
+    isWithinDir(resolvedPath, tmpDir) ||
+    (POSIX_TMP !== null && isWithinDir(resolvedPath, POSIX_TMP))
+  )
+    return false;
   if (ctx) {
     // Even if a test/CI repo lives under `/tmp`, never treat the repo, worktree,
     // git metadata, or any ancestor directory containing them as disposable `/tmp` scratch!
@@ -903,9 +916,7 @@ function isAllowedPathForRead(
     return allowMainRepoRead;
   }
   if (reportsDir && isWithinDir(reportsDir, resolvedPath)) return true;
-  if (isWithinDir(tmpDir, resolvedPath) || isWithinDir("/tmp", resolvedPath))
-    return true;
-  return false;
+  return isInTempDirectory(resolvedPath, tmpDir);
 }
 
 function isAllowedPathForWrite(
@@ -1007,6 +1018,22 @@ function isSafeGitSubcommand(args: readonly string[]): boolean {
   return false;
 }
 
+// A drive-relative path depends on hidden per-drive state. Root-relative paths,
+// devices, streams and network shares also need a decision from the host.
+export function isAmbiguousWindowsPath(target: string): boolean {
+  return (
+    /^[\\/]/.test(target) ||
+    target.replace(/^[a-z]:[\\/]/i, "").includes(":") ||
+    target
+      .split(/[\\/]/)
+      .some(
+        (part) =>
+          (part !== "." && part !== ".." && /[. ]$/.test(part)) ||
+          /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+      )
+  );
+}
+
 function validateExplicitPathToken(
   token: string,
   baseDir: string,
@@ -1018,8 +1045,9 @@ function validateExplicitPathToken(
 ): boolean {
   if (!token || token === "/dev/null" || token === "$(...)") return true;
   // Ignore URLs, regexes, flags without path values, and standard system executable paths.
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(token)) return true;
-  if (SYSTEM_EXECUTABLE_PREFIXES.some((p) => token.startsWith(p))) return true;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//.test(token)) return true;
+  if (!WINDOWS && SYSTEM_EXECUTABLE_PREFIXES.some((p) => token.startsWith(p)))
+    return true;
 
   // Extract value after `--flag=/path` or `-C/path` when present.
   let candidate = token;
@@ -1027,16 +1055,17 @@ function validateExplicitPathToken(
     const eq = candidate.indexOf("=");
     if (eq !== -1) {
       candidate = candidate.slice(eq + 1);
-    } else if (/^-[A-Za-z](?:\/|~|\.\.)/.test(candidate)) {
+    } else if (/^-[A-Za-z](?:\/|~|\.\.|[a-zA-Z]:)/.test(candidate)) {
       candidate = candidate.slice(2);
     } else {
       return true;
     }
   }
   if (!candidate) return true;
+  if (WINDOWS && isAmbiguousWindowsPath(candidate)) return false;
 
   const looksLikeExternalPath =
-    candidate.startsWith("/") ||
+    path.isAbsolute(candidate) ||
     candidate.startsWith("~/") ||
     candidate === "~" ||
     candidate.includes("../") ||
@@ -1121,6 +1150,13 @@ function evaluateSubcommand(options: {
   // Validate all output redirection targets strictly.
   for (const target of sub.redirectTargets) {
     if (target === "/dev/null") continue;
+    if (WINDOWS && isAmbiguousWindowsPath(target)) {
+      return {
+        ok: false,
+        nextDir: currentDir,
+        reason: "ambiguous Windows redirection",
+      };
+    }
     const expanded = target.startsWith("~/")
       ? path.join(homeDir, target.slice(2))
       : path.resolve(currentDir, target);
@@ -1203,7 +1239,32 @@ function evaluateSubcommand(options: {
 
   const cmdToken = sub.tokens[idx];
   const cmdName = path.basename(cmdToken);
+  // The evaluator understands Bash syntax only. Do not apply those rules
+  // inside a second shell or silently strip Windows executable extensions.
+  if (
+    /^(?:cmd|powershell|pwsh|wsl)(?:\.exe)?$/i.test(cmdName) ||
+    (WINDOWS &&
+      (/\.(?:exe|cmd|bat|ps1|com)$/i.test(cmdName) ||
+        cmdName !== cmdName.toLowerCase()))
+  ) {
+    return {
+      ok: false,
+      nextDir: currentDir,
+      reason: "unsupported shell or executable",
+    };
+  }
   const args = sub.tokens.slice(idx + 1);
+  // Reject these before cd, rm or any other path probe can touch a share.
+  if (
+    WINDOWS &&
+    args.some((arg) => arg.startsWith("//") || /^[a-z]:(?!\/)/i.test(arg))
+  ) {
+    return {
+      ok: false,
+      nextDir: currentDir,
+      reason: "ambiguous Windows path argument",
+    };
+  }
   const effectiveCmdLine = [cmdName, ...args].join(" ");
   for (const rule of [...rules.deny, ...rules.ask]) {
     if (matchesBashRule(rule, effectiveCmdLine)) {
@@ -1253,8 +1314,7 @@ function evaluateSubcommand(options: {
     };
   }
 
-  // Allow read-only roles to create/clean up scratch files STRICTLY inside `/tmp/<child>`
-  // (matching the reviewer guide for temporary `/tmp` reproduction scripts).
+  // Read-only roles may only create and clean up files under a temp root.
   if (!isWriteRole && READ_ONLY_DISALLOWED_BINARIES.has(cmdName)) {
     const tmpScratchAllowed =
       cmdName === "rm" ||
@@ -1334,9 +1394,12 @@ function evaluateSubcommand(options: {
         path.resolve(currentDir, t),
       );
       if (isRecursive) {
-        // Recursive `rm -r`/`rm -rf` is ONLY allowed for explicit absolute `/tmp/<child>` scratch paths.
+        // Check both the written path and the resolved destination.
         const isExplicitTmp =
-          t.startsWith("/tmp/") || t.startsWith(`${tmpDir}${path.sep}`);
+          path.isAbsolute(t) &&
+          (isInTempDirectory(t, tmpDir) ||
+            isWithinDir(os.tmpdir(), t) ||
+            (POSIX_TMP !== null && isWithinDir("/tmp", t)));
         if (
           !isExplicitTmp ||
           isSensitiveOrProtectedPath(resolved) ||
@@ -1345,7 +1408,7 @@ function evaluateSubcommand(options: {
           return {
             ok: false,
             nextDir: currentDir,
-            reason: `recursive rm outside explicit /tmp/<child> is never auto-approved: ${t}`,
+            reason: `recursive rm outside explicit temporary paths is never auto-approved: ${t}`,
           };
         }
       } else if (!isAllowedPathForWrite(resolved, ctx, tmpDir, true)) {
@@ -1626,14 +1689,23 @@ export function evaluateClaudeWorktreeBypassPermission(
       ? (params.request.input as Record<string, unknown>)
       : null;
 
+  const rawTarget =
+    typeof inputObj?.file_path === "string"
+      ? inputObj.file_path
+      : typeof inputObj?.path === "string"
+        ? inputObj.path
+        : "";
+  if (
+    (READ_ONLY_TOOLS.has(toolName) || WRITE_FILE_TOOLS.has(toolName)) &&
+    (rawTarget.trim() !== rawTarget ||
+      (WINDOWS &&
+        (isAmbiguousWindowsPath(rawTarget) || rawTarget.startsWith("~\\"))))
+  ) {
+    return { allow: false, reason: "ambiguous file path" };
+  }
+
   // 1. Read-only file & search tools (`Read`, `Glob`, `Grep`, `LS`)
   if (READ_ONLY_TOOLS.has(toolName)) {
-    const rawTarget =
-      typeof inputObj?.file_path === "string"
-        ? inputObj.file_path.trim()
-        : typeof inputObj?.path === "string"
-          ? inputObj.path.trim()
-          : "";
     const resolvedTarget = rawTarget
       ? resolveRealpathWithMissingTail(
           rawTarget.startsWith("~/")
@@ -1675,13 +1747,7 @@ export function evaluateClaudeWorktreeBypassPermission(
     if (!isWriteRole) {
       return { allow: false, reason: `role ${role || "unknown"} is read-only` };
     }
-    const rawTarget =
-      typeof inputObj?.file_path === "string"
-        ? inputObj.file_path.trim()
-        : typeof inputObj?.path === "string"
-          ? inputObj.path.trim()
-          : "";
-    if (!rawTarget) {
+    if (!rawTarget.trim()) {
       return { allow: false, reason: "missing file_path for write tool" };
     }
     const resolvedTarget = resolveRealpathWithMissingTail(
@@ -1715,6 +1781,9 @@ export function evaluateClaudeWorktreeBypassPermission(
       typeof inputObj?.command === "string" ? inputObj.command : "";
     if (!command.trim() || command.length > MAX_COMMAND_CHARS) {
       return { allow: false, reason: "empty or oversized Bash command" };
+    }
+    if (WINDOWS && command.includes("\\")) {
+      return { allow: false, reason: "ambiguous Windows Bash escapes" };
     }
     if (commandMentionsSecretPath(command)) {
       return {

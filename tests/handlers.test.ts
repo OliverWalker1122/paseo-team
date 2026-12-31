@@ -66,9 +66,6 @@ import {
   TEAM_SUBAGENT_METADATA_KEY,
 } from "../shared/contracts.ts";
 
-process.env.SKIP_DOTENV = "true";
-process.env.DOTENV_CONFIG_PATH = "/dev/null";
-
 const readyPreset = {
   developer: { model: "antigravity/gemini-4-neon", thinking: "xhigh" },
   codeReviewers: [
@@ -4603,6 +4600,19 @@ test("createTeamDispatchTool fences premature expert/reviewer dispatch while a s
   assert.match(blockedExpert.text ?? "", /dev-active/);
   assert.match(blockedExpert.text ?? "", /still actively running/);
   assert.equal(created.length, 0);
+
+  // Older records sometimes have only a directory, with Git-style separators.
+  const active = agents.get("dev-active")!;
+  delete active.workspaceId;
+  active.cwd = wtCwd.replaceAll("\\", "/") + "/";
+  const byDirectory = await tool.execute(
+    { role: "expert", workspaceId: "wks-wt1", prompt: "Inspect" },
+    ctx,
+  );
+  assert.match(byDirectory.text ?? "", /still actively running/);
+  assert.equal(created.length, 0);
+  active.workspaceId = "wks-wt1";
+  active.cwd = wtCwd;
 
   // 2. Dispatching code-reviewer into wks-wt1 while dev-active is running -> blocked!
   const blockedReview = await tool.execute(

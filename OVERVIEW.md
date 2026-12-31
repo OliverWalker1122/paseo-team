@@ -4,6 +4,8 @@ The coordinator sets the scope and weighs the findings. A developer edits files 
 
 ## Requirements
 
+Use the host that owns the workspace. Native Windows, macOS, Linux and WSL use the same plugin. Windows and WSL daemons keep separate settings by default.
+
 Use a plugin-enabled Paseo host running 0.17.3 or later. Connect at least one provider and check access to each selected model. Connect multiple providers for cross-provider reviews and handoffs. Sessions, retries, handoffs and auto-compaction can incur charges. The client uses Paseo's interface components. Coverage of operating systems and provider combinations is incomplete.
 
 ## Start a task

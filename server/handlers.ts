@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 import type {
   PaseoAgentConfig,
   PaseoAgentHandle,
@@ -1643,6 +1644,24 @@ export function createRosterTool(options?: {
   });
 }
 
+// Prefer Paseo IDs. Older snapshots can have only the host directory, with
+// different separators, drive letter casing or a trailing slash.
+function sameWorkspace(
+  rec: LiveAgentRecord,
+  workspaceId: string | null | undefined,
+  cwd: string,
+): boolean {
+  if (workspaceId && rec.workspaceId) return workspaceId === rec.workspaceId;
+  return Boolean(
+    cwd &&
+    rec.cwd &&
+    (rec.cwd === cwd ||
+      (path.isAbsolute(rec.cwd) &&
+        path.isAbsolute(cwd) &&
+        path.relative(rec.cwd, cwd) === "")),
+  );
+}
+
 function reviewerOverlapNote(
   authors: LiveAgentRecord[],
   reviewerModel: string | null,
@@ -1650,13 +1669,10 @@ function reviewerOverlapNote(
   cwd: string,
 ): string {
   if (!reviewerModel) return "";
-  const sameWorkspace = (rec: LiveAgentRecord) =>
-    workspaceId && rec.workspaceId
-      ? workspaceId === rec.workspaceId
-      : Boolean(cwd && cwd === rec.cwd);
   const author = authors.sort(
     (a, b) =>
-      Number(sameWorkspace(b)) - Number(sameWorkspace(a)) ||
+      Number(sameWorkspace(b, workspaceId, cwd)) -
+        Number(sameWorkspace(a, workspaceId, cwd)) ||
       b.updatedAt.localeCompare(a.updatedAt) ||
       b.createdAt.localeCompare(a.createdAt),
   )[0];
@@ -2212,10 +2228,7 @@ export function createTeamDispatchTool(
               if (requestedGroup && rec.groupId?.trim() === requestedGroup) {
                 return false;
               }
-              if (targetWorkspaceId && rec.workspaceId) {
-                return rec.workspaceId === targetWorkspaceId;
-              }
-              return Boolean(rec.cwd && rec.cwd === targetWorkspaceDir);
+              return sameWorkspace(rec, targetWorkspaceId, targetWorkspaceDir);
             });
             if (runningDevelopers.length > 0) {
               const devList = runningDevelopers
