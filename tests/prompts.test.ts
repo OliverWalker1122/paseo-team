@@ -174,6 +174,11 @@ test("all LLM-facing prompts are pure English, minimal, and omit out-of-domain r
       "all LLM-facing prompts must be pure English",
     );
     assert.doesNotMatch(prompt, /Non-Goals/, "prompt must use plain language");
+    assert.doesNotMatch(
+      prompt,
+      /(?<!installed )\bskills?\b|installed skills (?:\(|like\b|such as\b|from\b)/i,
+      "refer to installed skills generically without naming a skill pack",
+    );
     for (const re of OUT_OF_DOMAIN_PATTERNS) {
       assert.doesNotMatch(
         prompt,
@@ -182,6 +187,29 @@ test("all LLM-facing prompts are pure English, minimal, and omit out-of-domain r
       );
     }
   }
+});
+
+test("the roster hint separates lightweight exploration from team collaboration", () => {
+  assert.match(
+    COORDINATOR_ROSTER_HINT,
+    /Outside Team mode, you may use native subagents or installed skills for lightweight single-provider read-only exploration/,
+  );
+  assert.match(
+    COORDINATOR_ROSTER_HINT,
+    /use `\/paseo-team` instead of ad hoc swarms for multi-role or cross-provider collaboration, parallel edits, or independent review/,
+  );
+});
+
+test("the active coordinator routes all delegation and multi-agent skill steps through team dispatch", () => {
+  const protocol = buildCoordinatorProtocol();
+  assert.match(
+    protocol,
+    /Delegate only via `paseo_team_dispatch`.*never use `create_agent`, `send_agent_prompt`, or provider-native subagent, swarm, or workflow tools/,
+  );
+  assert.match(
+    protocol,
+    /Map multi-agent steps in installed skills to team roles via `paseo_team_dispatch`/,
+  );
 });
 
 test("coordinator guide and kickoff prompt include user-language rule, anti-bloat discipline, DevOps delegation, and stable KV-cache prefix", () => {
@@ -391,6 +419,21 @@ test("developer, devops, expert, and reviewer prompts enforce role boundaries, p
     codePrompt,
     /Independent adversarial discovery[\s\S]*relevant installed skills[\s\S]*without assuming the change is bug-free[\s\S]*Cold-read independence[\s\S]*unverified claims to check, never your scope or outline[\s\S]*Materiality & complexity budget[\s\S]*after thorough discovery, triage strictly[\s\S]*default to `APPROVE`[\s\S]*In R2/,
   );
+
+  for (const prompt of [dev, devops, exp, planPrompt, codePrompt]) {
+    assert.match(
+      prompt,
+      /never (?:edit repo files or )?call Paseo agent(?: or workspace management|\/workspace) tools/,
+    );
+    assert.match(
+      prompt,
+      /Never launch swarms or delegate edits, ops, or team roles to other agents/,
+    );
+    assert.match(
+      prompt,
+      /Native subagents may help with lightweight read-only exploration within your role/,
+    );
+  }
 
   for (const prompt of [planPrompt, codePrompt]) {
     assert.doesNotMatch(prompt, /paseo_team/);
