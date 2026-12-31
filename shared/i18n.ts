@@ -270,11 +270,11 @@ export const UI_TEXT = {
     coordAutoCompactScopeAll: "All providers with /compact",
     sectionFailover: "Quota protection",
     sectionFailoverInfo:
-      "Shared 5h / usage limit policy for the Coordinator and any role with Backup models configured above. Superseded tabs stay in place (never archived). Avoid running another auto-resume watchdog plugin simultaneously when Wait for reset is enabled.",
+      "With coordinator failover off, subagents still try their own backups on quota limits. Wait for reset pauses all affected roles without switching. Superseded tabs stay in place (never archived). Avoid running another auto-resume watchdog plugin simultaneously when Wait for reset is enabled.",
     failoverNoBackupsConfiguredHint:
       "No backup models configured yet. Expand Backup on Coordinator or any role above to add cross-provider models.",
     failoverStrategyLabel: "On 5h / usage limit",
-    failoverOff: "Off",
+    failoverOff: "Off for coordinator (role backups still apply)",
     failoverHandoff: "Switch to backup model (cross-provider)",
     failoverWaitReset: "Wait for quota reset and continue",
     failoverHandoffThenWait: "Switch to backup first, wait if all exhausted",
@@ -574,11 +574,11 @@ export const UI_TEXT = {
     coordAutoCompactScopeAll: "全部支持 /compact 的 Provider",
     sectionFailover: "限额应对策略",
     sectionFailoverInfo:
-      "全队共用的 5h / 配额限额处理策略：对上方「主控」及任意配置了「备用」模型的角色生效；旧会话一律保留在原位不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",
+      "关闭主控自动切换后，子会话遇到限额仍会尝试本角色的备用模型。选择「原会话等待」时，所有遇到限额的角色都等待重置。旧会话保留在原位，不归档。开启「等待重置续跑」时请避免同时启用其他自动续跑类插件。",
     failoverNoBackupsConfiguredHint:
       "尚未配置任何备用模型：请在上方「主控」或任意角色行右侧点击「备用」添加跨 Provider 模型。",
     failoverStrategyLabel: "遇到 5h 限额时",
-    failoverOff: "关闭",
+    failoverOff: "关闭主控自动切换（角色备用仍生效）",
     failoverHandoff: "自动切换备用模型（跨 Provider）",
     failoverWaitReset: "原会话等待 5h 重置后自动续跑",
     failoverHandoffThenWait: "优先切备用模型，全耗尽再等重置",

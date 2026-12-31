@@ -227,9 +227,17 @@ export function extractLatestAssistantFullText(
   turnId?: string | null,
 ): string {
   const entries = page?.entries ?? [];
+  const blocks: string[] = [];
+  let replyTurn: string | undefined;
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const { item, turnId: entryTurn } = entries[i];
-    if (turnId && entryTurn && turnId !== entryTurn) continue;
+    // Skip unrelated turns only while locating the reply. Once found, never
+    // cross a turn or tool boundary to pick up intermediate narration.
+    if (replyTurn) {
+      if (entryTurn && entryTurn !== replyTurn) break;
+      if (item?.type === "tool_call" || item?.type === "error") break;
+      if (item?.type === "assistant_message" && !entryTurn) break;
+    } else if (turnId && entryTurn && turnId !== entryTurn) continue;
     if (item?.type === "user_message") break;
     if (item?.type === "assistant_message" && typeof item.text === "string") {
       const chunks = [item.text];
@@ -246,7 +254,10 @@ export function extractLatestAssistantFullText(
         i -= 1;
       }
       const text = chunks.reverse().join("");
-      if (text.trim()) return text;
+      if (!text.trim()) continue;
+      if (!entryTurn) return text;
+      replyTurn = entryTurn;
+      blocks.push(text);
     }
     if (
       item?.type === "error" &&
@@ -256,7 +267,7 @@ export function extractLatestAssistantFullText(
       return `Error: ${item.message}`;
     }
   }
-  return "";
+  return blocks.reverse().join("\n\n");
 }
 
 // Latest, not first: reused subagents get new assignments via send_agent_prompt.

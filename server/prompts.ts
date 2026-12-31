@@ -80,7 +80,7 @@ export function buildCoordinatorProtocol(
 function quotaRule(autoFailover = false): string {
   return autoFailover
     ? "If a subagent hits a 5h/usage limit, Paseo Team automatically switches to a configured backup or waits for reset and notifies you — do not manually re-dispatch unless Paseo Team bridges a failure report, in which case re-assign another available roster member."
-    : "Automatic failover is currently off; if a subagent fails due to a 5h/usage limit, re-assign another available member from the roster directly (do not wait for automatic takeover) or inform the user.";
+    : "Automatic failover is currently off for the coordinator. Subagents still try configured backups on a 5h/usage limit. Only if Paseo Team reports a failure, re-assign another available member from the roster or inform the user.";
 }
 
 export type TeamInstructionRole =

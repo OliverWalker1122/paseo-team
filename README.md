@@ -96,7 +96,7 @@ Callbacks with a `sourceAgentId` normally use `queue`. For Antigravity Coordinat
 
 ## Recovery and Fresh
 
-Automatic quota recovery starts **off**. Choose cross-provider handoff, waiting for quota reset, or handoff followed by waiting if backups run out. Coordinator backups and the recovery policy are shared across presets. Configure member backups on each seat. Access, usage reporting and reset information vary. Avoid running a second auto-resume tool on the same sessions.
+Automatic quota recovery for the Coordinator starts **off**. Even when it is off, members that run out of quota still try the backups configured for their seats. Choose cross-provider handoff, waiting for quota reset, or handoff followed by waiting if backups run out. Coordinator backups and the recovery policy are shared across presets. Access, usage reporting and reset information vary. Avoid running a second auto-resume tool on the same sessions.
 
 A Coordinator handoff keeps existing member sessions and redirects reports toward the new Coordinator. The old tab stays visible and plugin dispatch is blocked there. **Start fresh coordinator** requests a checklist, then tries to open a new chat using the current or selected model. The new Coordinator is asked to acknowledge the checklist and wait for instructions. A submitted request does not confirm a handoff or the completeness of the checklist. If no new chat appears, check both the graph and the original chat. You can retry once the server clears the pending request.
 

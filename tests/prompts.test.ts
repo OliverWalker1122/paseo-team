@@ -275,7 +275,7 @@ test("coordinator guide and kickoff prompt include user-language rule, anti-bloa
   // 6. Conditional failover rule: off vs enabled
   assert.match(
     guide,
-    /Automatic failover is currently off[\s\S]*re-assign another available member/,
+    /Automatic failover is currently off for the coordinator\. Subagents still try configured backups[\s\S]*reports a failure, re-assign another available member/,
   );
   const guideWithFailover = buildCoordinatorTeamGuide({
     teamName: "Standard",

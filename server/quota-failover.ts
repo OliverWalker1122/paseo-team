@@ -80,6 +80,14 @@ import {
 } from "./quota.ts";
 import { formatPaseoToolName, normalizeProviderId } from "./tool-names.ts";
 
+type SubagentFailoverResult =
+  | { handled: true }
+  | {
+      handled: false;
+      bridgeOutcome: PluginTurnOutcome;
+      completionMap?: Map<string, LiveAgentRecord>;
+    };
+
 interface WaitRuntimeState {
   agentId: string;
   role: AgentRoleDto;
@@ -415,8 +423,8 @@ export class QuotaFailoverController {
 
   /**
    * Resolves the configured backup chain for a team subagent role/slot and
-   * executes cross-provider handoff or wait-for-reset under the shared strategy.
-   * Returns true if failover took ownership (caller must skip error bridging).
+   * keeps role backups available for quota failures even with coordinator failover off.
+   * Unhandled turns carry the outcome the coordinator should receive.
    */
   async maybeHandleSubagentFailover(
     agent: PluginHookAgent,
@@ -427,13 +435,24 @@ export class QuotaFailoverController {
     getSnapshot: () => Promise<PaseoAgent | undefined>,
     capturedEpoch: number,
     endArrivalSeq: number,
-  ): Promise<boolean> {
+    getCompletionMap: () => Promise<Map<string, LiveAgentRecord> | undefined>,
+  ): Promise<SubagentFailoverResult> {
+    const bridge = { handled: false, bridgeOutcome: outcome } as const;
     const hookParentId = extractParentAgentId(agent);
-    if (!hookParentId || agent.background) return false;
-    if (this.host.isHandedOff(agent.id, agent.metadata)) return true;
+    if (!hookParentId || agent.background) return bridge;
+    if (this.host.isHandedOff(agent.id, agent.metadata))
+      return { handled: true };
 
     const failoverCfg = this.readFailoverConfig();
-    if (failoverCfg.strategy === "off") return false;
+    if (failoverCfg.strategy === "off" && outcome.kind === "completed") {
+      const completionMap = await getCompletionMap();
+      const listed = completionMap?.get(agent.id);
+      // Only this fast path can reuse the list. Detail and usage queries may
+      // outlive the snapshot, so the bridge must refresh after those calls.
+      if (listed && listed.lastUsage?.outputTokens !== 0) {
+        return { ...bridge, completionMap };
+      }
+    }
 
     const handle = paseo.agents.ref(agent.id);
     const snapshot = await getSnapshot();
@@ -443,9 +462,10 @@ export class QuotaFailoverController {
       snapshot.archivedAt ||
       snapshot.background
     ) {
-      return false;
+      return bridge;
     }
-    if (this.host.isHandedOff(agent.id, snapshot.metadata)) return true;
+    if (this.host.isHandedOff(agent.id, snapshot.metadata))
+      return { handled: true };
 
     // Invariant A-4: if a newer turn is already actively executing on this
     // subagent, suppress BOTH failover AND bridging for this stale turn.
@@ -456,14 +476,14 @@ export class QuotaFailoverController {
       }
       if (!turnId || !activeTid || activeTid !== turnId) {
         this.host.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-        return true;
+        return { handled: true };
       }
     }
     if (
       this.host.isTurnSuperseded(agent.id, capturedEpoch, turnId, endArrivalSeq)
     ) {
       this.host.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-      return true;
+      return { handled: true };
     }
 
     const labels = snapshot.labels ?? {};
@@ -472,11 +492,11 @@ export class QuotaFailoverController {
       labels,
       title: snapshot.title ?? agent.title,
     });
-    if (!subRole) return false;
+    if (!subRole) return bridge;
 
     let tailPage: TimelinePageLike | null = null;
     if (outcome.kind === "completed") {
-      if (snapshot.lastUsage?.outputTokens !== 0) return false;
+      if (snapshot.lastUsage?.outputTokens !== 0) return bridge;
       tailPage = (await handle.timeline
         ?.refetch?.({ direction: "tail", limit: 12 })
         .catch(() => null)) as TimelinePageLike | null;
@@ -487,20 +507,22 @@ export class QuotaFailoverController {
       snapshot,
       timelinePage: tailPage,
       turnId,
-      triggerOnOverload: failoverCfg.triggerOnOverload === true,
+      triggerOnOverload:
+        failoverCfg.strategy !== "off" &&
+        failoverCfg.triggerOnOverload === true,
       nowMs: this.host.now(),
     });
-    if (!interruption) return false;
+    if (!interruption) return bridge;
 
     if (
       interruption.noticeId &&
       this.handledNotices.get(agent.id) === interruption.noticeId
     ) {
-      return true;
+      return { handled: true };
     }
 
     const liveMap = await fetchLiveAgentMap(paseo);
-    if (isSeparateTree(liveMap, agent.id)) return true;
+    if (isSeparateTree(liveMap, agent.id)) return { handled: true };
     const usageResponse = await this.safeListUsage(paseo);
 
     // Re-check TurnFence after async queries before mutating cooldown/handoff/wait_reset.
@@ -519,7 +541,7 @@ export class QuotaFailoverController {
           extractSnapshotActiveTurnId(liveRecAfterUsage) !== turnId))
     ) {
       this.host.evictSubagentTurnsUpToEpoch(agent.id, capturedEpoch, paseo);
-      return true;
+      return { handled: true };
     }
 
     const currentUsage = assessProviderUsage({
@@ -571,7 +593,8 @@ export class QuotaFailoverController {
 
     if (
       (failoverCfg.strategy === "handoff" ||
-        failoverCfg.strategy === "handoff_then_wait") &&
+        failoverCfg.strategy === "handoff_then_wait" ||
+        (failoverCfg.strategy === "off" && interruption.reason === "quota")) &&
       primary?.fallbacks?.length
     ) {
       const swapped = await this.tryHandoffSubagent({
@@ -592,7 +615,7 @@ export class QuotaFailoverController {
         if (interruption.noticeId) {
           this.handledNotices.set(agent.id, interruption.noticeId);
         }
-        return true;
+        return { handled: true };
       }
       if (failoverCfg.strategy === "handoff") {
         this.setRecoveryState(agent.id, {
@@ -605,8 +628,6 @@ export class QuotaFailoverController {
           usedPct: currentUsage.usedPct,
           updatedAt: new Date(this.host.now()).toISOString(),
         });
-        // Exhausted with no fallback -> let normal bridge report failure to coordinator
-        return false;
       }
     }
 
@@ -654,10 +675,21 @@ export class QuotaFailoverController {
           )
           .catch(() => {});
       }
-      return true;
+      return { handled: true };
     }
 
-    return false;
+    // A native zero-output notice can arrive as a successful host turn.
+    // Preserve its classification for reviewer hints and urgent batch delivery.
+    if (outcome.kind === "completed" && interruption.reason === "quota") {
+      return {
+        handled: false,
+        bridgeOutcome: {
+          kind: "failed",
+          error: { message: interruption.detail },
+        },
+      };
+    }
+    return bridge;
   }
 
   private resolveSubagentSpec(options: {

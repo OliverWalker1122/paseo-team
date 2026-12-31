@@ -1770,13 +1770,14 @@ function TeamConfigEditor(props: TeamConfigProps) {
     failover.strategy === "handoff" ||
     failover.strategy === "handoff_then_wait";
 
-  const hasAnyBackupConfigured =
-    failover.fallbacks.length > 0 ||
+  const hasRoleBackup =
     Boolean(activePreset?.developer.fallbacks?.length) ||
     Boolean(activePreset?.devops?.fallbacks?.length) ||
     Boolean(activePreset?.expert?.fallbacks?.length) ||
     Boolean(activePreset?.codeReviewers.some((r) => r.fallbacks?.length)) ||
     Boolean(activePreset?.planReviewers.some((r) => r.fallbacks?.length));
+
+  const hasAnyBackupConfigured = failover.fallbacks.length > 0 || hasRoleBackup;
 
   // Deleting the default hands the default to the first remaining preset.
   const deleteFallback = isDefault
@@ -2555,7 +2556,8 @@ function TeamConfigEditor(props: TeamConfigProps) {
               }
             />
 
-            {showFallbackChain ? (
+            {showFallbackChain ||
+            (failover.strategy === "off" && hasRoleBackup) ? (
               <SettingsSelect
                 label={t.failoverMaxHandoffsLabel}
                 hint={t.failoverMaxHandoffsHint}

@@ -2505,6 +2505,7 @@ export class CoordinatorFailoverManager {
     >,
     capturedEpoch: number,
     endArrivalSeq: number,
+    completionMap?: Map<string, LiveAgentRecord>,
   ): Promise<void> {
     const parentId = extractParentAgentId(agent);
     if (!parentId || agent.background) return;
@@ -2522,13 +2523,14 @@ export class CoordinatorFailoverManager {
     // a lagging stream cache showing the just-finished turn as still running
     // must fall back to an authoritative fetch so we never misclassify it as
     // superseded and drop the callback.
-    let liveMap =
-      warmMap &&
+    const liveMap =
+      completionMap ??
+      (warmMap &&
       warmChild &&
       warmMap.has(parentId) &&
       !isTurnActivelyExecuting(warmChild)
         ? new Map(warmMap)
-        : await fetchLiveAgentMap(paseo);
+        : await fetchLiveAgentMap(paseo));
 
     if (isSeparateTree(liveMap, agent.id)) return;
     const activeCoordId = isPluginDispatched
@@ -2955,21 +2957,25 @@ export class CoordinatorFailoverManager {
         getSnapshotSafe().then((res) =>
           res.ok ? (res.agent ?? undefined) : undefined,
         );
-      const handledByFailover =
-        await this.quotaFailover.maybeHandleSubagentFailover(
-          agent,
-          outcome,
-          turnId,
-          paseo,
-          treeKey,
-          getSnapshot,
-          capturedEpoch,
-          endArrivalSeq,
-        );
-      if (handledByFailover) return;
-      await this.maybeBridgeSubagentCompletion(
+      // Reuse the bridge's cold list read to screen ordinary completions.
+      // A warm cache may still describe the previous turn, so use detail there.
+      const getCompletionMap = async () =>
+        this.peekLiveAgentMap?.(paseo) ? undefined : fetchLiveAgentMap(paseo);
+      const result = await this.quotaFailover.maybeHandleSubagentFailover(
         agent,
         outcome,
+        turnId,
+        paseo,
+        treeKey,
+        getSnapshot,
+        capturedEpoch,
+        endArrivalSeq,
+        getCompletionMap,
+      );
+      if (result.handled) return;
+      await this.maybeBridgeSubagentCompletion(
+        agent,
+        result.bridgeOutcome,
         turnId,
         paseo,
         treeKey,
@@ -2977,6 +2983,7 @@ export class CoordinatorFailoverManager {
         getSnapshotSafe,
         capturedEpoch,
         endArrivalSeq,
+        result.completionMap,
       );
       return;
     }

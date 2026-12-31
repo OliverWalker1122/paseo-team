@@ -1913,12 +1913,13 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.equal(savedConfigs.at(-1)?.teams["标准"].planReviewers.length, 3);
 
   // Pure Quota protection policy: switching to handoff_then_wait with zero backups shows helpful hint
-  const strategySelect = findNodes(
-    uiSandbox.renderer.root,
-    (n) => n.type === "SettingsSelect" && n.props.label === "遇到 5h 限额时",
-  )[0];
-  assert.ok(strategySelect);
-  (strategySelect.props.onValueChange as (v: string) => void)(
+  const strategySelect = () =>
+    findNodes(
+      uiSandbox.renderer.root,
+      (n) => n.type === "SettingsSelect" && n.props.label === "遇到 5h 限额时",
+    )[0];
+  assert.ok(strategySelect());
+  (strategySelect().props.onValueChange as (v: string) => void)(
     "handoff_then_wait",
   );
   await new Promise((r) => setTimeout(r, 10));
@@ -1974,6 +1975,23 @@ test("WorkspaceConversationGraphPanel, GlobalTeamGraphScreen, TeamConfigView, an
   assert.equal(
     savedConfigs.at(-1)?.coordinatorFailover?.triggerOnOverload,
     true,
+  );
+
+  (strategySelect().props.onValueChange as (v: string) => void)("off");
+  await new Promise((r) => setTimeout(r, 10));
+  uiSandbox.renderer.rerender();
+  assert.ok(
+    findNodes(
+      uiSandbox.renderer.root,
+      (n) => n.props.label === "单任务最大自动切换次数",
+    ).length,
+  );
+  assert.equal(
+    findNodes(
+      uiSandbox.renderer.root,
+      (n) => n.props.label === "服务过载（529）时也触发",
+    ).length,
+    0,
   );
 
   // 6. Parallel Developer node card (scopeLabel) + Subagent Handoff Card rendering

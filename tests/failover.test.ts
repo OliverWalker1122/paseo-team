@@ -28,6 +28,7 @@ import {
   resolveDefaultInlineReplyMaxChars,
 } from "../server/delivery.ts";
 import { computeRosterSnapshot } from "../server/handlers.ts";
+import { extractLatestAssistantFullText } from "../server/failover-helpers.ts";
 import { CoordinatorFailoverManager } from "../server/failover.ts";
 import { redactPermissionCommand } from "../server/redaction.ts";
 import {
@@ -2355,6 +2356,9 @@ test("bridged reviewer quota failure appends alternative roster slot hint when a
     env.paseo,
   );
 
+  assert.ok(manager.getProviderCooldowns().has("claude"));
+  assert.equal(manager.getRecoveryState("rev-claude"), null);
+  assert.equal(env.createdAgents.length, 0);
   assert.equal(env.sentMessages.length, 1);
   assert.equal(env.sentMessages[0].agentId, "coord-off");
   assert.match(
@@ -3182,6 +3186,332 @@ function reviewTurn(id: string, turnId: string) {
     outcome: { kind: "completed" as const },
   };
 }
+
+function reviewerQuotaEnv(
+  t: test.TestContext,
+  strategy: "off" | "wait_reset" = "off",
+) {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  const backup = { model: "claude/claude-opus-5-5" };
+  saveConfig({
+    schemaVersion: 5,
+    default: "Test",
+    projects: {},
+    teams: {
+      Test: {
+        developer: { model: "codex/dev" },
+        expert: { model: "claude/expert" },
+        codeReviewers: [
+          { model: "codex/gpt-6.2-astra", fallbacks: [backup] },
+          { model: "antigravity/gemini-4-neon" },
+        ],
+        planReviewers: [backup],
+      },
+    },
+    coordinatorFailover: {
+      strategy,
+      fallbacks: [{ model: "antigravity/gemini-4-neon" }],
+      maxHandoffs: 1,
+      triggerOnOverload: true,
+    },
+  });
+  const coord = reviewTurn("coord", "work");
+  const reviewer = reviewTurn("reviewer", "review");
+  for (const { agent } of [coord, reviewer]) {
+    agent.cwd = env.cwd;
+    env.agents.set(agent.id, { ...agent, status: "idle" });
+  }
+  const child = env.agents.get("reviewer")!;
+  child.labels = {
+    [TEAM_ROLE_LABEL_KEY]: "code-reviewer",
+    [TEAM_SLOT_LABEL_KEY]: "0",
+  };
+  const quota = {
+    kind: "failed" as const,
+    error: { code: "rate_limit", message: "You've hit your 5-hour limit" },
+  };
+  return { ...env, manager, coord, reviewer, child, quota };
+}
+
+test("off leaves the coordinator alone but hands a quota-limited reviewer to its slot backup once", async (t) => {
+  const env = reviewerQuotaEnv(t);
+  const { manager, coord, reviewer, quota, paseo } = env;
+  await manager.onTurnEnded({ ...coord, outcome: quota }, paseo);
+  assert.equal(manager.getRecoveryState("coord"), null);
+  assert.equal(env.createdAgents.length, 0);
+  assert.equal(manager.getProviderCooldowns().size, 0);
+
+  const failed = { ...reviewer, outcome: quota };
+  await manager.onTurnEnded(failed, paseo);
+  await manager.onTurnEnded(failed, paseo);
+  assert.ok(manager.getProviderCooldowns().has("codex"));
+  assert.equal(env.createdAgents.length, 1);
+  const { options } = env.createdAgents[0];
+  assert.equal(options.parent, "coord");
+  assert.equal(
+    (options.config as { provider: string }).provider,
+    "claude/claude-opus-5-5",
+  );
+  assert.equal(
+    (options.labels as Record<string, string>)[TEAM_SLOT_LABEL_KEY],
+    "0",
+  );
+  assert.equal(manager.getRecoveryState("reviewer")?.phase, "handed_off");
+  assert.equal(env.sentMessages.length, 0);
+});
+
+for (const reason of ["maxHandoffs reached", "backup exhausted"]) {
+  test(`off bridges quota failures with a reviewer hint and no wait when ${reason}`, async (t) => {
+    const env = reviewerQuotaEnv(t);
+    const { manager, reviewer, child, quota, paseo } = env;
+    if (reason === "maxHandoffs reached") {
+      child.metadata = {
+        ...reviewer.agent.metadata,
+        [TEAM_HANDOFF_COUNT_METADATA_KEY]: 1,
+      };
+    } else {
+      env.setUsage({
+        providers: [
+          {
+            providerId: "claude",
+            status: "available",
+            fetchedAt: new Date().toISOString(),
+            windows: [
+              {
+                id: "5h",
+                usedPct: 100,
+                resetsAt: new Date(Date.now() + 3600000).toISOString(),
+              },
+            ],
+          },
+        ],
+      });
+    }
+    await manager.onTurnEnded({ ...reviewer, outcome: quota }, paseo);
+    assert.ok(manager.getProviderCooldowns().has("codex"));
+    assert.equal(manager.getRecoveryState("reviewer"), null);
+    assert.equal(env.createdAgents.length, 0);
+    assert.equal(env.sentMessages.length, 1);
+    assert.match(
+      env.sentMessages[0].text,
+      /slot=2 · `antigravity\/gemini-4-neon`/,
+    );
+  });
+}
+
+test("off suppresses stale quota effects when a newer turn starts during listUsage", async (t) => {
+  const { manager, reviewer, quota, paseo, createdAgents, sentMessages } =
+    reviewerQuotaEnv(t);
+  manager.onTurnStarted("reviewer", reviewer.turnId);
+  const api = paseo as { providers: { listUsage(): Promise<unknown> } };
+  const usage = t.mock.method(api.providers, "listUsage", async () => {
+    manager.onTurnStarted("reviewer", "next");
+    return { providers: [] };
+  });
+  await manager.onTurnEnded({ ...reviewer, outcome: quota }, paseo);
+  assert.equal(usage.mock.callCount(), 1);
+  assert.equal(manager.getProviderCooldowns().size, 0);
+  assert.equal(createdAgents.length, 0);
+  assert.equal(sentMessages.length, 0);
+});
+
+test("off ignores 529 and normal output but handles a zero-output native quota notice", async (t) => {
+  const env = reviewerQuotaEnv(t);
+  const { manager, reviewer, child, timelines, paseo } = env;
+  const api = paseo as {
+    providers: { listUsage(): Promise<unknown> };
+    agents: { list(): Promise<unknown> };
+  };
+  const usage = t.mock.method(api.providers, "listUsage");
+  const list = t.mock.method(api.agents, "list");
+  await manager.onTurnEnded(
+    {
+      ...reviewer,
+      turnId: "overload",
+      outcome: {
+        kind: "failed",
+        error: { code: "overloaded_error", message: "HTTP 529 overloaded" },
+      },
+    },
+    paseo,
+  );
+  assert.match(env.sentMessages[0].text, /529/);
+  const item = {
+    type: "assistant_message",
+    messageId: "native",
+    text: "You've hit your session limit · resets 3pm UTC",
+  };
+  child.lastUsage = { outputTokens: 42 };
+  timelines.set("reviewer", [{ turnId: "prose", item }]);
+  await manager.onTurnEnded({ ...reviewer, turnId: "prose" }, paseo);
+  assert.equal(
+    list.mock.callCount(),
+    4,
+    "only bridge entry and pre-send reads per turn",
+  );
+  assert.equal(usage.mock.callCount(), 0);
+  assert.equal(manager.getProviderCooldowns().size, 0);
+  assert.equal(env.createdAgents.length, 0);
+
+  child.lastUsage = { outputTokens: 0 };
+  timelines.set("reviewer", [{ turnId: reviewer.turnId, item }]);
+  await manager.onTurnEnded(reviewer, paseo);
+  assert.ok(manager.getProviderCooldowns().has("codex"));
+  assert.equal(env.createdAgents.length, 1);
+  assert.equal(usage.mock.callCount(), 1);
+});
+
+test("off immediately bridges a zero-output quota notice as failed with slot=2 while a peer runs", async (t) => {
+  const env = reviewerQuotaEnv(t);
+  const { manager, reviewer, child, paseo } = env;
+  child.metadata = {
+    ...reviewer.agent.metadata,
+    [TEAM_HANDOFF_COUNT_METADATA_KEY]: 1,
+  };
+  child.lastUsage = { outputTokens: 0 };
+  env.agents.set("peer", {
+    ...reviewTurn("peer", "parallel").agent,
+    status: "running",
+  });
+  const text = "You've hit your session limit · resets 3pm UTC";
+  env.timelines.set("reviewer", [
+    {
+      turnId: reviewer.turnId,
+      item: { type: "assistant_message", messageId: "native", text },
+    },
+  ]);
+
+  await manager.onTurnEnded(reviewer, paseo);
+  assert.equal(env.createdAgents.length, 0);
+  assert.equal(manager.getRecoveryState("reviewer"), null);
+  assert.ok(manager.getProviderCooldowns().has("codex"));
+  assert.equal(env.sentMessages.length, 1);
+  const message = env.sentMessages[0];
+  assert.equal(message.agentId, "coord");
+  assert.match(message.text, /\[Team Subagent Result\].*\) failed/);
+  assert.ok(message.text.includes(text));
+  assert.match(message.text, /slot=2 · `antigravity\/gemini-4-neon`/);
+  assert.match(message.text, /still running: `peer`/);
+});
+
+for (const initialList of ["empty", "stale"]) {
+  test(`bridge refreshes the ${initialList} completion list before buffering for a running peer`, async (t) => {
+    const { manager, reviewer, child, agents, timelines, paseo, sentMessages } =
+      reviewerQuotaEnv(t);
+    child.lastUsage = { outputTokens: 0 };
+    const entries =
+      initialList === "empty"
+        ? []
+        : [...agents.values()].map((agent) => ({ agent }));
+    const api = paseo as { agents: { list(): Promise<unknown> } };
+    t.mock.method(api.agents, "list", async () => ({ entries }), { times: 1 });
+    const peer = reviewTurn("peer", "parallel");
+    agents.set("peer", { ...peer.agent, status: "running" });
+    for (const { agent, turnId } of [reviewer, peer]) {
+      timelines.set(agent.id, [
+        {
+          turnId,
+          item: {
+            type: "assistant_message",
+            text: `APPROVE\nReport from ${agent.id}`,
+          },
+        },
+      ]);
+    }
+
+    await manager.onTurnEnded(reviewer, paseo);
+    assert.equal(sentMessages.length, 0);
+    agents.get("peer")!.status = "idle";
+    await manager.onTurnEnded(peer, paseo);
+    assert.equal(sentMessages.length, 1);
+    assert.match(sentMessages[0].text, /Report from reviewer/);
+    assert.match(sentMessages[0].text, /Report from peer/);
+  });
+}
+
+test("wait_reset keeps a quota-limited reviewer waiting even with a slot backup", async (t) => {
+  const { manager, reviewer, quota, paseo, createdAgents } = reviewerQuotaEnv(
+    t,
+    "wait_reset",
+  );
+  await manager.onTurnEnded({ ...reviewer, outcome: quota }, paseo);
+  assert.equal(manager.getRecoveryState("reviewer")?.phase, "waiting_reset");
+  assert.equal(createdAgents.length, 0);
+});
+
+test("Antigravity reviewer bridges the full report and trailing confirmation in the same turn", async (t) => {
+  const env = createFailoverEnv(t);
+  const manager = new CoordinatorFailoverManager();
+  t.after(() => manager.dispose());
+  const reviewer = reviewTurn("reviewer", "R1");
+  reviewer.agent.provider = "antigravity";
+  for (const { agent } of [reviewTurn("coord", "work"), reviewer]) {
+    env.agents.set(agent.id, { ...agent, status: "idle" });
+  }
+  const chunk = (messageId: string, text: string) => ({
+    turnId: reviewer.turnId,
+    item: { type: "assistant_message", messageId, text },
+  });
+  env.timelines.set("reviewer", [
+    chunk("step-88", "intermediate narration"),
+    { turnId: reviewer.turnId, item: { type: "tool_call" } },
+    chunk("step-90", "REQUEST_"),
+    chunk("step-90", "CHANGES\nblocking: a.ts:1 broken"),
+    chunk("step-92", "Background grep "),
+    chunk("step-92", "confirmed the finding."),
+  ]);
+  await manager.onTurnEnded(reviewer, env.paseo);
+  assert.equal(env.sentMessages.length, 1);
+  const { text } = env.sentMessages[0];
+  assert.match(
+    text,
+    /REQUEST_CHANGES\nblocking: a\.ts:1 broken\n\nBackground grep confirmed the finding\./,
+  );
+  assert.doesNotMatch(text, /intermediate narration/);
+});
+
+test("trailing reply skips reasoning and blank blocks but stops at tool, user, error or turn boundaries", () => {
+  const chunk = (text: string, messageId?: string) => ({
+    turnId: "T",
+    item: { type: "assistant_message", messageId, text },
+  });
+  const error = { turnId: "T", item: { type: "error", message: "failure" } };
+  for (const boundary of [
+    { turnId: "T", item: { type: "tool_call" } },
+    { item: { type: "user_message" } },
+    error,
+    { turnId: "old", item: { type: "reasoning" } },
+    { turnId: "old", item: { type: "assistant_message", text: "prior" } },
+  ]) {
+    const entries = [
+      chunk("excluded"),
+      boundary,
+      chunk("first", "one"),
+      { turnId: "T", item: { type: "reasoning" } },
+      { item: { type: "thought" } },
+      chunk("second", "one"),
+      chunk("  "),
+      chunk("third"),
+      chunk("fourth"),
+    ];
+    assert.equal(
+      extractLatestAssistantFullText({ entries }, "T"),
+      "first\n\nsecond\n\nthird\n\nfourth",
+    );
+  }
+  assert.equal(
+    extractLatestAssistantFullText({ entries: [error] }, "T"),
+    "Error: failure",
+  );
+  assert.equal(
+    extractLatestAssistantFullText({
+      entries: [{ item: chunk("stale").item }, { item: chunk("APPROVE").item }],
+    }),
+    "APPROVE",
+  );
+});
 
 test("SDK stream restores adjacent verdict chunks, then defers one merged report until the coordinator finishes", async (t) => {
   const env = createFailoverEnv(t);
