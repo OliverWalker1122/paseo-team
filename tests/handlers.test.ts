@@ -5853,3 +5853,200 @@ test("fetchLiveAgentMapOrNull coalesces concurrent in-flight requests per Paseo 
   assert.equal(listCalls, 2);
   assert.equal(m4?.has("coord-1"), true);
 });
+
+test("dispatch and answer canonicalize short-prefix agentId to full UUID after refresh before setMetadata/send/respond", async () => {
+  const fullSubId = "eabb875e-eef6-4303-b6f0-201a4298fd1f";
+  const handoffSubId = "99998888-1111-4222-8333-444455556666";
+  const coordId = "f572935f-d2e4-4288-a3f0-ebe7cfec44ea";
+  const metadataCalls: Array<{
+    agentId: string;
+    patch: Record<string, unknown>;
+  }> = [];
+  const sendCalls: string[] = [];
+  const respondCalls: Array<{ agentId: string; requestId: string }> = [];
+  const answeredCallbacks: Array<{ agentId: string; requestId: string }> = [];
+
+  const snaps = new Map<string, Record<string, unknown>>([
+    [
+      coordId,
+      {
+        id: coordId,
+        workspaceId: "wks_win",
+        parentAgentId: null,
+        cwd: "D:\\js\\multichrome",
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        status: "running",
+        title: "Coordinator",
+        labels: {},
+        metadata: { [TEAM_ENABLED_METADATA_KEY]: true },
+      },
+    ],
+    [
+      fullSubId,
+      {
+        id: fullSubId,
+        workspaceId: "wks_win",
+        parentAgentId: coordId,
+        cwd: "D:\\js\\multichrome",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "idle",
+        title: "Developer",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+          [TEAM_ACTIVE_GROUP_METADATA_KEY]: "step4-frontend-p0",
+        },
+        pendingPermissions: [
+          {
+            id: "perm-q-1",
+            kind: "question",
+            input: {
+              questions: [
+                {
+                  header: "Confirm",
+                  question: "Keep old route?",
+                  options: [{ label: "Yes" }, { label: "No" }],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ],
+    [
+      handoffSubId,
+      {
+        id: handoffSubId,
+        workspaceId: "wks_win",
+        parentAgentId: coordId,
+        cwd: "D:\\js\\multichrome",
+        provider: "codex",
+        model: "gpt-6.3-astra",
+        status: "idle",
+        title: "Developer backup",
+        labels: { [TEAM_ROLE_LABEL_KEY]: "developer" },
+        metadata: {
+          [TEAM_SUBAGENT_METADATA_KEY]: true,
+          [TEAM_DISPATCHED_METADATA_KEY]: true,
+        },
+      },
+    ],
+  ]);
+
+  const resolveSnap = (id: string) => {
+    if (snaps.has(id)) return snaps.get(id);
+    const matches = [...snaps.values()].filter((s) =>
+      String(s.id).startsWith(id),
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  };
+
+  const paseoMock = {
+    agents: {
+      list: async () => ({
+        entries: [...snaps.values()].map((agent) => ({ agent })),
+      }),
+      ref: (id: string) => ({
+        id,
+        refresh: async () => {
+          const agent = resolveSnap(id);
+          if (!agent) throw new Error(`Agent not found: ${id}`);
+          return { agent };
+        },
+        setMetadata: async (patch: Record<string, unknown>) => {
+          // Simulate Paseo AgentManager.writeStoredMetadata requiring exact full UUID
+          if (!snaps.has(id)) throw new Error(`Agent not found: ${id}`);
+          metadataCalls.push({ agentId: id, patch });
+        },
+        send: async () => {
+          sendCalls.push(id);
+        },
+        respondToPermission: async ({ requestId }: { requestId: string }) => {
+          if (!snaps.has(id)) throw new Error(`Agent not found: ${id}`);
+          respondCalls.push({ agentId: id, requestId });
+          const current = snaps.get(id);
+          if (current) {
+            current.pendingPermissions = [];
+          }
+        },
+      }),
+    },
+  };
+
+  const ctx = {
+    agent: snaps.get(coordId),
+    paseo: paseoMock,
+  } as never;
+
+  // 1. Dispatch with 8-char prefix canonicalizes to full UUID before setMetadata & send
+  const dispatchTool = createTeamDispatchTool();
+  const res = await dispatchTool.execute(
+    { role: "developer", agentId: "eabb875e", prompt: "Fix remaining 3 files" },
+    ctx,
+  );
+  assert.notEqual(res.isError, true);
+  assert.deepEqual(sendCalls, [fullSubId]);
+  assert.equal(metadataCalls.length, 1);
+  assert.equal(metadataCalls[0].agentId, fullSubId);
+  assert.equal(metadataCalls[0].patch[TEAM_ACTIVE_GROUP_METADATA_KEY], "");
+  assert.equal(
+    (res.structuredContent as { agentId?: string })?.agentId,
+    fullSubId,
+  );
+  assert.match(res.text ?? "", new RegExp(fullSubId));
+
+  // 2. Dispatch with coordinator's own 8-char prefix is rejected as self-dispatch
+  const selfRes = await dispatchTool.execute(
+    { role: "developer", agentId: "f572935f", prompt: "self" },
+    ctx,
+  );
+  assert.equal(selfRes.isError, true);
+  assert.match(selfRes.text ?? "", /coordinator itself/i);
+
+  // 3. Dispatch with 8-char prefix follows handoff chain after canonicalizing full UUID
+  sendCalls.length = 0;
+  const handoffDispatchTool = createTeamDispatchTool({
+    resolveCurrentSubagentId: async (_paseo, id) =>
+      id === fullSubId ? handoffSubId : id,
+  });
+  const handoffRes = await handoffDispatchTool.execute(
+    {
+      role: "developer",
+      agentId: "eabb875e",
+      prompt: "Follow up after handoff",
+    },
+    ctx,
+  );
+  assert.notEqual(handoffRes.isError, true);
+  assert.deepEqual(sendCalls, [handoffSubId]);
+  assert.equal(
+    (handoffRes.structuredContent as { agentId?: string })?.agentId,
+    handoffSubId,
+  );
+
+  // 4. Answer tool with 8-char prefix canonicalizes to full UUID before respondToPermission & callback
+  const answerTool = createTeamAnswerTool({
+    confirmDelaysMs: [0],
+    onQuestionResolved: ({ subagentId, requestId }) => {
+      answeredCallbacks.push({ agentId: subagentId, requestId });
+    },
+  });
+  const ansRes = await answerTool.execute(
+    { agentId: "eabb875e", requestId: "perm-q-1", answers: ["Yes"] },
+    ctx,
+  );
+  assert.notEqual(ansRes.isError, true);
+  assert.deepEqual(respondCalls, [
+    { agentId: fullSubId, requestId: "perm-q-1" },
+  ]);
+  assert.deepEqual(answeredCallbacks, [
+    { agentId: fullSubId, requestId: "perm-q-1" },
+  ]);
+  assert.equal(
+    (ansRes.structuredContent as { agentId?: string })?.agentId,
+    fullSubId,
+  );
+});

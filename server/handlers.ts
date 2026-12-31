@@ -1993,6 +1993,25 @@ export function createTeamDispatchTool(
 
             let targetRef = paseo.agents.ref(targetId);
             let target = await loadTarget(targetRef);
+            const canonicalizeLoadedTarget = async () => {
+              const resolvedId = target.snap?.id?.trim();
+              if (!resolvedId || resolvedId === targetId) return;
+              const currentId = options?.resolveCurrentSubagentId
+                ? await options.resolveCurrentSubagentId(paseo, resolvedId)
+                : resolvedId;
+              targetId = currentId;
+              targetRef = paseo.agents.ref(targetId);
+              if (currentId !== resolvedId) {
+                target = await loadTarget(targetRef);
+              }
+            };
+            await canonicalizeLoadedTarget();
+            if (targetId === caller.id) {
+              return {
+                text: "Cannot dispatch a team subagent prompt to the coordinator itself.",
+                isError: true,
+              };
+            }
 
             const team =
               authorRole ||
@@ -2838,6 +2857,19 @@ export function createTeamAnswerTool(
 
           let targetRef = paseo.agents.ref(targetId);
           let target = await loadTarget(targetRef);
+          const canonicalizeLoadedTarget = async () => {
+            const resolvedId = target.snap?.id?.trim();
+            if (!resolvedId || resolvedId === targetId) return;
+            const currentId = options?.resolveCurrentSubagentId
+              ? await options.resolveCurrentSubagentId(paseo, resolvedId)
+              : resolvedId;
+            targetId = currentId;
+            targetRef = paseo.agents.ref(targetId);
+            if (currentId !== resolvedId) {
+              target = await loadTarget(targetRef);
+            }
+          };
+          await canonicalizeLoadedTarget();
 
           const liveMap =
             !target.usable || target.record?.parentAgentId !== caller.id
