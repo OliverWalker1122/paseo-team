@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+## [0.7.7] - 2026-12-31
+
+### Fixed
+
+- Derive server-side Paseo client types from `@getpaseo/plugin/server` (`server/paseo-types.ts`) and make `listWorkspaceAgents` in `shared/agents.ts` dependency-free so clean directory, Git and registry installations without `node_modules` build and load cleanly on Paseo 0.23+.
+- Expand `scripts/check.mjs` to audit external imports (including `import type`) across `client/`, `shared/` and `server/`, preventing dev-only dependencies such as `@getpaseo/client` from re-entering runtime plugin sources.
+
+### 中文摘要
+
+- 将服务端与共享模块中对开发依赖 `@getpaseo/client` 的类型引用改为从 `@getpaseo/plugin/server` 推导（新增 `server/paseo-types.ts`）及零外部依赖泛型签名，修复无 `node_modules` 的干净目录、Git 来源和商店安装在 Paseo 0.23+ 下编译失败的问题。
+- 扩展 `scripts/check.mjs` 静态审计范围，覆盖 `client/`、`shared/` 与 `server/` 的全部外部导入（含 `import type`），防止开发期依赖再次进入插件运行时源码。
+
 ## [0.7.6] - 2026-12-31
 
 ### Fixed
